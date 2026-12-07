@@ -5456,6 +5456,17 @@ class Service:
         self.counter = (key, other)
         return other
 
+    def supported_reasoning_efforts(self) -> list[str] | None:
+        """Reasoning-effort levels accepted by the loaded model family (matches frontend.effort_kwargs), or None when
+        not known accurately for this model/template."""
+        if self.hy4:
+            return ["none", "high", "max"]
+        if self.call_format == "inkling":
+            return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        if self.qwen4:
+            return ["none", "low", "high", "xhigh"]
+        return None
+
     def v1_models(self) -> list[dict]:
         """GET /v1/models: the loaded model under its name and each alias (#297), listed while unloaded when it loads on
         use (like llama-server's router), and the image model.  #38: with switch_on_request every installed model that
@@ -5468,6 +5479,9 @@ class Service:
                  "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx, "meta": {"n_ctx": ctx},
                  "architecture": {"input_modalities": ["text", "image"] if self.vision is not None or self.has_vision() else ["text"],
                                   "output_modalities": ["text"]}}
+        efforts = self.supported_reasoning_efforts()
+        if efforts:
+            model["supported_reasoning_efforts"] = efforts
         if not loaded and (self.switch_on_request or self.idle_unload_s or getattr(self.engine, "unloaded", False)):
             model["status"] = {"value": "unloaded"}       # like llama-server's router: listed, loads on use
             loaded = True
@@ -6286,13 +6300,40 @@ class Service:
         """Default Inkling 2 Mini reasoning_effort when neither request nor config sets one."""
         return inkling_default_effort(self.model, getattr(self.engine, "model_path", None))
 
+    @staticmethod
+    def _explicitly_asked_thinking(req) -> bool:
+        """True when the request itself explicitly requested thinking/reasoning_effort (not merely defaulted by the
+        template or filled in by with_shared() from shared/config defaults)."""
+        if not isinstance(req, dict) or req.get("_strata_effort_defaulted"):
+            return False
+        ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+        if ctk.get("enable_thinking") is True:
+            return True
+        effort = req.get("reasoning_effort")
+        if effort in (None, "") and isinstance(req.get("reasoning"), dict):
+            effort = req["reasoning"].get("effort")
+        if effort in (None, ""):
+            effort = ctk.get("reasoning_effort") or ctk.get("thinking_mode")
+        if effort not in (None, "", False) and str(effort).strip().lower() not in ("none", "off", "disabled", "false"):
+            return True
+        th = req.get("thinking")
+        if isinstance(th, dict) and th.get("type") in ("enabled", "adaptive"):
+            return True
+        oc = req.get("output_config")
+        if isinstance(oc, dict) and oc.get("effort") not in (None, "", "none", "off"):
+            return True
+        return False
+
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
         effort = self.effort_default()
         if not s and effort is None:
+            if isinstance(req, dict) and "_strata_effort_defaulted" in req:
+                return {k: v for k, v in req.items() if k != "_strata_effort_defaulted"}
             return req
         req = dict(req)
+        req.pop("_strata_effort_defaulted", None)
         if "max_tokens" in s and not req.get("max_tokens") and not req.get("max_completion_tokens"):
             req["max_tokens"] = s["max_tokens"]
         if effort is not None:
@@ -6301,11 +6342,13 @@ class Service:
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
+                    req["_strata_effort_defaulted"] = True
             elif not req.get("thinking") and not req.get("output_config"):
                 if effort in ("none", "off") or effort == 0:
                     req["thinking"] = {"type": "disabled"}
                 else:                       # "thinking" too: under "on_request" an effort alone does not think
                     req["thinking"], req["output_config"] = {"type": "adaptive"}, {"effort": effort}
+                    req["_strata_effort_defaulted"] = True
         return req
 
     def start_telemetry(self):
@@ -7467,6 +7510,9 @@ class Service:
         # apps; the request's own fields win over all of them
         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
         # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
+        explicit_thinking = self._explicitly_asked_thinking(sampling)
+        if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
+            sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
         mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
         card = {} if mtp_greedy else model_card_sampling(
             self.model_arch, thinking,
@@ -8089,7 +8135,8 @@ class Service:
                                       f"has no answer: only {max_new} tokens were left of the {ctx}. A larger "
                                       "--max-context in strata-<model>.json, or \"drop_oldest\": true there, leaves "
                                       "room for the conversation to go on", flush=True)
-                            elif finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
+                            elif (finish == "length" and parser.state in ("reasoning", "rcall")
+                                  and not (max_new == 1 and not explicit_thinking)):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -10280,6 +10327,8 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            if isinstance(req, dict) and "_strata_effort_defaulted" in req:
+                req = {k: v for k, v in req.items() if k != "_strata_effort_defaulted"}
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}

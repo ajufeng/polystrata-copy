@@ -1,6 +1,7 @@
 #include "strata/poly/kernels.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <cstdlib>
 namespace strata::poly {
 namespace {
 struct Args {
@@ -187,15 +188,18 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         attend(q,k,v,pos,rows,score,rows,out,dim,heads,kv,scale,s,window,ring,whole,nullptr,0,score_n,kq,vq,sinks,0);
         return;
     }
+    static const bool flash256_mma=[] {
+        const char* e=std::getenv("STRATA_METAL_FLASH256_MMA");
+        return !(e && std::string(e)=="0");
+    }();
     const int per=heads/kv;
-    const int g_tile=(dim==256)?1:std::min(per,4),n_gqa=(per+g_tile-1)/g_tile;
+    const bool use_256_mma=(dim==256 && per>=1 && per<=8 && flash256_mma);
     const bool is_q8=kq.codes!=nullptr;
     Args a;a.p[0]=q;a.p[1]=k;a.p[2]=v;a.p[3]=out;
     a.p[5]=kq.codes;a.p[6]=kq.scales;a.p[7]=vq.codes;a.p[8]=vq.scales;
     a.dim=dim;a.heads=heads;a.kv=kv;a.pos=pos;a.rows=rows;a.scale=scale;a.window=window;a.ring=ring;a.whole=whole;
     const int64_t first=window>0?std::max<int64_t>(0,pos-window+1):0;
     const int64_t keys=pos+rows-first;
-    const std::string name="poly_flash_g_"+std::to_string(dim)+"_"+std::to_string(g_tile)+"_"+(is_q8?"1":"0");
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t kv_bytes=is_q8?(2ULL*uint64_t(keys)*kv*(dim+dim/16)):(4ULL*uint64_t(keys)*kv*dim);
         const uint64_t b=8ULL*uint64_t(rows)*heads*dim+kv_bytes;
@@ -206,6 +210,15 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
                                     gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
                                     gpu::metal::Access::R};
     const size_t sf[9]={q_b,0,0,q_b,0,0,0,0,0};
+    if(use_256_mma) {
+        const int qt=8/per;
+        const char* name=is_q8?"poly_flash_256_mma_1":"poly_flash_256_mma_0";
+        metal_detail::dispatch("poly_flash",source,name,a,s,{uint32_t(kv),uint32_t((rows+qt-1)/qt),1},
+                               128u,{a.p,9,true,nullptr,mf,sf});
+        return;
+    }
+    const int g_tile=(dim==256)?1:std::min(per,4),n_gqa=(per+g_tile-1)/g_tile;
+    const std::string name="poly_flash_g_"+std::to_string(dim)+"_"+std::to_string(g_tile)+"_"+(is_q8?"1":"0");
     metal_detail::dispatch("poly_flash",source,name.c_str(),a,s,{uint32_t(kv*n_gqa),uint32_t((rows+15)/16),1},
                            uint32_t(g_tile*32),{a.p,9,true,nullptr,mf,sf});
 }
