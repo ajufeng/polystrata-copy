@@ -3877,6 +3877,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_COLD_POOL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6404,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BACKENDS.md:2155"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "strata-poly on Windows: set to 1 to use the previous file read pool for budgeted experts. When unset, the engine keeps the cold experts mapped and trims their pages under RAM pressure. A budget with --lock-experts already uses the read pool.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_COLD_TRACE",
    "backends": [
     "cuda-hip"

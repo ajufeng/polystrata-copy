@@ -20,6 +20,14 @@
 
 #include <cuda_runtime.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -918,6 +926,48 @@ struct TempDir {
 
 namespace strata::poly {
 struct StageNextTestAccess {
+    static size_t cold_pool_readers(const Engine& e) { return e.pool_threads_.size(); }
+#ifdef _WIN32
+    static bool check_soft_budget(Engine& e) {
+        if (!e.soft_mmap_ || e.pool_ || e.pool_bytes_ || !e.pool_threads_.empty()) return false;
+        if (e.mapper_.joinable()) e.mapper_.join();
+        // Pick an interior page in a hot and a cold expert. QueryWorkingSetEx only inspects residency.
+        SYSTEM_INFO sys{};
+        GetSystemInfo(&sys);
+        const size_t page = sys.dwPageSize;
+        const uint8_t* pages[2]{};
+        for (size_t il = 0; il < e.layers_.size(); ++il) {
+            const Layer& l = e.layers_[il];
+            if (!l.moe || l.d_bytes < 2 * page) continue;
+            for (size_t ex = 0; ex < (size_t) e.n_expert_; ++ex) {
+                if (l.slot[ex]) continue;
+                if (!e.mapped_expert((int) il, ex)) return false;
+                pages[e.kept_[il * (size_t) e.n_expert_ + ex]] = l.exp_down + ex * l.d_bytes + page;
+            }
+        }
+        if (!pages[0] || !pages[1]) return false;
+        auto resident = [](const uint8_t* p) {
+            PSAPI_WORKING_SET_EX_INFORMATION info{};
+            info.VirtualAddress = (void*) p;
+            return QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info)) && info.VirtualAttributes.Valid;
+        };
+        for (const uint8_t* p : pages) (void) *static_cast<const volatile uint8_t*>(p);
+        e.trim();
+        if (resident(pages[0]) || !resident(pages[1])) return false;
+        (void) *static_cast<const volatile uint8_t*>(pages[0]);
+        e.set_host_min_free_bytes(1);
+        e.trim_soft_budget(UINT64_MAX);   // prefill wants more room, but the floor itself is satisfied
+        if (resident(pages[0]) || !resident(pages[1])) return false;
+        const auto kept = e.kept_;
+        e.set_host_min_free_bytes(UINT64_MAX);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const uint8_t* p : pages) (void) *static_cast<const volatile uint8_t*>(p);
+            e.shrink_host_ram();
+            if (resident(pages[0]) || resident(pages[1]) || e.kept_ != kept) return false;
+        }
+        return true;
+    }
+#endif
     static size_t next_pin_bytes(const Engine& e) { return e.next_pin_bytes_; }
     static bool pin_freed(const Engine& e) {
         return e.next_pin_bytes_ == 0 && e.next_pin_[0] == nullptr && e.next_pin_[1] == nullptr;
@@ -2990,11 +3040,29 @@ int main() {
                 expect(d8 < 1e-4f,
                        "P2-B bell: Qwen4 n=8 multi-row doorbell matches baseline across graph replay");
             }
-            // 13b. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 (pool_ wait) exact parity
+            // 13b. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 (soft-mmap on Windows + pool_ fallback)
             {
+#ifdef _WIN32
+                {
+                    ScopedEnv mapped("STRATA_COLD_POOL", nullptr);
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    auto soft = Engine::open(make_bell_opts(1, -1, true));
+                    expect(StageNextTestAccess::check_soft_budget(*soft),
+                           "Windows mapped cold tail trims before hot pages and can trim refaulted pages again");
+                    std::vector<float> s1, s2, s8;
+                    run_suite(*soft, s1, s2, s8);
+                    expect(max_abs_diff(ref1, s1) < 1e-4f && max_abs_diff(ref2, s2) < 1e-4f &&
+                               max_abs_diff(ref8, s8) < 1e-4f,
+                           "Windows soft-mmap (--ram-experts-mib 1) matches baseline");
+                }
+#endif
+                ScopedEnv pool("STRATA_COLD_POOL", "1");
                 ScopedEnv e1("STRATA_QWEN4_BELL", "1");
                 ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
                 auto e = Engine::open(make_bell_opts(1, -1, true));
+                const size_t readers = StageNextTestAccess::cold_pool_readers(*e);
+                expect(readers >= 2 && readers <= 4, "bounded cold read pool starts two to four readers");
                 std::vector<float> p1, p2, p8;
                 run_suite(*e, p1, p2, p8);
                 expect(max_abs_diff(ref1, p1) < 1e-4f && max_abs_diff(ref2, p2) < 1e-4f &&
@@ -3003,6 +3071,7 @@ int main() {
             }
             // 13c. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 + --defer-rank 1 vs non-bell defer
             {
+                ScopedEnv pool("STRATA_COLD_POOL", "1");
                 std::vector<float> dref1, dref2, dref8;
                 {
                     ScopedEnv e1("STRATA_QWEN4_BELL", "0");

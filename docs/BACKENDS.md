@@ -2151,6 +2151,9 @@ slower, as below. It says so at the start:
 
 It was measured with 6,144 MiB on files with 6 to 12 GiB of experts outside VRAM, not with more.
 
+On Windows, a budget without `--lock-experts` keeps the cold experts mapped. The engine can drop their pages
+from its working set when RAM is tight. Set `STRATA_COLD_POOL=1` to use the file read pool instead.
+
 Under a budget the cache still swaps experts into VRAM while an answer is written, 64 at a time by default as
 without one (`--expert-swaps`). A swap reads its expert from the pool or the disk, as the CPU's misses do, but with
 none the cache stays as it was loaded while the answer moves on, and the misses go to the CPU, which under a budget
