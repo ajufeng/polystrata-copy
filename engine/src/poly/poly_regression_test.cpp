@@ -667,8 +667,9 @@ int main() {
     // 1. Cross-TU ABI layout parity & mismatch detection (#439, #448, #492).
     {
         Options o;
-        expect(o.batch == 0 && o.kv_format == KvFmt::kFp16 && o.draft && !o.basinkv,
-               "Options defaults: batch=0, kv=fp16, draft=true, basinkv=false");
+        expect(o.batch == 0 && o.kv_format == KvFmt::kFp16 && o.draft && !o.basinkv &&
+               o.dmtp_dir.empty() && o.dmtp_weights.empty() && o.dmtp_full_window == -1 && o.dmtp_conf_cut < 0.f,
+               "Options defaults: batch=0, kv=fp16, draft=true, basinkv=false, dmtp=off");
         bool ok = true;
         try {
             check_options_abi(o, "poly_regression_test");

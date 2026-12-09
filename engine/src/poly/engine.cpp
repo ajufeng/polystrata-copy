@@ -58,6 +58,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -3217,13 +3218,56 @@ int64_t Engine::vram_free_mib() const {
 size_t Engine::post_cache_vram_bytes() const {
     if (!post_cache_budget_) return extra_vram_bytes_;
     size_t b = extra_vram_bytes_;
+    bool dmtp_on = false;
+#if !defined(STRATA_GPU_METAL)
+    {
+        const char* env_dir = std::getenv("STRATA_POLY_DMTP_DIR");
+        const bool has_dmtp_dir = !opt_.dmtp_dir.empty() || (env_dir && *env_dir);
+        dmtp_on = has_dmtp_dir && opt_.draft && opt_.window > 1 && !split_ && opt_.batch == 0;
+    }
+#endif
     if (opt_.graphs && !opt_.dump) {
         // Solo / window CUDA graphs captured after load() (Basalt 096440a1 / #1461):
-        // ~48 MiB base for solo pass graphs, +32 MiB when drafting (MTP / DFlash2), +64 MiB for batched steps.
+        // ~48 MiB base for solo pass graphs, +32 MiB when drafting (MTP / DFlash2 / DMTP), +64 MiB for batched steps.
         b += (size_t(48) << 20);
-        if (draft_ || block_guess_ || !opt_.draft_model.empty()) b += (size_t(32) << 20);
+        if (draft_ || block_guess_ || !opt_.draft_model.empty() || dmtp_on) b += (size_t(32) << 20);
         if (opt_.batch > 0) b += (size_t(64) << 20);
     }
+#if !defined(STRATA_GPU_METAL)
+    // W1-A DMTP explicit VRAM reservation (weights + L4 ring + graph headroom) before sizing GPU expert cache.
+    if (dmtp_on) {
+        std::string wf = opt_.dmtp_weights;
+        if (const char* env_wf = std::getenv("STRATA_POLY_DMTP_WEIGHTS"); env_wf && *env_wf) wf = env_wf;
+        for (char& c : wf) c = (char) std::tolower((unsigned char) c);
+        bool is_nvfp4 = (wf == "nvfp4" || wf == "fp4");
+        const bool is_bf16 = (wf == "bf16" || wf == "f16" || wf == "fp16");
+        if (wf.empty() || wf == "auto") {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            int sm_major = 0;
+            if (cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess &&
+                sm_major >= 12) {
+                is_nvfp4 = true;
+            }
+#endif
+        }
+        if (is_nvfp4) {
+            b += (size_t(256) << 20);
+        } else if (is_bf16) {
+            b += (size_t(512) << 20);
+        } else {
+            b += (size_t(416) << 20);
+        }
+    }
+    // W1-B --draft-screen (STRATA_POLY_DRAFT_SCREEN=1) 2-bit shortlist table + rescore scratch reservation.
+    {
+        const char* ds = std::getenv("STRATA_POLY_DRAFT_SCREEN");
+        const bool screen_on =
+            ds && (ds[0] == '1' || ds[0] == 't' || ds[0] == 'T' || ds[0] == 'y' || ds[0] == 'Y');
+        if (screen_on && opt_.draft && opt_.window > 1 && !opt_.draft_head_q4) {
+            b += (size_t(160) << 20);
+        }
+    }
+#endif
     if (mmq_ && !stage_ && !pool_on_) b += stage_narrow_ + 256 + kTail;
     return b;
 }
@@ -5565,9 +5609,10 @@ void Engine::load(const Options& o) {
         const char* v = std::getenv("STRATA_POLY_BELL_RETAIN");
         bell_retain_ = !(v && v[0] == '0');
     }
-    // STRATA_POLY_BELL_CAP: multi-row doorbell job cap (default 256 = 32 rows x 8 experts, Basalt ca12ae66; =128 rolls back).
+    // STRATA_POLY_BELL_CAP: multi-row doorbell job cap (default 128 = kBellJobs; opt-in up to 256 = 32 rows x 8 experts
+    // via STRATA_POLY_BELL_CAP=256; W1-D measured 256 regressed 12-slot high-miss UD-Q4_K_XL 378.52 -> 229.81 tok/s).
     {
-        bell_cap_jobs_ = kBellMaxJobs;
+        bell_cap_jobs_ = kBellJobs;
         bell_cap_explicit_ = false;
         if (const char* v = std::getenv("STRATA_POLY_BELL_CAP"); v && *v) {
             const long cap = std::strtol(v, nullptr, 10);
@@ -6544,10 +6589,12 @@ void Engine::alloc() {
             std::memset((void*) h_bell_, 0, sizeof(ExpertBell));
             d_bell_seq_ = (uint32_t*) dmalloc(4 * sizeof(uint32_t), "scratch");
             zero_vram(d_bell_seq_, 4 * sizeof(uint32_t));
-            h_bell2_ = (ExpertBell*) hmalloc(sizeof(ExpertBell), "pinned memory", true);
-            std::memset((void*) h_bell2_, 0, sizeof(ExpertBell));
-            d_bell_seq2_ = (uint32_t*) dmalloc(4 * sizeof(uint32_t), "scratch");
-            zero_vram(d_bell_seq2_, 4 * sizeof(uint32_t));
+            if (bell_cap_jobs_ > kBellJobs) {
+                h_bell2_ = (ExpertBell*) hmalloc(sizeof(ExpertBell), "pinned memory", true);
+                std::memset((void*) h_bell2_, 0, sizeof(ExpertBell));
+                d_bell_seq2_ = (uint32_t*) dmalloc(4 * sizeof(uint32_t), "scratch");
+                zero_vram(d_bell_seq2_, 4 * sizeof(uint32_t));
+            }
             d_zslots_ = (void**) dmalloc(((size_t) n_layer_ * n_expert_ + 1) * sizeof(void*), "scratch");
             most = (most + 4096 + kTail) / 256 * 256;   // past an expert's bytes, as far as a slot's padding goes
             zero_slot_ = (uint8_t*) dmalloc(most, "scratch");

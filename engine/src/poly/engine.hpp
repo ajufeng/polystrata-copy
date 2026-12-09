@@ -165,6 +165,10 @@ struct Options {
     bool draft_head_q4 = false;   ///< opt-in 4-bit (Q4_0) draft LM head copy (qwen4exp, CUDA/HIP; target head untouched)
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
+    std::string dmtp_dir;         ///< opt-in Qwen4 DMTP drafter directory (--dmtp PATH / STRATA_POLY_DMTP_DIR); empty = off
+    std::string dmtp_weights;     ///< DMTP weight format (--dmtp-weights auto|nvfp4|q8|bf16 / STRATA_POLY_DMTP_WEIGHTS)
+    int dmtp_full_window = -1;    ///< DMTP layer-4 full-attention window (--dmtp-full-window N / STRATA_POLY_DMTP_FULL_WINDOW); -1 = auto, 0 = uncapped
+    float dmtp_conf_cut = -1.f;   ///< DMTP cumulative confidence cutoff base (--dmtp-conf-cut F / STRATA_POLY_DMTP_CONF_CUT); <0 = auto (0.35), 0 = off
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
@@ -286,7 +290,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 14;
+constexpr uint32_t kPolyEngineAbiRev = 15;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1562,7 +1566,7 @@ protected:
     int bell_chunk_rows_ = 0;                     ///< rows handled by h_bell_ when dual-bell (h_bell2_) is active
     static constexpr int kBellMaxRows = 32;       ///< max rows routed on device-planned doorbell (32 x 8 = 256)
     static constexpr int kBellMaxJobs = 2 * kBellJobs;   ///< 256 multi-row doorbell entries (Basalt ca12ae66)
-    int bell_cap_jobs_ = kBellMaxJobs;            ///< active multi-row doorbell job cap (STRATA_POLY_BELL_CAP)
+    int bell_cap_jobs_ = kBellJobs;               ///< active multi-row doorbell job cap (STRATA_POLY_BELL_CAP; default 128, opt-in up to 256)
     bool bell_cap_explicit_ = false;              ///< true when STRATA_POLY_BELL_CAP was explicitly configured
     bool bell_retain_ = true;                     ///< STRATA_POLY_BELL_RETAIN: keep GPU doorbell after KV eviction
     bool started_all_cached_ = false;             ///< true when fill_expert_cache() at load cached 100% of experts

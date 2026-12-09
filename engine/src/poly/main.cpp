@@ -2499,6 +2499,14 @@ void usage() {
                  "  --draft-model PATH     external draft block (.gguf), Gemma 4 assistant (.gguf), or Qwen4 DFlash2\n"
                  "                         drafter (directory with config.json + model.safetensors, or .safetensors)\n"
                  "  --dflash2 PATH         alias for --draft-model PATH (Qwen4 DFlash2 speculative drafter)\n"
+                 "  --dmtp DIR             opt-in Qwen4 DMTP cascade drafter directory (config.json + model.safetensors;\n"
+                 "                         co-loads with native MTP; also STRATA_POLY_DMTP_DIR; strictly opt-in)\n"
+                 "  --dmtp-weights FMT     DMTP projection weight format: auto (default: nvfp4 on sm_120+, q8 on sm_80/89\n"
+                 "                         and HIP), nvfp4, q8, or bf16 (also STRATA_POLY_DMTP_WEIGHTS)\n"
+                 "  --dmtp-full-window N   DMTP layer-4 full-attention window cap: auto (default), 0 (uncapped), or N >= 1\n"
+                 "                         (also STRATA_POLY_DMTP_FULL_WINDOW)\n"
+                 "  --dmtp-conf-cut F      DMTP cumulative confidence cutoff base in [0, 1] (default auto = 0.35 with 0.65x\n"
+                 "                         adaptive scale; 0 or off = disabled; also STRATA_POLY_DMTP_CONF_CUT)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
                  "  --draft-vocab-file PATH  opt-in curated draft vocabulary file of raw int32 token ids (e.g.\n"
@@ -2599,6 +2607,16 @@ void usage() {
                  "  --conversation-cache-min-tokens N   a conversation shorter than this is not parked (default 1024)\n"
                  "  --conversation-cache-min-free-mib N park only while this much physical RAM stays free (default\n"
                  "                         2560)\n"
+                 "  --conversation-cache-disk-dir DIR   opt-in directory for non-blocking async 4096-cell disk-tier\n"
+                 "                         conversation parking (default off; also STRATA_POLY_CONV_DISK_DIR)\n"
+                 "  --conversation-cache-disk-mib N     on-disk conversation cache budget in MiB (0 = 16384 when disk dir\n"
+                 "                         is set; also STRATA_POLY_CONV_DISK_MIB)\n"
+                 "  --conversation-cache-disk-queue-mib N max RAM in MiB held by in-flight async disk writes (default 4096;\n"
+                 "                         also STRATA_POLY_CONV_DISK_QUEUE_MIB)\n"
+                 "  --conversation-cache-disk-min-tokens N minimum tokens before parking to disk (default 1024;\n"
+                 "                         also STRATA_POLY_CONV_DISK_MIN_TOKENS)\n"
+                 "  --conversation-cache-prefault-mib N opt-in prefaulted host buffer pool in MiB for async disk parking\n"
+                 "                         (default 0 = off; also STRATA_POLY_CONV_PREFAULT_MIB)\n"
                  "  --pinned-session FILE  --serve: a session file (SAVE) whose conversation stays for the whole run,\n"
                  "                         a system prompt read once: a prompt that starts with it goes on from\n"
                  "                         its end, whatever took the engine since; it is never pushed out\n"
@@ -2837,6 +2855,47 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") lookup = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model" || a == "--dflash2") o.draft_model = val();
+        else if (a == "--dmtp") o.dmtp_dir = val();
+        else if (a == "--dmtp-weights") {
+            std::string wf = val();
+            for (char& c : wf) c = (char) std::tolower((unsigned char) c);
+            if (wf != "auto" && wf != "nvfp4" && wf != "q8" && wf != "bf16") {
+                std::fprintf(stderr, "strata-poly: --dmtp-weights %s: expected auto, nvfp4, q8, or bf16\n", wf.c_str());
+                return 2;
+            }
+            o.dmtp_weights = wf;
+        }
+        else if (a == "--dmtp-full-window") {
+            const char* raw = val();
+            if (std::strcmp(raw, "auto") == 0) {
+                o.dmtp_full_window = -1;
+            } else {
+                char* end = nullptr;
+                const long n = std::strtol(raw, &end, 10);
+                if (end == raw || *end != '\0' || n < 0 || n > (1L << 24)) {
+                    std::fprintf(stderr, "strata-poly: --dmtp-full-window %s: expected auto or an integer >= 0\n", raw);
+                    return 2;
+                }
+                o.dmtp_full_window = (int) n;
+            }
+        }
+        else if (a == "--dmtp-conf-cut") {
+            const char* raw = val();
+            if (std::strcmp(raw, "auto") == 0) {
+                o.dmtp_conf_cut = -1.f;
+            } else if (std::strcmp(raw, "off") == 0 || std::strcmp(raw, "none") == 0) {
+                o.dmtp_conf_cut = 0.f;
+            } else {
+                char* end = nullptr;
+                const float x = std::strtof(raw, &end);
+                if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 1.f) {
+                    std::fprintf(stderr, "strata-poly: --dmtp-conf-cut %s: expected auto, off, or a float in [0, 1]\n",
+                                 raw);
+                    return 2;
+                }
+                o.dmtp_conf_cut = x;
+            }
+        }
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
@@ -2912,6 +2971,11 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-slots") cache.o.park_slots = std::atoi(val());
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
         else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
+        else if (a == "--conversation-cache-disk-dir") cache.o.disk_dir = val();
+        else if (a == "--conversation-cache-disk-mib") cache.o.disk_mib = std::atoll(val());
+        else if (a == "--conversation-cache-disk-queue-mib") cache.o.disk_queue_mib = std::atoll(val());
+        else if (a == "--conversation-cache-disk-min-tokens") cache.o.disk_min_tokens = std::atoll(val());
+        else if (a == "--conversation-cache-prefault-mib") cache.o.prefault_mib = std::atoll(val());
         else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
@@ -2976,8 +3040,8 @@ int main(int argc, char** argv) {
             for (char& c : tail) c = (char) std::tolower((unsigned char) c);
             return tail == ".gguf";
         };
-        if (!o.draft_model.empty() && !ends_gguf(o.draft_model) && !o.draft_head_q4 && o.draft_vocab < 0 &&
-            o.draft_vocab_file.empty()) {
+        if (!o.draft_model.empty() && o.dmtp_dir.empty() && !ends_gguf(o.draft_model) && !o.draft_head_q4 &&
+            o.draft_vocab < 0 && o.draft_vocab_file.empty()) {
             o.draft_vocab = 0;
         }
     }
@@ -3014,7 +3078,9 @@ int main(int argc, char** argv) {
     if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
         cache.o.pin_mib < 0 || cache.o.pin_mib > most ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
-        cache.min_free_mib > most) {
+        cache.min_free_mib > most || cache.o.disk_mib < 0 || cache.o.disk_mib > most ||
+        cache.o.disk_queue_mib < 0 || cache.o.disk_queue_mib > most || cache.o.disk_min_tokens < 0 ||
+        cache.o.prefault_mib < 0 || cache.o.prefault_mib > most) {
         std::fprintf(stderr, "strata-poly: a cache option is negative or too large\n");
         return 2;
     }

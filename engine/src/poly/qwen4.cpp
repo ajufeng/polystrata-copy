@@ -848,12 +848,18 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     }
     if (!draft_) {
         throw std::runtime_error(
-            "STRATA_POLY_DMTP_DIR requires native Qwen4 MTP (embedded blk.40 or --draft-model mtp-*.gguf)");
+            "--dmtp / STRATA_POLY_DMTP_DIR requires native Qwen4 MTP (embedded blk.40 or --draft-model mtp-*.gguf)");
     }
     ck(cudaStreamSynchronize(cs(st_)), "dmtp load sync");
 
     DmtpDrafter::LoadOptions opts;
-    opts.weights = DmtpDrafter::parse_weight_format(std::getenv("STRATA_POLY_DMTP_WEIGHTS"), DmtpWeightFormat::kAuto);
+    opts.weights = opt_.dmtp_weights.empty()
+                       ? DmtpWeightFormat::kAuto
+                       : DmtpDrafter::parse_weight_format(opt_.dmtp_weights.c_str(), DmtpWeightFormat::kAuto);
+    if (const char* ew = std::getenv("STRATA_POLY_DMTP_WEIGHTS"); ew && *ew) {
+        opts.weights = DmtpDrafter::parse_weight_format(ew, opts.weights);
+    }
+    opts.full_window = opt_.dmtp_full_window;
     if (const char* fw = std::getenv("STRATA_POLY_DMTP_FULL_WINDOW"); fw && *fw) {
         if (std::strcmp(fw, "auto") == 0) opts.full_window = -1;
         else opts.full_window = std::atoi(fw);
@@ -976,20 +982,46 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     dmtp_in_window_out_ = false;
     dmtp_last_anchor_ = -1;
     dmtp_last_offered_ = 0;
+    dmtp_conf_adapt_.base = DmtpConfAdapt::kBase0;
     dmtp_conf_adapt_.reset();
     dmtp_conf_cut_mode_ = 1;
+    if (opt_.dmtp_conf_cut == 0.f) {
+        dmtp_conf_cut_mode_ = 0;
+    } else if (opt_.dmtp_conf_cut > 0.f) {
+        dmtp_conf_adapt_.base = std::clamp(opt_.dmtp_conf_cut, 0.01f, 1.0f);
+        dmtp_conf_adapt_.reset();
+    }
     if (const char* cc = std::getenv("STRATA_POLY_DMTP_CONF_CUT"); cc && *cc) {
-        if (std::strcmp(cc, "0") == 0 || std::strcmp(cc, "off") == 0) dmtp_conf_cut_mode_ = 0;
+        if (std::strcmp(cc, "0") == 0 || std::strcmp(cc, "off") == 0 || std::strcmp(cc, "none") == 0) {
+            dmtp_conf_cut_mode_ = 0;
+        } else if (std::strcmp(cc, "1") == 0 || std::strcmp(cc, "on") == 0 || std::strcmp(cc, "auto") == 0) {
+            dmtp_conf_cut_mode_ = 1;
+            dmtp_conf_adapt_.base = DmtpConfAdapt::kBase0;
+            dmtp_conf_adapt_.reset();
+        } else {
+            char* end = nullptr;
+            const float x = std::strtof(cc, &end);
+            if (end != cc && *end == '\0' && std::isfinite(x)) {
+                if (x <= 0.f) {
+                    dmtp_conf_cut_mode_ = 0;
+                } else {
+                    dmtp_conf_cut_mode_ = 1;
+                    dmtp_conf_adapt_.base = std::clamp(x, 0.01f, 1.0f);
+                    dmtp_conf_adapt_.reset();
+                }
+            }
+        }
     }
 
     std::fprintf(stderr,
                  "strata-poly: DMTP drafter loaded (%s, %d layers, block=%d, taps=%d, slide=%d, l4_win=%d/%s, "
-                 "head=%s, head_vocab=%lld/%d%s%s, conf_cut=%d, %.1f MiB VRAM, capture=%.1f ms)\n",
+                 "head=%s, head_vocab=%lld/%d%s%s, conf_cut=%s%.2f, %.1f MiB VRAM, capture=%.1f ms)\n",
                  d->weight_format_name(), d->config().num_layers, d->block_size(), d->n_taps(),
                  d->config().sliding_window, d->full_ring_window(), d->l4_is_q8() ? "q8_0" : "f16",
                  draft_head_q4_ ? "q4_0" : "native", (long long) active_rows, n_vocab_,
                  !draft_vocab_ids_.empty() ? " (file)" : "", dmtp_early_commit_ ? ", early_commit=1" : "",
-                 dmtp_conf_cut_mode_, (double) d->vram_bytes() / 1048576.0, d->ms_capture);
+                 dmtp_conf_cut_mode_ ? "" : "off/", dmtp_conf_cut_mode_ ? dmtp_conf_adapt_.base : 0.f,
+                 (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     dmtp_ = std::move(d);
 
     if (opt_.window > kSnapPlaces + 1) {
@@ -1007,7 +1039,9 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
 
 void Qwen4::load_block_drafter() {
 #if !defined(STRATA_GPU_METAL)
-    if (const char* dmtp_dir = std::getenv("STRATA_POLY_DMTP_DIR"); dmtp_dir && *dmtp_dir) {
+    std::string dmtp_dir = opt_.dmtp_dir;
+    if (const char* env_dir = std::getenv("STRATA_POLY_DMTP_DIR"); env_dir && *env_dir) dmtp_dir = env_dir;
+    if (!dmtp_dir.empty()) {
         load_dmtp_drafter(dmtp_dir);
         return;
     }
