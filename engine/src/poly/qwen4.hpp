@@ -10,6 +10,9 @@
 
 #include "basinkv.hpp"
 #include "dflash2_poly.hpp"
+#if !defined(STRATA_GPU_METAL)
+#include "dmtp_poly.hpp"
+#endif
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -48,8 +51,16 @@ protected:
     void check_draft_block() override;
     void load_drafter() override;
     void load_block_drafter() override;
+#if !defined(STRATA_GPU_METAL)
+    bool own_blocks() const override { return df2_ != nullptr || dmtp_ != nullptr; }
+    int draft_block_cap() const override {
+        if (dmtp_) return std::min(opt_.window, dmtp_->block_size());
+        return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window;
+    }
+#else
     bool own_blocks() const override { return df2_ != nullptr; }
     int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
+#endif
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
@@ -341,6 +352,12 @@ private:
     void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
+#if !defined(STRATA_GPU_METAL)
+    bool load_dmtp_drafter(const std::string& dir);
+    void dmtp_record_prompt_tap(const float* src_f32_dev, int slot, int64_t p0, int n);
+    void flush_dmtp_pending();
+    void upload_dmtp_ring(int64_t pos0, int64_t n);
+#endif
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
 
     std::vector<Block> blocks_;
@@ -511,6 +528,41 @@ private:
     bool df2_early_commit_ = false;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
+
+#if !defined(STRATA_GPU_METAL)
+    // Opt-in DMTP speculative drafter (STRATA_POLY_DMTP_DIR, co-loaded with native MTP)
+    static constexpr int kDmtpStageRows = 256;
+    static constexpr int kDmtpUploadRows = 64;
+    std::unique_ptr<DmtpDrafter> dmtp_;
+    std::vector<int> dmtp_next_tap_slot_;   ///< il -> tap slot (for tap_layer + 1 < n_layer_)
+    int dmtp_l39_slot_ = -1;                ///< tap slot for final output_hc (tap_layer == n_layer_ - 1)
+    float* d_dmtp_h_mtp_ = nullptr;         ///< device [n_embd_] pre-head MTP hidden state
+    Likeliest* d_dmtp_t1_ = nullptr;        ///< device Likeliest {token, prob} for T1
+    float* d_dmtp_backup_ = nullptr;        ///< device backup of landing() across keep() replay
+    uint16_t* d_dmtp_bf16_stage_ = nullptr; ///< device [kDmtpStageRows, n_embd_] BF16 prompt tap conversion buffer
+    uint16_t* d_dmtp_bf16_upload_ = nullptr;///< device [kDmtpUploadRows, n_taps * n_embd_] BF16 upload staging
+    std::vector<uint16_t> h_dmtp_ring_;     ///< lazy host BF16 ring [dmtp_ring_cap_, n_taps * n_embd_]
+    int64_t dmtp_ring_cap_ = 0;
+    void* ev_dmtp_tap_ = nullptr;
+    void* ev_mtp_done_ = nullptr;
+    int64_t dmtp_pending_pos0_ = 0;
+    int dmtp_pending_n_ = 0;
+    int64_t dmtp_early_pos0_ = 0;
+    int dmtp_early_n_ = 0;
+    int64_t dmtp_win_pos0_ = 0;
+    int dmtp_win_n_ = 0;
+    int dmtp_row_off_ = 0;
+    bool dmtp_early_commit_ = false;
+    bool dmtp_in_replay_ = false;
+    bool dmtp_ring_dirty_ = false;
+    bool dmtp_in_window_out_ = false;
+    int dmtp_conf_cut_mode_ = 1;            ///< STRATA_POLY_DMTP_CONF_CUT=0|1|auto (default 1: 0.65x cutoff)
+    DmtpConfAdapt dmtp_conf_adapt_;
+    int32_t dmtp_last_anchor_ = -1;
+    int dmtp_last_offered_ = 0;
+    int32_t dmtp_last_toks_[DmtpDrafter::kMaxDrafts] = {};
+    float dmtp_last_probs_[DmtpDrafter::kMaxDrafts] = {};
+#endif
     bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;
 
