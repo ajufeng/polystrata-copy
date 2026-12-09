@@ -80,12 +80,95 @@ inline double ms_since(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
 
+/// Unrecoverable sticky GPU context error (device fault, command buffer failure, illegal memory access, etc.).
+/// Under `--serve` the engine ends itself immediately via `std::_Exit(3)` so the server can restart it cleanly.
+struct FatalGpuError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+/// True when a GPU runtime error string describes a sticky/unrecoverable context fault rather than a
+/// recoverable error such as out-of-memory or invalid argument.
+inline bool is_fatal_gpu_error_text(const char* text) noexcept {
+    if (!text || !*text) return false;
+    static constexpr const char* kPhrases[] = {
+        "command buffer failed",
+        "sycl kernel or command failed",
+        "illegal memory access",
+        "illegal address",
+        "unspecified launch failure",
+        "launch failure",
+        "hardware exception",
+        "illegal instruction",
+        "misaligned address",
+        "uncorrectable ecc",
+        "launch timed out",
+        "device-side assert",
+        "device lost",
+        "context is destroyed",
+    };
+    const auto lower_ascii = [](unsigned char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+    };
+    for (const char* phrase : kPhrases) {
+        for (const char* p = text; *p; ++p) {
+            const char* a = p;
+            const char* b = phrase;
+            while (*a && *b && lower_ascii(static_cast<unsigned char>(*a)) == *b) {
+                ++a;
+                ++b;
+            }
+            if (!*b) return true;
+        }
+    }
+    return false;
+}
+
+/// True when an arbitrary exception message (`e.what()`) describes a sticky fatal GPU fault. Rejects host file I/O,
+/// SHM, and request-validation prefixes so a file path containing words like "device lost" is never misclassified.
+inline bool is_fatal_gpu_error_message(const char* text) noexcept {
+    if (!text || !*text) return false;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (!*text) return false;
+    static constexpr const char* kNonGpuPrefixes[] = {
+        "cannot open ",
+        "cannot write ",
+        "cannot read ",
+        "cannot create ",
+        "cannot rename ",
+        "cannot stat ",
+        "cannot remove ",
+        "bad shm ",
+        "the file cannot ",
+        "the prompt ",
+        "prompt ",
+        "expected: ",
+        "bad request",
+        "unsupported model:",
+    };
+    const auto lower_ascii = [](unsigned char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+    };
+    for (const char* prefix : kNonGpuPrefixes) {
+        const char* a = text;
+        const char* b = prefix;
+        while (*a && *b && lower_ascii(static_cast<unsigned char>(*a)) == *b) {
+            ++a;
+            ++b;
+        }
+        if (!*b) return false;
+    }
+    return is_fatal_gpu_error_text(text);
+}
+
 // A failed call also leaves its error for cudaGetLastError(), where the check after the next kernel launch would
 // find it and fail a later request with it.  The exception reports it, so it is taken back.
 inline void ck(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return;
+    const char* err = cudaGetErrorString(e);
     cudaGetLastError();
-    throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    const std::string msg = std::string(what) + ": " + (err ? err : "unknown error");
+    if (is_fatal_gpu_error_text(err)) throw FatalGpuError(msg);
+    throw std::runtime_error(msg);
 }
 
 // 2D row copy avoiding cross-VMM-piece hipMemcpy2D (ROCm/clr#301, #554): 1D hipMemcpy succeeds across hipMemMap

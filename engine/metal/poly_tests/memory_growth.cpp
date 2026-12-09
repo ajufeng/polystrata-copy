@@ -522,6 +522,203 @@ int main() {
                     "post-swap layer 1 route_card() diverged from Engine::route_cached()");
             ck(g::graph_exec_destroy(exec0));
         }
+        // Fatal GPU error classification (`is_fatal_gpu_error_text` / `is_fatal_gpu_error_message` + `ck`) and `kv_fmt_name`.
+        {
+            using strata::poly::FatalGpuError;
+            using strata::poly::KvFmt;
+            using strata::poly::is_fatal_gpu_error_message;
+            using strata::poly::is_fatal_gpu_error_text;
+            using strata::poly::kv_fmt_name;
+
+            require(!is_fatal_gpu_error_text(nullptr), "null text classified as fatal");
+            require(!is_fatal_gpu_error_text(""), "empty text classified as fatal");
+            require(!is_fatal_gpu_error_message(nullptr), "null message classified as fatal");
+            require(!is_fatal_gpu_error_message(""), "empty message classified as fatal");
+            for (const char* benign : {"no error", "out of memory", "invalid argument", "device not ready",
+                                       "operation not supported on Metal", "prompt exceeds context", "uncorrectable"}) {
+                require(!is_fatal_gpu_error_text(benign), "recoverable error misclassified as fatal text");
+                require(!is_fatal_gpu_error_message(benign), "recoverable error misclassified as fatal message");
+            }
+            for (const char* host_err : {"cannot open /tmp/device lost/m.gguf",
+                                         "CANNOT OPEN /tmp/device lost/m.gguf",
+                                         "cannot write /tmp/uncorrectable ecc/profile.txt",
+                                         "bad shm picture segment: device lost",
+                                         "the prompt mentions device lost",
+                                         "prompt mentions command buffer failed",
+                                         "expected: GEN <max_new> (device lost)",
+                                         "unsupported model: /tmp/device lost/model.gguf"}) {
+                require(!is_fatal_gpu_error_message(host_err), "host/file/request error misclassified as fatal GPU");
+            }
+            for (const char* fatal : {"command buffer failed", "COMMAND BUFFER FAILED",
+                                      "SYCL kernel or command failed", "eval: sycl kernel or command failed",
+                                      "eval: an illegal memory access was encountered",
+                                      "cudaStreamSynchronize: Illegal Address", "unspecified launch failure",
+                                      "launch failure", "hardware exception", "illegal instruction",
+                                      "misaligned address", "eval: uncorrectable ECC error encountered",
+                                      "launch timed out", "device-side assert triggered",
+                                      "device lost", "context is destroyed"}) {
+                require(is_fatal_gpu_error_text(fatal), "fatal GPU error phrase not detected in text");
+                require(is_fatal_gpu_error_message(fatal), "fatal GPU error phrase not detected in message");
+            }
+
+            // ck(cudaSuccess) does not throw
+            strata::poly::ck(cudaSuccess, "noop");
+
+            // ck(kErrorLaunchFailure) throws FatalGpuError ("command buffer failed")
+            bool threw_fatal = false;
+            try {
+                strata::poly::ck(g::kErrorLaunchFailure, "eval");
+            } catch (const FatalGpuError& e) {
+                threw_fatal = std::string(e.what()) == "eval: command buffer failed";
+            }
+            require(threw_fatal, "ck(kErrorLaunchFailure) did not throw FatalGpuError with expected message");
+
+            // ck(kErrorMemoryAllocation) and ck(kErrorInvalidValue) throw plain std::runtime_error, NOT FatalGpuError
+            for (const auto& tc : std::vector<std::pair<g::Error, const char*>>{
+                     {g::kErrorMemoryAllocation, "alloc: out of memory"},
+                     {g::kErrorInvalidValue, "alloc: invalid argument"}}) {
+                bool threw_plain = false;
+                try {
+                    strata::poly::ck(tc.first, "alloc");
+                } catch (const FatalGpuError&) {
+                    require(false, "recoverable error unexpectedly threw FatalGpuError");
+                } catch (const std::runtime_error& e) {
+                    threw_plain = std::string(e.what()) == tc.second;
+                }
+                require(threw_plain, "recoverable error did not throw plain std::runtime_error with expected message");
+            }
+
+            // kv_fmt_name maps every KvFmt enum value accurately
+            require(std::string(kv_fmt_name(KvFmt::kFp16)) == "fp16", "kv_fmt_name(kFp16)");
+            require(std::string(kv_fmt_name(KvFmt::kQ8_0)) == "q8_0", "kv_fmt_name(kQ8_0)");
+            require(std::string(kv_fmt_name(KvFmt::kQ4_0)) == "q4_0", "kv_fmt_name(kQ4_0)");
+            require(std::string(kv_fmt_name(KvFmt::kFp8)) == "fp8", "kv_fmt_name(kFp8)");
+            require(std::string(kv_fmt_name(KvFmt::kInt8)) == "int8", "kv_fmt_name(kInt8)");
+            require(std::string(kv_fmt_name(KvFmt::kInt8K)) == "int8k", "kv_fmt_name(kInt8K)");
+            require(std::string(kv_fmt_name(KvFmt::kNvfp4)) == "nvfp4", "kv_fmt_name(kNvfp4)");
+            require(std::string(kv_fmt_name(KvFmt::kAuto)) == "fp16", "kv_fmt_name(kAuto) default");
+        }
+        // Split Metal whole-pass chunk recording: partial `made` chunks must be destroyed and removed from
+        // `graphs_`/`rec_made_` (and `passes_` left empty) when a later chunk throws or returns nullptr.
+        {
+            class SplitChunkCleanupEngine final : public strata::poly::Engine {
+            public:
+                bool throw_on_layer1 = false;
+                bool null_after_layer0 = false;
+                int reset_calls = 0;
+                int layers_ran = 0;
+                float pass_buf[4] = {1.f, 2.f, 3.f, 4.f};
+                void* scratch = nullptr;
+
+                SplitChunkCleanupEngine() {
+                    opt_.metal_balanced = false;
+                    opt_.kv_grow = false;
+                    opt_.max_context = 16;
+                    opt_.window = 1;
+                    opt_.graphs = true;
+                    opt_.gpu_experts = false;
+                    metal_whole_chunk_ = 1;
+                    n_layer_ = 3;
+                    lo_ = 0;
+                    hi_ = 3;
+                    n_embd_ = 4;
+                    rows_ = 1;
+                    n_moe_ = 0;
+                    n_expert_ = 0;
+                    n_used_ = 0;
+                    cached_ = 0;
+                    g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+                    scratch = dmalloc(64, "test split chunk scratch");
+                    d_slots_ = static_cast<void**>(dmalloc(16, "test split chunk slots"));
+                    h_r_ = static_cast<float*>(hmalloc(4 * sizeof(float), "test h_r"));
+                    r_ = static_cast<float*>(dmalloc(4 * sizeof(float), "test r"));
+                    h_at_ = static_cast<int64_t*>(hmalloc(2 * sizeof(int64_t), "test h_at"));
+                    at_ = static_cast<int64_t*>(dmalloc(2 * sizeof(int64_t), "test at"));
+                    pass_ = pass_buf;
+                    pass_at_ = 0;
+                    layers_.resize(3);
+                    for (auto& l : layers_) {
+                        l.fixed = true;
+                        l.moe = false;
+                    }
+                    seqs_.resize(1);
+                }
+
+                void run_one() {
+                    int32_t tok = 1;
+                    run(&tok, 1);
+                }
+                void set_rec_off(int v) { rec_off_ = v; }
+                size_t graph_count() const { return graphs_.size(); }
+                size_t rec_made_count() const { return rec_made_.size(); }
+                size_t pass_count() const { return passes_.size(); }
+                bool moe_left_dirty() const { return moe_left_ || moe_left_scale_ != nullptr; }
+
+            protected:
+                void alloc_caches() override {}
+                void load_geometry() override {}
+                void load_layer(int) override {}
+                size_t recurrent_floats() const override { return 0; }
+                size_t card_row_bytes() const override { return 0; }
+                void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+                void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+                void assign_scratch() override {}
+                int widest() const override { return 1; }
+                int streams() const override { return 1; }
+                void reset_call() override { ++reset_calls; }
+                void layer_head(Layer&, int il, int) override {
+                    ++layers_ran;
+                    ck(g::memset_async(scratch, il + 1, 16, static_cast<g::Stream>(st_)));
+                    if (il == 0) {
+                        moe_left_ = true;
+                        moe_left_scale_ = pass_buf;
+                        if (null_after_layer0 && !direct_) rec_off_ = 1;
+                    }
+                    if (il == 1 && throw_on_layer1) {
+                        throw std::runtime_error("injected split chunk 1 failure");
+                    }
+                }
+                void layer_tail(Layer&, int, int) override {}
+                void output_rows(int, int, float*) override {}
+                void route(int, const float*, int32_t, int*, float*, float*) const override {}
+                void moe_shared(const Layer&, int, int) override {}
+                void save_layer(int, int64_t, uint8_t*) override {}
+            };
+
+            SplitChunkCleanupEngine split;
+            // 1) Exception on chunk 1: chunk 0's recorded Metal graph must be destroyed and rolled back.
+            split.throw_on_layer1 = true;
+            bool caught = false;
+            try {
+                split.run_one();
+            } catch (const std::runtime_error& e) {
+                caught = std::string(e.what()) == "injected split chunk 1 failure";
+            }
+            require(caught, "expected split chunk 1 exception");
+            require(split.graph_count() == 0, "chunk 0 graph leaked in graphs_ after chunk 1 throw");
+            require(split.rec_made_count() == 0, "chunk 0 graph leaked in rec_made_ after chunk 1 throw");
+            require(split.pass_count() == 0, "passes_ not empty after chunk 1 throw");
+            require(!split.moe_left_dirty(), "moe_left_ not reset after chunk 1 throw");
+            require(split.reset_calls >= 2, "reset_call() was not invoked on chunk 1 throw rollback");
+
+            // 2) nullptr return on chunk 1 (!ok): chunk 0's graph destroyed, falls back cleanly to run_direct.
+            split.throw_on_layer1 = false;
+            split.null_after_layer0 = true;
+            split.layers_ran = 0;
+            split.run_one();
+            require(split.graph_count() == 0, "chunk 0 graph leaked in graphs_ after chunk 1 nullptr");
+            require(split.rec_made_count() == 0, "chunk 0 graph leaked in rec_made_ after chunk 1 nullptr");
+            require(split.pass_count() == 0, "passes_ not empty after chunk 1 nullptr fallback");
+            require(split.layers_ran == 4, "expected 1 recorded layer + 3 direct fallback layers");
+
+            // 3) Clean split recording succeeds and caches all 3 chunk graphs.
+            split.null_after_layer0 = false;
+            split.set_rec_off(0);
+            split.run_one();
+            require(split.graph_count() == 3, "expected 3 recorded split chunk graphs");
+            require(split.rec_made_count() == 3, "expected 3 rec_made_ entries");
+            require(split.pass_count() == 3, "expected 3 passes_ entries");
+        }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }

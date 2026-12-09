@@ -628,12 +628,14 @@ void flush(StreamImpl* s, FlushReason reason = FlushReason::Other) {
 #endif
     s->fallback_residency = false;
     const auto value = ++s->submitted;
-    s->cb->encodeSignalEvent(s->tl, value);
     const auto completion = s->completion;
     bool injected_failure = false;
 #if defined(STRATA_METAL_TESTING)
     injected_failure = r.fail_next.exchange(false);
 #endif
+    // A real failed Metal command buffer never executes its trailing encodeSignalEvent; skip signaling on
+    // injected test failures too so wait_value() cannot race ahead of addCompletedHandler on the timeline fast path.
+    if (!injected_failure) s->cb->encodeSignalEvent(s->tl, value);
     s->cb->addCompletedHandler([completion, value, holds, icb_holds, host_fns, injected_failure, prof_lvl, prof_meta, prof_cat, is_blit](MTL::CommandBuffer* cb) mutable {
         const bool ok = !injected_failure && cb->status() != MTL::CommandBufferStatusError;
         if (__builtin_expect(prof_lvl > 0, 0) && ok) {

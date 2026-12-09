@@ -7,6 +7,7 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "engine.hpp"
+#include "runtime.hpp"
 #include "sampler.hpp"
 #include "guesses.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -70,6 +71,24 @@ using strata::poly::Options;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+bool is_fatal_gpu_exception(const std::exception& e) noexcept {
+    return dynamic_cast<const strata::poly::FatalGpuError*>(&e) != nullptr ||
+           strata::poly::is_fatal_gpu_error_message(e.what());
+}
+
+[[noreturn]] void exit_poly_fatal_gpu(const char* what) {
+    std::string clean = (what && *what) ? what : "unknown error";
+    for (char& c : clean) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+    std::fprintf(stderr, "strata serve: fatal GPU error (%s): the engine ends so that the server can start it again\n",
+                 clean.c_str());
+    std::fflush(stderr);
+    std::printf("ERR fatal GPU error: %s\n", clean.c_str());
+    std::fflush(stdout);
+    std::_Exit(3);
+}
 
 int64_t unix_ms_now() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1151,6 +1170,7 @@ bool save_pin_file(Session& ss, const std::filesystem::path& path,
     try {
         if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
     } catch (const std::exception& e) {
+        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
         ok = false;
         why = e.what();
     }
@@ -1267,6 +1287,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         try {
             if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
         } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             ok = false;
             why = e.what();
         }
@@ -1322,11 +1343,13 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
             }
         }
     } catch (const std::exception& e) {
+        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
         // the engine's state is unknown now, as after a request that failed
         ss.kept.drop();
         try {
             engine.reset();
         } catch (const std::exception& again) {
+            if (is_fatal_gpu_exception(again)) exit_poly_fatal_gpu(again.what());
             std::printf("FATAL %s\n", again.what());
             std::fflush(stdout);
             return false;
@@ -1431,6 +1454,7 @@ int serve(Session& ss) {
             std::fflush(stdout);
             return true;
         } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
             std::printf("ERR %s\n", e.what());
             std::fflush(stdout);
@@ -1495,6 +1519,7 @@ int serve(Session& ss) {
             try {
                 engine.keep_step(kept.data());
             } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
@@ -1683,6 +1708,7 @@ int serve(Session& ss) {
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
                             free_mib, engine.max_rows());
             } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::printf("ERR VRAM: %s\n", e.what());
             }
             std::fflush(stdout);
@@ -2015,12 +2041,17 @@ int serve(Session& ss) {
                 std::printf("YIELDED %d %lld\n", gives_to, (long long) r.gave_way);
             }
         } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             pictures.release_views();
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
-            try { engine.end_read(); } catch (const std::exception&) {}
-            try { engine.reset(); } catch (const std::exception&) {}
+            try { engine.end_read(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+            try { engine.reset(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
             std::printf("ERR %s\n", e.what());
             std::fflush(stdout);
             continue;
@@ -2066,6 +2097,7 @@ int serve(Session& ss) {
                 if (!ahead) engine.copy_seq(0, admit + 1);   // (one read ahead is in its slot's sequence already)
                 sl.held = ahead ? ids : ss.kept.seq();
             } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
@@ -2096,6 +2128,7 @@ int serve(Session& ss) {
             try {
                 engine.step(seqs.data(), last.data(), (int) seqs.size());
             } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
@@ -2930,6 +2963,7 @@ int main(int argc, char** argv) {
         if (want_serve) std::fprintf(stderr, "strata-poly: the engine ends (exit code %d)\n", rc);
         return rc;
     } catch (const std::exception& e) {
+        if (want_serve && is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
         std::fprintf(stderr, "strata-poly: %s\n", e.what());
         if (want_serve) {
             std::printf("ERR %s\n", e.what());

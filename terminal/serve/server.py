@@ -180,6 +180,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     EngineSilent,
     EngineStarting,
     EngineStuck,
+    FATAL_GPU_ERR_SUBSTRINGS,
     FATAL_PREFIXES,
     GpuBusy,
     HIP_IGPU_ARCHS,
@@ -229,6 +230,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     hook_reason,
     hook_text,
     igpu_cards,
+    is_fatal_gpu_error_line,
     layer_split_of,
     layer_split_value,
     learned_profile_args,
@@ -1225,6 +1227,7 @@ class StrataEngine:
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
+        terminated_by_pump = False
         for line in proc.stdout:
             if self.proc is proc:
                 self._last_output_at = time.monotonic()
@@ -1242,11 +1245,22 @@ class StrataEngine:
                 if self.proc is proc:
                     self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
                     self.ended = True
+                terminated_by_pump = True
                 try:
                     proc.terminate()
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
+            if is_fatal_gpu_error_line(line):
+                if self.proc is proc:
+                    self.last_err = "fatal GPU error: " + line[4:].strip()
+                    self.ended = True
+                terminated_by_pump = True
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                break
             if line.startswith("BSTAT"):
                 sample = parse_batch_window_sample(line)
                 if sample is not None and self.proc is proc:
@@ -1288,11 +1302,30 @@ class StrataEngine:
             rc = proc.poll() if hasattr(proc, "poll") else getattr(proc, "returncode", None)
             if rc is not None:
                 self._last_exit_code = rc
-            if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
+            if line and line.startswith("ERR") and not (self.last_err or "").startswith("fatal GPU error"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        if terminated_by_pump and hasattr(proc, "wait"):
+            rc = None
+            try:
+                rc = proc.wait(timeout=ENGINE_TERM_WAIT_S)
+                if rc is None:
+                    rc = getattr(proc, "returncode", None)
+            except subprocess.TimeoutExpired:
+                if hasattr(proc, "kill"):
+                    try:
+                        proc.kill()
+                        rc = proc.wait(timeout=ENGINE_KILL_WAIT_S)
+                        if rc is None:
+                            rc = getattr(proc, "returncode", None)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            except OSError:
+                pass
+            if rc is not None and self.proc is proc:
+                self._last_exit_code = rc
         if unasked:
             self._note_unasked_exit(proc, log)
 
@@ -1546,6 +1579,7 @@ class StrataEngine:
                 raise EngineDied("the engine ended")
             line = line.strip()
             if line.startswith("ERR"):
+                self._raise_if_fatal_gpu(line)
                 raise ValueError(line[4:].strip() or "the engine refused the VRAM command")
             if line.startswith("VRAM "):
                 out = {}
@@ -3357,6 +3391,8 @@ class StrataEngine:
                 continue
             if head == "FATAL":
                 raise EngineDied(line[6:].strip() or "the engine ended during a session restore")
+            if head == "ERR":
+                self._raise_if_fatal_gpu(line.strip())
             if head == "SERR":
                 parts = line.rstrip("\r\n").split(" ", 3)
                 if len(parts) != 4 or parts[1] not in SessionRefused.STATUS or parts[2] not in ("0", "1"):
@@ -3390,18 +3426,28 @@ class StrataEngine:
             return
         try:
             if self.proc.poll() is None:
-                try:
-                    # STOP first: a request still running ends at its next step instead of being waited for (the
-                    # engine reads stdin on its own thread; QUIT behind a long answer would sit in its queue).
-                    # #6055: marked first, so that request fails (EngineClosing) instead of ending as a reply
+                if getattr(self, "ended", False):
                     self.closing = True
-                    self.proc.stdin.write("STOP\nQUIT\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
-                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    if getattr(self.proc, "stdin", None) is not None:
+                        try:
+                            self.proc.stdin.close()
+                        except (OSError, ValueError):
+                            pass
                     self.proc.terminate()
                     self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
+                else:
+                    try:
+                        # STOP first: a request still running ends at its next step instead of being waited for (the
+                        # engine reads stdin on its own thread; QUIT behind a long answer would sit in its queue).
+                        # #6055: marked first, so that request fails (EngineClosing) instead of ending as a reply
+                        self.closing = True
+                        self.proc.stdin.write("STOP\nQUIT\n")
+                        self.proc.stdin.flush()
+                        self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
+                        self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        self.proc.terminate()
+                        self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             try:

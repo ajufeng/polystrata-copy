@@ -12,11 +12,83 @@ int main(int argc,char** argv){
     const bool fp16_only=requested=="qwen35moe-fp16";
     const std::string arch=fp16_only?"qwen35moe":requested;
     const int head_dim=fp16_only?48:64;
-    const bool lfm=arch=="lfm2moe",qwen=arch=="qwen35moe",gemma=arch=="gemma4",glm=arch=="glm5-next",deep=arch=="deepseek4";
-    if(!lfm && !qwen && !gemma && !glm && !deep)return 2;
+    const bool lfm=arch=="lfm2moe",qwen=arch=="qwen35moe",gemma=arch=="gemma4",glm=arch=="glm5-next",deep=arch=="deepseek4",
+               ink=arch=="inkling2_loop";
+    if(!lfm && !qwen && !gemma && !glm && !deep && !ink)return 2;
     gguf_set_val_str(file,"general.architecture",arch.c_str());
     auto integer=[&](const char* key,int v){gguf_set_val_u32(file,(arch+"."+key).c_str(),v);};
     auto real=[&](const char* key,float v){gguf_set_val_f32(file,(arch+"."+key).c_str(),v);};
+    auto tensor=[&](std::string name,std::vector<int64_t> shape,bool quant=false,bool norm=false){
+        auto* t=ggml_new_tensor(ctx,quant?GGML_TYPE_Q8_0:GGML_TYPE_F32,shape.size(),shape.data());ggml_set_name(t,name.c_str());
+        std::vector<float> values(ggml_nelements(t));
+        for(size_t i=0;i<values.size();++i)values[i]=norm?1.f:.03f*std::sin(float(i)*.079f+float(name.size()));
+        if(quant)ggml_quantize_chunk(GGML_TYPE_Q8_0,values.data(),t->data,0,values.size()/shape[0],shape[0],nullptr);
+        else std::copy(values.begin(),values.end(),static_cast<float*>(t->data));
+        gguf_add_tensor(file,t);
+    };
+    if(ink){
+        constexpr int kLayers=4,kEmbd=256,kVocab=64,kFfExp=256,kExp=4,kUsed=2,kHead=2,kKv=1,kDim=128,kRel=16,kTaps=4,kWin=16,kRank=32;
+        const uint32_t swa[kLayers]={1u,1u,0u,1u};
+        integer("block_count",kLayers);integer("embedding_length",kEmbd);integer("vocab_size",kVocab);
+        real("attention.layer_norm_rms_epsilon",1e-6f);
+        integer("expert_count",kExp);integer("expert_used_count",kUsed);integer("expert_feed_forward_length",kFfExp);
+        integer("attention.head_count",kHead);integer("attention.head_count_kv",kKv);
+        integer("attention.key_length",kDim);integer("attention.value_length",kDim);
+        integer("attention.relative_length",kRel);real("attention.qk_clip",1.0f);real("attention.relative_clip",1.0f);
+        integer("attention.log_scale_floor",1);real("attention.log_scale_alpha",0.0f);
+        integer("attention.sliding_window",kWin);integer("shortconv.l_cache",kTaps);
+        integer("attn_res.block_size",1);real("activation.situ_beta",1.0f);real("activation.situ_linear_beta",0.0f);
+        integer("loop.start",1);integer("loop.end",3);integer("loop.count",2);integer("loop.gate_rank",kRank);
+        gguf_set_arr_data(file,"inkling2_loop.attention.sliding_window_pattern",GGUF_TYPE_UINT32,swa,kLayers);
+        tensor("token_embd.weight",{kEmbd,kVocab},true);
+        tensor("token_embd_norm.weight",{kEmbd},false,true);
+        tensor("output_res_query.weight",{kEmbd});
+        tensor("output_norm.weight",{kEmbd},false,true);
+        const char* ctrl_names[4]={"q","k","v","ffn"};
+        for(int il=0;il<kLayers;++il){
+            const std::string p="blk."+std::to_string(il)+".";
+            const int hq=kHead*kDim,kv=kKv*kDim;
+            tensor(p+"attn_q.weight",{kEmbd,hq},true);
+            tensor(p+"attn_k.weight",{kEmbd,kv},true);
+            tensor(p+"attn_v.weight",{kEmbd,kv},true);
+            tensor(p+"attn_output.weight",{hq,kEmbd},true);
+            tensor(p+"attn_gate.weight",{kEmbd,hq},true);
+            tensor(p+"attn_rel.weight",{kEmbd,kRel*kHead},true);
+            tensor(p+"attn_sink_proj.weight",{kEmbd,kHead},true);
+            tensor(p+"attn_q_clip.weight",{kDim,kHead},false,true);
+            tensor(p+"attn_rel_clip.weight",{kRel,kHead},false,true);
+            tensor(p+"attn_rel_bias.weight",{kRel,kWin});
+            tensor(p+"attn_k_conv.weight",{kTaps,kv});
+            tensor(p+"attn_v_conv.weight",{kTaps,kv});
+            tensor(p+"attn_post_conv.weight",{kTaps,kEmbd});
+            tensor(p+"ffn_post_conv.weight",{kTaps,kEmbd});
+            if(swa[il]){
+                tensor(p+"attn_norm.weight",{kEmbd},false,true);
+            }else{
+                tensor(p+"attn_q_inp_norm.weight",{kEmbd},false,true);
+                tensor(p+"attn_k_inp_norm.weight",{kEmbd},false,true);
+                tensor(p+"attn_v_inp_norm.weight",{kEmbd},false,true);
+                tensor(p+"attn_k_conv_proj.weight",{kEmbd,kTaps*kKv},true);
+                tensor(p+"attn_v_conv_proj.weight",{kEmbd,kTaps*kKv},true);
+            }
+            if(il>0)tensor(p+"attn_res_query.weight",{kEmbd,swa[il]?1:3});
+            tensor(p+"ffn_res_query.weight",{kEmbd});
+            tensor(p+"ffn_norm.weight",{kEmbd},false,true);
+            if(il>=1 && il<3){
+                tensor(p+"loop_msg_query.weight",{kEmbd,4});
+                for(const char* cn:ctrl_names){
+                    const std::string pre=p+"loop_"+cn+"_ctrl_";
+                    tensor(pre+"down.weight",{2*kEmbd,kRank});
+                    tensor(pre+"gain.weight",{kRank,kEmbd});
+                    tensor(pre+"forget.weight",{kRank,kEmbd});
+                }
+            }
+            tensor(p+"ffn_gate_inp.weight",{kEmbd,kExp});
+            tensor(p+"ffn_gate_up_exps.weight",{kEmbd,2*kFfExp,kExp},true);
+            tensor(p+"ffn_down_exps.weight",{kFfExp,kEmbd,kExp},true);
+        }
+        bool ok=gguf_write_to_file(file,argv[1],false);gguf_free(file);ggml_free(ctx);return ok?0:1;
+    }
     integer("block_count",(qwen||deep||glm)?3:2);if(qwen||glm)integer("nextn_predict_layers",1);integer("embedding_length",256);integer("vocab_size",256);integer("expert_count",4);
     integer("expert_used_count",2);integer("expert_feed_forward_length",256);integer("attention.head_count",4);
     integer("shortconv.l_cache",3);integer("expert_gating_func",2);real("attention.layer_norm_rms_epsilon",1e-5f);real("rope.freq_base",10000);
@@ -39,14 +111,6 @@ int main(int argc,char** argv){
             integer("expert_gating_func",4);real("attention.compress_rope_freq_base",10000);
             uint32_t ratios[]={0,4,128};gguf_set_arr_data(file,"deepseek4.attention.compress_ratios",GGUF_TYPE_UINT32,ratios,3);}
     }
-    auto tensor=[&](std::string name,std::vector<int64_t> shape,bool quant=false,bool norm=false){
-        auto* t=ggml_new_tensor(ctx,quant?GGML_TYPE_Q8_0:GGML_TYPE_F32,shape.size(),shape.data());ggml_set_name(t,name.c_str());
-        std::vector<float> values(ggml_nelements(t));
-        for(size_t i=0;i<values.size();++i)values[i]=norm?1.f:.03f*std::sin(float(i)*.079f+float(name.size()));
-        if(quant)ggml_quantize_chunk(GGML_TYPE_Q8_0,values.data(),t->data,0,values.size()/shape[0],shape[0],nullptr);
-        else std::copy(values.begin(),values.end(),static_cast<float*>(t->data));
-        gguf_add_tensor(file,t);
-    };
     tensor("token_embd.weight",{256,256},true);tensor(lfm?"token_embd_norm.weight":"output_norm.weight",{256},false,true);
     if(gemma)tensor("rope_freqs.weight",{32},false,true);tensor("output.weight",{256,256},true);
     for(int layer=0;layer<((qwen||deep||glm)?3:2);++layer){std::string p="blk."+std::to_string(layer)+".";

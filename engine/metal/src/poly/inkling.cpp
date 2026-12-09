@@ -1124,9 +1124,10 @@ void ink_attend(const InkAttn& c, void* stream) {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
         gpu::metal::Access::R, gpu::metal::Access::W};
     size_t s_p1[10] = {q_b, r_b, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, at_b, 0ULL};
-    const void* r_p2[3] = {nullptr, c.out, c.q8};
-    const gpu::metal::Access m_p2[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-    size_t s_p2[3] = {0ULL, q_b, q8_b};
+    const void* r_p2[4] = {nullptr, c.gate, c.out, c.q8};
+    const gpu::metal::Access m_p2[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
+    size_t s_p2[4] = {0ULL, 0ULL, q_b, q8_b};
     const bool sgr_1h = (fmt == 0 && !env_gqa && per * c.rows <= 32);
     const char* sgr_kernel = sgr_1h ? "ink_attn_128_sg_rows_1h_0" : k_sgr.c_str();
     const uint32_t sgr_th = uint32_t(32 * (sgr_1h ? per : 1) * c.rows), sgr_jth = uint32_t(32 * splits);
@@ -1155,7 +1156,7 @@ void ink_attend(const InkAttn& c, void* stream) {
                 run(sgr_kernel, a, stream, {uint32_t(sgr_1h ? c.n_kv : c.n_kv * n_gqa), uint32_t(splits), uint32_t(n_chunks)},
                     sgr_th, 0, {r_p1, 10, true, nullptr, m_p1, s_p1});
                 run("ink_attn_join_sg_rows", a, stream, {uint32_t(c.n_head), uint32_t(c.rows), 1}, sgr_jth, jshared,
-                    {r_p2, 3, true, nullptr, m_p2, s_p2});
+                    {r_p2, 4, true, nullptr, m_p2, s_p2});
                 return;
             }
         }
@@ -1187,7 +1188,7 @@ void ink_attend(const InkAttn& c, void* stream) {
                 run(sg8_kernel, a, stream, {uint32_t(sg8_1h ? c.n_kv : c.n_kv * n_gqa), uint32_t(c.rows), uint32_t(splits * n_chunks)},
                     sg8_th, sg_shared, {r_p1, 10, true, nullptr, m_p1, s_p1});
                 run("ink_attn_join_sg8", a, stream, {uint32_t(c.n_head), uint32_t(c.rows), 1}, 32, 0,
-                    {r_p2, 3, true, nullptr, m_p2, s_p2});
+                    {r_p2, 4, true, nullptr, m_p2, s_p2});
                 return;
             }
         }
@@ -1201,7 +1202,7 @@ void ink_attend(const InkAttn& c, void* stream) {
         run(k_attn.c_str(), a, stream, {uint32_t(c.n_kv * n_gqa), uint32_t(c.rows), uint32_t(splits)},
             uint32_t(32 * groups), shared, {r_p1, 10, true, nullptr, m_p1, s_p1});
         run("ink_attn_join", a, stream, {uint32_t(c.n_head), uint32_t(c.rows), 1}, 32, 0,
-            {r_p2, 3, true, nullptr, m_p2, s_p2});
+            {r_p2, 4, true, nullptr, m_p2, s_p2});
     } else {
         run(k_attn.c_str(), a, stream, {uint32_t(c.n_kv * n_gqa), uint32_t(c.rows), uint32_t(splits)},
             uint32_t(32 * groups), shared, {a.p, 11, true, nullptr, mfused, sfused});

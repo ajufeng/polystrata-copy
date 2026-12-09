@@ -64,6 +64,19 @@ struct KvFull : std::runtime_error {
 /// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
 
+inline const char* kv_fmt_name(KvFmt fmt) noexcept {
+    switch (fmt) {
+        case KvFmt::kFp16: return "fp16";
+        case KvFmt::kQ8_0: return "q8_0";
+        case KvFmt::kQ4_0: return "q4_0";
+        case KvFmt::kFp8: return "fp8";
+        case KvFmt::kInt8: return "int8";
+        case KvFmt::kInt8K: return "int8k";
+        case KvFmt::kNvfp4: return "nvfp4";
+        default: return "fp16";
+    }
+}
+
 struct Options {
 #if defined(STRATA_GPU_METAL)
     bool metal_optimize = true;
@@ -286,7 +299,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 13;
+constexpr uint32_t kPolyEngineAbiRev = 14;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -826,7 +839,8 @@ protected:
         (void) n;
         return true;
     }
-    bool whole_rec_ = false;   ///< a call's whole pass is being recorded (head, experts and tail of every layer)
+    bool whole_rec_ = false;         ///< a call's whole pass is being recorded (head, experts and tail of every layer)
+    bool whole_chunk_end_ = false;   ///< last layer run of a split whole-pass chunk (blocks cross-layer fusion)
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).
     virtual void router_scores(const Layer& L, int n);
@@ -1167,6 +1181,7 @@ protected:
     size_t metal_warm_bytes_ = 0;
     unsigned metal_growth_samples_ = 0;
     bool metal_host_warning_ = false;
+    int metal_whole_chunk_ = 0;
 #endif
 
     Options opt_;
