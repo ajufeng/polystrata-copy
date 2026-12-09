@@ -8,6 +8,7 @@
 // bytes + 16 UE4M3 scales = 144 B/head at HD=256), so both prompt_attn_warp_kernel and verify_attn execute directly
 // on NVFP4-G16 with zero FWHT-256 overhead and full fused output sigmoid gating + optional Q8_1 quantization.
 #define STRATA_Q81_FASTMATH_DIV 1
+#include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -43,6 +44,51 @@ void checked_launch(const char* what) {
 
 // Default ON on CUDA SM80+ (STRATA_QSA_V3=0 turns OFF, STRATA_QSA_V3=2 forces attn_chunk_v2 for decode).
 std::atomic<int> g_qsa_v3_override{-1};
+std::atomic<int> g_qsa_union_override{-1};
+std::atomic<int> g_qsa_union_cap_override{0};
+
+constexpr int UQ = 8;
+constexpr int UHEADS = 8;
+constexpr int UWIN = 32768;
+constexpr int UWORDS = UWIN / 32;
+constexpr int ULIMIT_MAX = 2048;   // PR #1964: raised from 1280 -> 2048
+constexpr int UFALLBACK = -1;
+
+struct UnionBlock {
+    int id;
+    unsigned membership;   // bit 8 * (cell & 3) + query_in_tile
+};
+
+struct UnionTile {
+    int count;
+    unsigned live;
+    UnionBlock blocks[ULIMIT_MAX];
+};
+
+int qsa_union_mode() {
+    const int ov = g_qsa_union_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov > 0 ? 2 : 0;   // override 1 = all 3 KV formats, 0 = off
+    static const int env_mode = []() {
+        const char* s = std::getenv("STRATA_POLY_QSA_UNION");
+        // Default auto (1) on SM80+: enabled for FP16 KV (validated +0.10..+2.00% on RTX 4090 D with KLD <= 2.1e-5);
+        // STRATA_POLY_QSA_UNION=1 forces all 3 KV formats (FP16/Q8_0/NVFP4); =0 disables completely.
+        if (!s || !s[0]) return 1;
+        return s[0] != '0' ? 2 : 0;
+    }();
+    return env_mode;
+}
+
+int qsa_union_cap_limit() {
+    const int ov = g_qsa_union_cap_override.load(std::memory_order_relaxed);
+    if (ov > 0) return std::min(ov, ULIMIT_MAX);
+    static const int env_cap = []() {
+        const char* s = std::getenv("STRATA_POLY_QSA_UNION_CAP");
+        if (!s || !s[0]) return ULIMIT_MAX;
+        const int v = std::atoi(s);
+        return v < 1 ? 1 : (v > ULIMIT_MAX ? ULIMIT_MAX : v);
+    }();
+    return env_cap;
+}
 
 int qsa_v3_mode() {
     const int ov = g_qsa_v3_override.load(std::memory_order_relaxed);
@@ -144,6 +190,23 @@ __device__ __forceinline__ void q8_put_warp(QB* row_q, int elem_idx, float xi) {
     const int8_t q = strata::kernels::q8_1_quant(xi, d, amax);
     row_q[elem_idx >> 5].qs[elem_idx & 31] = q;
     if ((elem_idx & 31) == 0) row_q[elem_idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
+}
+
+// INT8 KV finite-scale guard on read (#1999): non-finite FP16 scales (inf/NaN) read as 0.0f so 0 * inf != NaN.
+__device__ __forceinline__ uint16_t kv_q8_finite_hbits(uint16_t h) {
+    return (h & 0x7c00u) == 0x7c00u ? 0u : h;
+}
+__device__ __forceinline__ __half kv_q8_finite_half(uint16_t h) {
+    return __ushort_as_half(kv_q8_finite_hbits(h));
+}
+__device__ __forceinline__ __half kv_q8_finite_h(__half h) {
+    return kv_q8_finite_half(__half_as_ushort(h));
+}
+__device__ __forceinline__ float kv_q8_finite_f32(uint16_t h) {
+    return __half2float(kv_q8_finite_half(h));
+}
+__device__ __forceinline__ float kv_q8_finite_hf(__half h) {
+    return __half2float(kv_q8_finite_h(h));
 }
 
 __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
@@ -336,6 +399,7 @@ struct PromptV3Args {
     float* out;
     const float* qg;
     QB* q8_out;
+    const UnionTile* union_tiles;
 };
 
 template <int KIND, int G_MAX, bool GATE, bool DENSE>
@@ -345,6 +409,9 @@ prompt_attn_warp_kernel(PromptV3Args a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3<KIND, G_MAX>& S = *reinterpret_cast<Smem3<KIND, G_MAX>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
+    if constexpr (!DENSE) {
+        if (a.union_tiles && a.union_tiles[qi >> 3].count != UFALLBACK) return;
+    }
     const int G = a.G;
     const int n_head = a.n_head;
     const int n_kv = a.n_kv;
@@ -540,8 +607,8 @@ prompt_attn_warp_kernel(PromptV3Args a) {
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int key = nt * 8 + 2 * lid;
-                    const float ks0 = __half2float(ksc[key * NSC_Q8 + g]);
-                    const float ks1 = __half2float(ksc[(key + 1) * NSC_Q8 + g]);
+                    const float ks0 = kv_q8_finite_hf(ksc[key * NSC_Q8 + g]);
+                    const float ks1 = kv_q8_finite_hf(ksc[(key + 1) * NSC_Q8 + g]);
                     score[nt][0] = fmaf(ks0, acc[nt][0], score[nt][0]);
                     score[nt][1] = fmaf(ks1, acc[nt][1], score[nt][1]);
                     score[nt][2] = fmaf(ks0, acc[nt][2], score[nt][2]);
@@ -667,8 +734,8 @@ prompt_attn_warp_kernel(PromptV3Args a) {
             // Scan all 16 * 8 = 128 FP16 scales (4 halves = 2 half2 per lane) to keep code*scale in FP16 range.
             const __half2* vp = reinterpret_cast<const __half2*>(vsc) + 2 * lane;
             const __half2 p0 = vp[0], p1 = vp[1];
-            float vmax = fmaxf(fmaxf(fabsf(__low2float(p0)), fabsf(__high2float(p0))),
-                               fmaxf(fabsf(__low2float(p1)), fabsf(__high2float(p1))));
+            float vmax = fmaxf(fmaxf(fabsf(kv_q8_finite_hf(__low2half(p0))), fabsf(kv_q8_finite_hf(__high2half(p0)))),
+                               fmaxf(fabsf(kv_q8_finite_hf(__low2half(p1))), fabsf(kv_q8_finite_hf(__high2half(p1)))));
             vmax = warp_max(vmax);
             int shift = 0;
             while (shift < 14 && ldexpf(vmax, -shift) > 256.0f) ++shift;
@@ -687,9 +754,12 @@ prompt_attn_warp_kernel(PromptV3Args a) {
                 uint32_t r[4];
                 ldsm_x4_t(r, smem_addr(v_s + swz16(v_row, KROW, db + v_mat2)));
                 const int g = db >> 1;   // 32-dim scale group covering chunks db and db+1
-                const __half2 s01 = __hmul2(__halves2half2(vsc[key * NSC_Q8 + g], vsc[(key + 1) * NSC_Q8 + g]), down);
-                const __half2 s89 =
-                    __hmul2(__halves2half2(vsc[(key + 8) * NSC_Q8 + g], vsc[(key + 9) * NSC_Q8 + g]), down);
+                const __half2 s01 = __hmul2(
+                    __halves2half2(kv_q8_finite_h(vsc[key * NSC_Q8 + g]), kv_q8_finite_h(vsc[(key + 1) * NSC_Q8 + g])),
+                    down);
+                const __half2 s89 = __hmul2(__halves2half2(kv_q8_finite_h(vsc[(key + 8) * NSC_Q8 + g]),
+                                                           kv_q8_finite_h(vsc[(key + 9) * NSC_Q8 + g])),
+                                            down);
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     uint32_t e0, o0, e1, o1;
@@ -989,7 +1059,7 @@ __device__ __forceinline__ void k8_from_chunk(const ChunkSmem<KV_MODE, G_MAX>& s
             out[2 * j + 1] = f.y;
         }
     } else {
-        const float sc = __half2float(__ushort_as_half(sm.ks[c][d0 >> 5]));
+        const float sc = kv_q8_finite_f32(sm.ks[c][d0 >> 5]);
         const uint2 raw = *reinterpret_cast<const uint2*>(&sm.k[c][d0]);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -1182,7 +1252,7 @@ attn_chunk_v2_kernel(DecV3Args a) {
             v0 = f.x;
             v1 = f.y;
         } else {
-            const float sc = __half2float(__ushort_as_half(sm.vs[c][t >> 4]));
+            const float sc = kv_q8_finite_f32(sm.vs[c][t >> 4]);
             const uint16_t raw = *reinterpret_cast<const uint16_t*>(&sm.v[c][t * 2]);
             v0 = (float) (int8_t) (raw & 0xff) * sc;
             v1 = (float) (int8_t) (raw >> 8) * sc;
@@ -1475,7 +1545,7 @@ verify_attn_kernel(DecV3Args a) {
                 const int c = j / (HD / 8), o = j % (HD / 8);
                 const uint2 packed = *reinterpret_cast<const uint2*>(&src[c][o * 8]);
                 *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) =
-                    v_expand8_q8(packed, __ushort_as_half(sc[c][o >> 2]));
+                    v_expand8_q8(packed, kv_q8_finite_half(sc[c][o >> 2]));
             }
         } else if constexpr (KV_MODE == 2) {
             const uint8_t(*src)[NV4_ROWB] = key ? sm.kc[i % STG] : sm.vc[i % STG];
@@ -1681,6 +1751,508 @@ verify_attn_kernel(DecV3Args a) {
 #endif
 }
 
+// ============================================================================
+// 4. QSA Prompt Block-Union Attention (ULIMIT = 2048, PR #1964)
+//    Eight adjacent queries share one CTA per KV head (G == 8, HD == 256):
+//    walks the ascending 4-cell block union once for FP16, Kvq8, or unrotated
+//    NVFP4-G16, seamlessly falling back to prompt_attn_warp_kernel per tile
+//    whenever the tile's union exceeds `limit` (<= 2048).
+// ============================================================================
+
+__device__ __forceinline__ int swz_u(int row, int col) { return col ^ ((row & 7) << 3); }
+
+__global__ void __launch_bounds__(256)
+q4_qsa_union_build_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ sel_count,
+                          int n_q, int sel_cap, int limit, UnionTile* __restrict__ tiles) {
+    __shared__ unsigned bits[UWORDS];
+    __shared__ int pre[UWORDS];
+    __shared__ int wsum[8], wmax[8];
+
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t & 31;
+    const int w = t >> 5;
+    const int q = static_cast<int>(blockIdx.x) * UQ + w;
+    const int n = (q < n_q) ? __ldg(sel_count + q) : 0;
+    const int32_t* my = ids + static_cast<size_t>(q) * sel_cap;
+    UnionTile& tile = tiles[blockIdx.x];
+
+    int my_hi = -1;
+    for (int i = lane; i < n; i += 32) {
+        const int c = __ldg(my + i);
+        if (c >= 0) my_hi = max(my_hi, c >> 2);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) my_hi = max(my_hi, __shfl_xor_sync(0xffffffffu, my_hi, o));
+    const bool my_live = (my_hi >= 0 && n > 0);
+    if (lane == 0) wmax[w] = my_hi;
+    __syncthreads();
+
+    int hi = -1;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) hi = max(hi, wmax[i]);
+
+    int base = 0;
+    for (int b0 = 0; b0 <= hi; b0 += UWIN) {
+        const int nw = min(UWORDS, ((hi - b0) >> 5) + 1);
+        for (int i = t; i < nw; i += 256) bits[i] = 0u;
+        __syncthreads();
+
+        for (int i = lane; i < n; i += 32) {
+            const int cell = __ldg(my + i);
+            if (cell >= 0) {
+                const int b = (cell >> 2) - b0;
+                if (b >= 0 && b < UWIN) atomicOr(&bits[b >> 5], 1u << (b & 31));
+            }
+        }
+        __syncthreads();
+
+        int c[4], s = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = t * 4 + j;
+            c[j] = (i < nw) ? __popc(bits[i]) : 0;
+            s += c[j];
+        }
+        int inc = s;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, inc, o);
+            if (lane >= o) inc += v;
+        }
+        if (lane == 31) wsum[w] = inc;
+        __syncthreads();
+
+        int wb = 0, total = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            wb += (i < w) ? wsum[i] : 0;
+            total += wsum[i];
+        }
+        if (base + total > limit) {
+            if (t == 0) {
+                tile.count = UFALLBACK;
+                tile.live = 0u;
+            }
+            return;
+        }
+
+        int run = base + wb + inc - s;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = t * 4 + j;
+            if (i < nw) {
+                pre[i] = run;
+                unsigned m = bits[i];
+                int r = run;
+                while (m) {
+                    const int bit = __ffs(m) - 1;
+                    m &= m - 1;
+                    if (r < ULIMIT_MAX) tile.blocks[r] = UnionBlock{b0 + i * 32 + bit, 0u};
+                    ++r;
+                }
+            }
+            run += c[j];
+        }
+        __syncthreads();
+
+        for (int i = lane; i < n; i += 32) {
+            const int cell = __ldg(my + i);
+            if (cell >= 0) {
+                const int b = (cell >> 2) - b0;
+                if (b >= 0 && b < UWIN) {
+                    const int r = pre[b >> 5] + __popc(bits[b >> 5] & ((1u << (b & 31)) - 1u));
+                    if (r < ULIMIT_MAX) atomicOr(&tile.blocks[r].membership, 1u << (8 * (cell & 3) + w));
+                }
+            }
+        }
+        base += total;
+        __syncthreads();
+    }
+
+    if (lane == 0) wsum[w] = my_live ? 1 : 0;
+    __syncthreads();
+    if (t == 0) {
+        unsigned m = 0u;
+        for (int i = 0; i < 8; ++i) m |= static_cast<unsigned>(wsum[i]) << i;
+        tile.count = min(base, ULIMIT_MAX);
+        tile.live = m;
+    }
+}
+
+template <int KIND>
+struct UnionSmem {
+    static constexpr int N = (KIND == KV3_FP16) ? 32 : 64;   // keys per stage
+    union {
+        struct {
+            alignas(16) uint16_t dec[KIND == KV3_FP16 ? 2 * N * HD : N * HD];
+            alignas(16) uint8_t raw[KIND == KV3_Q8 ? N * HD : (KIND == KV3_NVFP4 ? N * NV4_ROWB : 16)];
+            alignas(16) uint16_t scales[KIND == KV3_Q8 ? N * NSC_Q8 : 8];
+        } c;
+        alignas(16) uint16_t queries[UQ * UHEADS * HD];
+        alignas(16) float epilogue_buf[UQ * 2 * HD];
+    };
+    long long rows[N];
+    unsigned mask[N / 4];
+};
+
+template <int KIND, bool GATE>
+__global__ void __launch_bounds__(256, 1)
+q4_qsa_prompt_union_kernel(PromptV3Args a, const UnionTile* __restrict__ tiles, int n_q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using S = UnionSmem<KIND>;
+    constexpr int N = S::N;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    S& s = *reinterpret_cast<S*>(smem_raw);
+
+    const int group = static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x);
+    const int kvh = static_cast<int>(blockIdx.y);
+    const UnionTile& tile = tiles[group];
+    const int count = tile.count;
+    if (count == UFALLBACK) return;
+
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int gid = lane >> 2;
+    const int lid = lane & 3;
+    const int qi = group * UQ + warp;
+    const bool live = (qi < n_q) && (((tile.live >> warp) & 1u) != 0u);
+    const int n_head = a.n_head;
+    const int n_kv = a.n_kv;
+    const int ring = a.ring;
+    const int end = count * 4;
+
+    // Per-query power-of-two prescale so FP16 MMA stays out of overflow and subnormals.
+    float qm = 0.0f;
+    const float* q_ptr = (qi < n_q) ? (a.q + (static_cast<size_t>(qi) * n_head + static_cast<size_t>(kvh) * UHEADS) * HD)
+                                    : nullptr;
+    if (q_ptr) {
+        const float4* qv = reinterpret_cast<const float4*>(q_ptr);
+#pragma unroll
+        for (int it = 0; it < (UHEADS * (HD / 4)) / 32; ++it) {
+            const float4 v = __ldg(qv + lane + it * 32);
+            qm = fmaxf(qm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+        qm = warp_max(qm);
+    }
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe);
+    const float qdown = ldexpf(a.scale_log2, qe - 14);
+
+    // Each warp stages its own 8 query heads into s.queries[warp*8 .. warp*8+7] and loads B fragments qf[16][2].
+    for (int i = lane; i < UHEADS * 32; i += 32) {
+        const int h = i >> 5;
+        const int d = (i & 31) * 8;
+        const int row = warp * UHEADS + h;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (q_ptr) {
+            const float4* src = reinterpret_cast<const float4*>(q_ptr + static_cast<size_t>(h) * HD + d);
+            const float4 x = __ldg(src);
+            const float4 y = __ldg(src + 1);
+            v = make_uint4(pack_h2(x.x * qup, x.y * qup), pack_h2(x.z * qup, x.w * qup),
+                           pack_h2(y.x * qup, y.y * qup), pack_h2(y.z * qup, y.w * qup));
+        }
+        *reinterpret_cast<uint4*>(s.queries + row * HD + swz_u(row, d)) = v;
+    }
+    __syncwarp();
+    uint32_t qf[16][2];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const int r = warp * UHEADS + (lane & 7);
+        const int d = k * 16 + ((lane >> 3) & 1) * 8;
+        ldsm_x2(qf[k], smem_addr(s.queries + r * HD + swz_u(r, d)));
+    }
+    __syncthreads();
+
+    struct Rows {
+        unsigned m;
+        long long row[4];
+    };
+    auto fetch = [&](int start) {
+        Rows f{0u, {-1LL, -1LL, -1LL, -1LL}};
+        if (t < N / 4) {
+            const int e = (start >> 2) + t;
+            int id = -1;
+            if (e < count) {
+                const UnionBlock b = tile.blocks[e];
+                id = b.id;
+                f.m = b.membership;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (id >= 0 && ((f.m >> (8 * r)) & 0xffu)) {
+                    const int cell = id * 4 + r;
+                    f.row[r] = ring > 0 ? static_cast<long long>(cell % ring) : static_cast<long long>(cell);
+                }
+            }
+        }
+        return f;
+    };
+    auto publish = [&](const Rows& f) {
+        if (t < N / 4) {
+            s.mask[t] = f.m;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) s.rows[t * 4 + r] = f.row[r];
+        }
+        __syncthreads();
+    };
+
+    auto stage = [&](bool key) {
+        if constexpr (KIND == KV3_FP16) {
+            const uint16_t* pool = key ? a.k_f16 : a.v_f16;
+            uint16_t* base = s.c.dec + (key ? 0 : N * HD);
+            for (int i = t; i < N * 32; i += 256) {
+                const int row = i >> 5;
+                const int d = (i & 31) * 8;
+                const long long r = s.rows[row];
+                const bool ok = r >= 0;
+                const size_t off = ok ? ((static_cast<size_t>(r) * n_kv + kvh) * HD + d) : 0u;
+                cp_async_zfill<16>(base + row * HD + swz_u(row, d), pool + off, ok);
+            }
+        } else if constexpr (KIND == KV3_Q8) {
+            const int8_t* codes = key ? a.k_q8 : a.v_q8;
+            const uint16_t* sc = key ? a.k_sc : a.v_sc;
+            for (int i = t; i < N * 16; i += 256) {
+                const int row = i >> 4;
+                const int c = i & 15;
+                const long long r = s.rows[row];
+                const bool ok = r >= 0;
+                const size_t off = ok ? (static_cast<size_t>(r) * a.q8_cs + static_cast<size_t>(kvh) * HD + c * 16) : 0u;
+                cp_async_zfill<16>(s.c.raw + row * HD + c * 16, codes + off, ok);
+            }
+            if (t < N) {
+                const long long r = s.rows[t];
+                const bool ok = r >= 0;
+                const size_t soff = ok ? (static_cast<size_t>(r) * a.q8_ss + static_cast<size_t>(kvh) * NSC_Q8) : 0u;
+                cp_async_zfill<16>(s.c.scales + t * NSC_Q8, sc + soff, ok);
+            }
+        } else {
+            const uint8_t* pool = key ? a.k_nv4 : a.v_nv4;
+            constexpr int PER = NV4_ROWB / 16;   // 9 chunks of 16 B per row
+            for (int i = t; i < N * PER; i += 256) {
+                const int row = i / PER;
+                const int pc = i % PER;
+                const long long r = s.rows[row];
+                const bool ok = r >= 0;
+                const size_t off = ok ? ((static_cast<size_t>(r) * n_kv + kvh) * NV4_ROWB + pc * 16) : 0u;
+                cp_async_zfill<16>(s.c.raw + row * NV4_ROWB + pc * 16, pool + off, ok);
+            }
+        }
+    };
+
+    auto expand = [&]() {
+        if constexpr (KIND == KV3_Q8) {
+            for (int i = t; i < N * 32; i += 256) {
+                const int row = i >> 5;
+                const int d = (i & 31) * 8;
+                const uint2 packed = *reinterpret_cast<const uint2*>(s.c.raw + row * HD + d);
+                const __half sc = kv_q8_finite_half(s.c.scales[row * NSC_Q8 + (d >> 5)]);
+                *reinterpret_cast<uint4*>(s.c.dec + row * HD + swz_u(row, d)) = v_expand8_q8(packed, sc);
+            }
+            __syncthreads();
+        } else if constexpr (KIND == KV3_NVFP4) {
+            for (int i = t; i < N * 32; i += 256) {
+                const int row = i >> 5;
+                const int d = (i & 31) * 8;
+                const uint32_t packed4 = *reinterpret_cast<const uint32_t*>(s.c.raw + row * NV4_ROWB + (d >> 1));
+                const uint8_t sb = s.c.raw[row * NV4_ROWB + 128 + (d >> 4)];
+                *reinterpret_cast<uint4*>(s.c.dec + row * HD + swz_u(row, d)) = v_expand8_nv4(packed4, sb);
+            }
+            __syncthreads();
+        }
+    };
+
+    const float NEG = neg_inf();
+    float acc[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    float mx[2] = {NEG, NEG};
+    float smx[2] = {0.0f, 0.0f};
+    float sum[2] = {0.0f, 0.0f};
+
+    Rows ahead{};
+    if (end > 0) {
+        publish(fetch(0));
+        stage(true);
+        cp_async_commit();
+        ahead = fetch(N);
+    }
+
+    for (int start = 0; start < end; start += N) {
+        cp_async_wait<0>();
+        __syncthreads();
+        expand();
+        stage(false);
+        cp_async_commit();
+
+        const bool mine = live && __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << warp)));
+        float score[N / 16][4];
+#pragma unroll
+        for (int n = 0; n < N / 16; ++n) {
+            score[n][0] = score[n][1] = score[n][2] = score[n][3] = NEG;
+            if (!mine) continue;
+            score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                uint32_t kf[4];
+                const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int d = k * 16 + (lane >> 4) * 8;
+                ldsm_x4(kf, smem_addr(s.c.dec + r * HD + swz_u(r, d)));
+                mma16816_2(score[n], kf, qf[k][0], qf[k][1]);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int r = n * 16 + gid + (j >> 1) * 8;
+                if (!(s.mask[r >> 2] & (1u << (8 * (r & 3) + warp)))) score[n][j] = NEG;
+            }
+        }
+
+        cp_async_wait<0>();
+        __syncthreads();
+        expand();
+        const uint16_t* vs = s.c.dec + (KIND == KV3_FP16 ? N * HD : 0);
+        if (start + N < end) {
+            publish(ahead);
+            stage(true);
+            cp_async_commit();
+            ahead = fetch(start + 2 * N);
+        }
+
+        if (!mine) continue;
+
+        float m[2] = {NEG, NEG};
+#pragma unroll
+        for (int n = 0; n < N / 16; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) m[j & 1] = fmaxf(m[j & 1], score[n][j]);
+        }
+        float alpha[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int o = 4; o <= 16; o <<= 1) m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], o));
+            const float prev = mx[h];
+            mx[h] = fmaxf(mx[h], m[h]);
+            smx[h] = (mx[h] == NEG) ? 0.0f : mx[h] * qdown;
+            alpha[h] = (prev == NEG || mx[h] == NEG) ? 0.0f : ex2_ftz(__fmaf_rn(prev, qdown, -smx[h]));
+        }
+
+        uint32_t pf[N / 16][2];
+        float ts[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int n = 0; n < N / 16; ++n) {
+            float pr[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                pr[j] = (score[n][j] == NEG) ? 0.0f : ex2_ftz(__fmaf_rn(score[n][j], qdown, -smx[j & 1]));
+                ts[j & 1] += pr[j];
+            }
+            const uint32_t packed[2] = {pack_h2(pr[0], pr[1]), pack_h2(pr[2], pr[3])};
+            const int src = lid * 8 + (gid >> 1);
+            const unsigned sel = (gid & 1) ? 0x7632u : 0x5410u;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t lo = __shfl_sync(0xffffffffu, packed[j], src);
+                const uint32_t hi = __shfl_sync(0xffffffffu, packed[j], src + 4);
+                pf[n][j] = __byte_perm(lo, hi, sel);
+            }
+        }
+        sum[0] = __fmaf_rn(sum[0], alpha[0], ts[0]);
+        sum[1] = __fmaf_rn(sum[1], alpha[1], ts[1]);
+
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j & 1];
+#pragma unroll
+            for (int k = 0; k < N / 16; ++k) {
+                uint32_t vf[4];
+                const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
+                const int d = n * 16 + ((lane >> 3) & 1) * 8;
+                ldsm_x4_t(vf, smem_addr(vs + r * HD + swz_u(r, d)));
+                mma16816_2(acc[n], vf, pf[k][0], pf[k][1]);
+            }
+        }
+    }
+    cp_async_wait<0>();
+
+    float inv[2] = {0.0f, 0.0f};
+    if (live) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float l = sum[h];
+#pragma unroll
+            for (int o = 4; o <= 16; o <<= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+            inv[h] = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        }
+    }
+
+    if constexpr (GATE) {
+        if (a.q8_out != nullptr) {
+            __syncthreads();
+            float* wbuf = s.epilogue_buf + warp * (2 * HD);
+#pragma unroll
+            for (int hp = 0; hp < UHEADS; hp += 2) {
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int lh = 2 * lid + (j & 1);
+                        if (lh == hp || lh == hp + 1) {
+                            const int d = n * 16 + gid + (j >> 1) * 8;
+                            wbuf[(lh - hp) * HD + d] = live ? (acc[n][j] * inv[j & 1]) : 0.0f;
+                        }
+                    }
+                }
+                __syncwarp();
+                if (qi < n_q) {
+#pragma unroll
+                    for (int dh = 0; dh < 2; ++dh) {
+                        const int h = kvh * UHEADS + hp + dh;
+                        const size_t base_out = (static_cast<size_t>(qi) * n_head + h) * HD;
+                        const size_t base_qg = (static_cast<size_t>(qi) * n_head + h) * (2 * HD) + HD;
+                        QB* row_q = a.q8_out + (base_out >> 5);
+#pragma unroll
+                        for (int blk = 0; blk < HD / 32; ++blk) {
+                            const int d = blk * 32 + lane;
+                            const float gv = gate_fast(wbuf[dh * HD + d], a.qg[base_qg + d]);
+                            if (a.out) a.out[base_out + d] = gv;
+                            q8_put_warp(row_q, d, gv);
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+            return;
+        }
+    }
+
+    if (qi >= n_q) return;
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = live ? (acc[n][j] * inv[j & 1]) : 0.0f;
+            const float y = __shfl_xor_sync(0xffffffffu, x, 4);
+            if (!(gid & 1)) {
+                const int h = kvh * UHEADS + lid * 2 + (j & 1);
+                const int d = n * 16 + gid + (j >> 1) * 8;
+                const size_t at = (static_cast<size_t>(qi) * n_head + h) * HD + d;
+                float vx = x, vy = y;
+                if constexpr (GATE) {
+                    const size_t gat = (static_cast<size_t>(qi) * n_head + h) * (2 * HD) + HD + d;
+                    const float2 g = *reinterpret_cast<const float2*>(a.qg + gat);
+                    vx = gate_fast(x, g.x);
+                    vy = gate_fast(y, g.y);
+                }
+                if (a.out) *reinterpret_cast<float2*>(a.out + at) = make_float2(vx, vy);
+            }
+        }
+    }
+#endif
+}
+
 // ---- Dynamic shared memory opt-in helpers ----
 
 template <typename Fn>
@@ -1741,6 +2313,57 @@ bool launch_prompt_warp(PromptV3Args a, int rows, int dev, cudaStream_t st) {
     }
     checked_launch("prompt_attn_warp_kernel");
     return true;
+}
+
+template <int KIND, bool GATE>
+bool launch_prompt_union_typed(PromptV3Args a, int rows, void* scratch, size_t scratch_bytes, int dev, cudaStream_t st) {
+    static std::atomic<bool> done_u[64];
+    static std::atomic<bool> done_w[64];
+    constexpr size_t u_bytes = sizeof(UnionSmem<KIND>);
+    constexpr size_t w_bytes = sizeof(Smem3<KIND, 8>);
+    if (!opt_in_smem_once(dev, done_u, q4_qsa_prompt_union_kernel<KIND, GATE>, u_bytes)) return false;
+    if (!opt_in_smem_once(dev, done_w, prompt_attn_warp_kernel<KIND, 8, GATE, false>, w_bytes)) return false;
+
+    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(scratch);
+    const uintptr_t aligned_addr = (raw_addr + 255u) & ~uintptr_t(255u);
+    const size_t pad = static_cast<size_t>(aligned_addr - raw_addr);
+    if (scratch_bytes < pad + sizeof(UnionTile)) return false;
+    UnionTile* tiles = reinterpret_cast<UnionTile*>(aligned_addr);
+    const int max_groups = static_cast<int>(std::min<size_t>((scratch_bytes - pad) / sizeof(UnionTile), 8191u));
+    if (max_groups < 1) return false;
+    const int max_chunk_rows = max_groups * UQ;
+    const int limit = qsa_union_cap_limit();
+    const size_t hq = static_cast<size_t>(a.n_head) * HD;
+
+    for (int q0 = 0; q0 < rows; q0 += max_chunk_rows) {
+        const int nb = std::min(rows - q0, max_chunk_rows);
+        const int groups = (nb + UQ - 1) / UQ;
+        PromptV3Args sub = a;
+        sub.q = a.q + static_cast<size_t>(q0) * hq;
+        if (a.out) sub.out = a.out + static_cast<size_t>(q0) * hq;
+        if (a.qg) sub.qg = a.qg + static_cast<size_t>(q0) * (2 * hq);
+        if (a.q8_out) sub.q8_out = a.q8_out + static_cast<size_t>(q0) * (hq / 32);
+        sub.sel_ids = a.sel_ids + static_cast<size_t>(q0) * a.sel_cap;
+        sub.sel_count = a.sel_count + q0;
+        sub.union_tiles = tiles;
+
+        q4_qsa_union_build_kernel<<<static_cast<unsigned>(groups), 256, 0, st>>>(
+            sub.sel_ids, sub.sel_count, nb, sub.sel_cap, limit, tiles);
+        q4_qsa_prompt_union_kernel<KIND, GATE><<<dim3(static_cast<unsigned>(groups), static_cast<unsigned>(sub.n_kv)),
+                                                 256, u_bytes, st>>>(sub, tiles, nb);
+        // Overflow tiles (tile.count == UFALLBACK) fall back seamlessly to prompt_attn_warp_kernel.
+        prompt_attn_warp_kernel<KIND, 8, GATE, false>
+            <<<dim3(static_cast<unsigned>(nb), static_cast<unsigned>(sub.n_kv)), THREADS, w_bytes, st>>>(sub);
+    }
+    checked_launch("q4_qsa_prompt_union");
+    return true;
+}
+
+template <int KIND>
+bool dispatch_prompt_union(PromptV3Args a, int rows, void* scratch, size_t scratch_bytes, int dev, cudaStream_t st) {
+    const bool gate = (a.qg != nullptr);
+    return gate ? launch_prompt_union_typed<KIND, true>(a, rows, scratch, scratch_bytes, dev, st)
+                : launch_prompt_union_typed<KIND, false>(a, rows, scratch, scratch_bytes, dev, st);
 }
 
 template <int KIND, bool DENSE>
@@ -1816,6 +2439,17 @@ bool launch_chunk_v2(DecV3Args a, int rows, int dev, cudaStream_t st) {
 bool q4_qsa_v3_enabled() { return qsa_v3_mode() > 0; }
 
 void q4_qsa_v3_override(int mode) { g_qsa_v3_override.store(mode, std::memory_order_relaxed); }
+
+bool q4_qsa_union_enabled() noexcept { return qsa_union_mode() > 0; }
+
+void q4_qsa_union_override(int mode) noexcept { g_qsa_union_override.store(mode, std::memory_order_relaxed); }
+
+int q4_qsa_union_cap() noexcept { return qsa_union_cap_limit(); }
+
+void q4_qsa_union_set_cap(int cap) noexcept {
+    if (cap <= 0) g_qsa_union_cap_override.store(0, std::memory_order_relaxed);
+    else g_qsa_union_cap_override.store(std::min(cap, ULIMIT_MAX), std::memory_order_relaxed);
+}
 
 bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                       const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
@@ -1934,6 +2568,22 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     pa.out = out;
     pa.qg = qg;
     pa.q8_out = reinterpret_cast<QB*>(q8_out);
+    pa.union_tiles = nullptr;
+
+    // QSA Prompt Block-Union Attention (STRATA_POLY_QSA_UNION, G == 8, ULIMIT=2048, PR #1964):
+    // reuses dead `part_buf` (score_) for UnionTile scratch (0 extra VRAM), falling back per tile to
+    // prompt_attn_warp_kernel whenever a tile's block union exceeds ULIMIT.
+    // Auto default (mode 1) engages for FP16 KV; explicit =1 (mode 2) enables all 3 KV formats (FP16/Q8_0/NVFP4).
+    const int u_mode = qsa_union_mode();
+    const bool use_union = (u_mode >= 2) || (u_mode == 1 && kv_mode == KV3_FP16);
+    if (G == UHEADS && use_union && part_buf != nullptr &&
+        part_floats * sizeof(float) >= sizeof(UnionTile) + 256u) {
+        const size_t scratch_b = part_floats * sizeof(float);
+        if (kv_mode == KV3_FP16 && dispatch_prompt_union<KV3_FP16>(pa, rows, part_buf, scratch_b, dev, st)) return true;
+        if (kv_mode == KV3_Q8 && dispatch_prompt_union<KV3_Q8>(pa, rows, part_buf, scratch_b, dev, st)) return true;
+        if (kv_mode == KV3_NVFP4 && dispatch_prompt_union<KV3_NVFP4>(pa, rows, part_buf, scratch_b, dev, st))
+            return true;
+    }
 
     if (kv_mode == KV3_FP16) return dispatch_prompt_warp<KV3_FP16, false>(pa, rows, dev, st);
     if (kv_mode == KV3_Q8) return dispatch_prompt_warp<KV3_Q8, false>(pa, rows, dev, st);
