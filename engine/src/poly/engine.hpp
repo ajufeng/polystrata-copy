@@ -286,7 +286,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 13;
+constexpr uint32_t kPolyEngineAbiRev = 14;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -611,6 +611,12 @@ public:
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
     virtual bool card_cache_bias() const { return false; }
+    /// Estimated post-cache VRAM allocations (narrow staging buffer, solo/draft/batch CUDA graphs, plus
+    /// STRATA_POLY_EXTRA_VRAM_MIB integration hook) charged before sizing the GPU expert cache (#1461 / 096440a1).
+    virtual size_t post_cache_vram_bytes() const;
+    /// Diagnostic counters for overlapped adaptive swap ranking (W1-D).
+    int64_t async_swap_rank_hits() const noexcept { return async_rank_hits_; }
+    int64_t async_swap_rank_misses() const noexcept { return async_rank_misses_; }
 
 protected:
     /// Verifies that the caller's translation unit agrees with engine.cpp on Options/Engine sizes and key offsets.
@@ -1548,14 +1554,25 @@ protected:
     // compute the misses (bell_serve()) while the card goes on, and the card adds their sum (bell_add()) before the
     // layer's tail.  No host wait inside the token, so its layers are one recording.
     ExpertBell* h_bell_ = nullptr;                ///< pinned, the card's and the host's
+    ExpertBell* h_bell2_ = nullptr;               ///< second doorbell chunk for 129..256 jobs (32 rows x 8 experts)
     uint32_t* d_bell_seq_ = nullptr;              ///< the card's rings so far, and the ring of the layer under way
+    uint32_t* d_bell_seq2_ = nullptr;             ///< sequence counters for h_bell2_
     uint32_t bell_seen_ = 0;                      ///< the last ring the host answered
+    uint32_t bell_seen2_ = 0;                     ///< the last ring answered on h_bell2_
+    int bell_chunk_rows_ = 0;                     ///< rows handled by h_bell_ when dual-bell (h_bell2_) is active
+    static constexpr int kBellMaxRows = 32;       ///< max rows routed on device-planned doorbell (32 x 8 = 256)
+    static constexpr int kBellMaxJobs = 2 * kBellJobs;   ///< 256 multi-row doorbell entries (Basalt ca12ae66)
+    int bell_cap_jobs_ = kBellMaxJobs;            ///< active multi-row doorbell job cap (STRATA_POLY_BELL_CAP)
+    bool bell_cap_explicit_ = false;              ///< true when STRATA_POLY_BELL_CAP was explicitly configured
+    bool bell_retain_ = true;                     ///< STRATA_POLY_BELL_RETAIN: keep GPU doorbell after KV eviction
+    bool started_all_cached_ = false;             ///< true when fill_expert_cache() at load cached 100% of experts
+    bool bell_evict_logged_ = false;              ///< logs once on first all_cached() -> partial-VRAM transition
     void** d_zslots_ = nullptr;                   ///< d_slots_ with zero_slot_ for every expert outside VRAM
     uint8_t* zero_slot_ = nullptr;                ///< an expert of zeros: a miss's products are 0 on the card
     void* ev_bell_ = nullptr;
     bool bell_ = false;                           ///< this call rings (run())
     bool bell_defer_ = false;                     ///< this call uses deferred doorbell slots (dslot[0..1], ack_def)
-    bool bell_multi_ = false;                     ///< STRATA_POLY_BELL_MULTI=1: allow multi-row n <= kCpuRows doorbell
+    bool bell_multi_ = false;                     ///< STRATA_POLY_BELL_MULTI=1: allow multi-row GPU doorbell
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
     bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
     bool bell_on(int n) const;
@@ -1572,8 +1589,10 @@ protected:
                               float* out);
     void bell_serve();
     bool bell_job(uint32_t seq);
+    bool bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float* hcpu);
     void bell_job_defer(uint32_t seq);
     void bell_unwind();
+    void invalidate_card_moe_graphs();
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
     void* ev_stage_[2] = {};                      ///< marks the upload out of each
@@ -1722,6 +1741,27 @@ protected:
     // until trim(), and a long answer brought nearly all back.  kept_ and the slots fill the budget from the load
     // on, so the working set stays where the load left it.
     std::unique_ptr<uint8_t[]> pool_;
+    uint8_t* pool_base_ = nullptr;        ///< 4 KiB-aligned base inside pool_ for direct-landed reads
+    bool win_direct_mirror_ = false;      ///< true when cache-less Windows direct pinned mirror is active
+    bool auto_profile_loaded_ = false;    ///< true when built-in qwen4exp-40x256.prof was auto-loaded
+    bool post_cache_budget_ = true;       ///< STRATA_POLY_POST_CACHE_BUDGET (default ON)
+    size_t extra_vram_bytes_ = 0;         ///< STRATA_POLY_EXTRA_VRAM_MIB integration hook
+    bool async_swap_ = true;              ///< STRATA_POLY_ASYNC_SWAP (default ON: single-scan + overlapped ranker)
+    struct SwapPair {
+        int in_il = -1, in_e = 0, out_il = -1, out_e = 0;
+        float gain = 0.f;
+    };
+    struct AsyncRank;
+    std::unique_ptr<AsyncRank> async_rank_;
+    int64_t async_rank_hits_ = 0;
+    int64_t async_rank_misses_ = 0;
+    void start_async_ranker();
+    void stop_async_ranker();
+    void kick_async_rank(int predicted_written);
+    bool take_async_rank(int written, int n_free, std::vector<SwapPair>& out);
+    void rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,
+                         const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out);
+    bool should_win_direct_mirror() const;
     // The slots come in a size for each size of expert, side by side, each size with its share of the budget and a
     // clock of its own.  Every slot the size of the largest one, Qwen3.6's 6 GiB held 3263 of its experts where
     // their own sizes held 4625: one of its 41 layers has experts of 1.88 MiB, 37 of 1.30.
