@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import json
+import queue
 import sys
 import threading
 import types
@@ -84,6 +86,69 @@ def test_trace_snapshot_filters_live_events_and_fallback() -> None:
     assert len(fallback["events"]) == 1
     assert fallback["events"][0]["source"] == "history_fallback"
     assert fallback["events"][0]["reused"] == 800
+
+
+def test_batch_decode_windows_reach_trace_endpoint_without_entering_slot_queues() -> None:
+    event = {
+        "kind": "decode_window",
+        "ts_ms": 2000,
+        "dur_ms": 250.0,
+        "tokens": 3,
+        "batch": True,
+        "active_slots": 2,
+        "steps": 1,
+        "drafts_offered": 2,
+        "drafts_accepted": 1,
+        "htod_bytes": 16_777_216,
+    }
+    tail = {
+        **event,
+        "ts_ms": 2040,
+        "dur_ms": 40.0,
+        "tokens": 2,
+        "drafts_accepted": 0,
+    }
+    eng = server.StrataEngine("strata-poly", ["--batch", "2", "--trace-events"], lazy=True)
+    eng.lines = queue.Queue()
+    eng.slot_q = [queue.Queue(), queue.Queue()]
+    eng.slot_busy = [True, True]
+    eng.proc = types.SimpleNamespace(stdout=[
+        "BT 0 11\n",
+        "BT 0 12\n",
+        "BT 1 21\n",
+        f"TTRACE {json.dumps(event)}\n",
+        "BT 0 13\n",
+        "BDONE 0 4 length 290.0\n",
+        "BT 1 22\n",
+        "BDONE 1 3 length 290.0\n",
+        f"TTRACE {json.dumps(tail)}\n",
+    ])
+    eng._pump()
+
+    assert list(eng.lines.queue) == [None]
+    assert list(eng.slot_q[0].queue) == ["BT 0 11\n", "BT 0 12\n", "BT 0 13\n", "BDONE 0 4 length 290.0\n", None]
+    assert list(eng.slot_q[1].queue) == ["BT 1 21\n", "BT 1 22\n", "BDONE 1 3 length 290.0\n", None]
+
+    svc = object.__new__(server.Service)
+    svc.engine = eng
+    svc.model = "inkling-2-mini"
+    svc.backend = "cuda"
+    svc.api_key = svc.telemetry_key = None
+    svc.reported_ctx = lambda: 4096
+    handler_type = server.make_handler(svc)
+    handler = handler_type.__new__(handler_type)
+    handler.path = "/v1/trace?since_ms=1900&until_ms=2040"
+    handler._foreign_page = lambda **_: False
+    sent = []
+    handler._json = lambda code, body: sent.append((code, body))
+    handler.do_GET()
+
+    [(code, body)] = sent
+    assert code == 200
+    assert body["schema"] == "polystrata.trace/v1"
+    assert body["engine"]["binary_trace"] is True
+    assert body["events"] == [event, tail]
+    assert body["events"][0]["batch"] is True
 
 
 def test_nvml_read_includes_mem_util_clocks_and_throttle() -> None:
