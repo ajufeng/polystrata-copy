@@ -569,6 +569,8 @@ public:
     /// request leaves them grown, and the expert cache would stay that much smaller for every request after it.
     /// Returns the bytes given back, which mind_vram() hands to the expert cache.
     size_t trim_kv(int64_t end);
+    /// Releases KV VRAM/buffers of a reset sequence (pos() == 0, win_ == 0) across all cards, returning bytes freed.
+    size_t release_kv();
     void save_profile() const;
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
@@ -945,6 +947,12 @@ protected:
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     virtual void draft_rows(const int32_t* tokens, int first, int n);
+    void zero_draft_gap(int64_t from, int64_t to);
+    void heal_draft_gap();
+    virtual void on_zero_draft_gap(int64_t from, int64_t to) {
+        (void) from;
+        (void) to;
+    }
     /// A window's guesses after `token` into h_block_ (block_n_ of them): the model's own layers over a block of
     /// block_mask() rows, or the family's drafter (own_blocks()).
     virtual void guess_block(int32_t token);
@@ -1085,6 +1093,13 @@ protected:
     void* kv_alloc(size_t bytes, int per);
     /// A buffer of the sequence's own that does not grow with it, such as a window layer's ring of rows.
     void* seq_alloc(size_t bytes, const char* what);
+    bool alloc_for_draft_ = false;
+    struct DraftAllocGuard {
+        bool& flag;
+        bool prev;
+        explicit DraftAllocGuard(bool& f, bool on = true) : flag(f), prev(f) { flag = on; }
+        ~DraftAllocGuard() { flag = prev; }
+    };
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
     void cover(int64_t end);
 
@@ -1148,6 +1163,7 @@ protected:
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true);
     size_t trim_card_kv(int64_t end);
+    size_t release_card_kv();
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
@@ -1402,9 +1418,10 @@ protected:
 #if defined(STRATA_GPU_METAL)
         size_t capacity = 0; ///< allocated bytes, distinct from the logical context's address range
 #endif
+        bool draft = false; ///< draft-block buffer (il == n_layer_); cleared on undrafted batch->solo recovery
     };
     struct Seq {
-        int64_t pos = 0, kv_rows = 0, kv_reach = 0, ahead_pos = -1;
+        int64_t pos = 0, draft_pos = 0, kv_rows = 0, kv_reach = 0, ahead_pos = -1;
         int32_t ahead_tok = 0;
         float* state = nullptr;
         std::vector<Kv> kv;
@@ -1813,6 +1830,7 @@ protected:
     std::vector<size_t> trade_at_;   ///< per trade number: how many of its pairs follow() has taken
 
     int64_t pos_ = 0;
+    int64_t draft_pos_ = 0;              ///< rows written into the draft block's caches (< pos_ after undrafted step())
     const int32_t* tok_ = nullptr;       ///< the tokens of the call under way, a row each as h_rl_ has them (route())
     std::vector<Image> images_;          ///< the sequence's pictures, by row
     uint64_t images_set_ = 0;            ///< counts images(): what was derived from an earlier list is stale

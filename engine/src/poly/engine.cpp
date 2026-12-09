@@ -2043,6 +2043,8 @@ void Engine::metal_cover(int64_t end) {
     try {
         for (Replacement& r : next) {
             r.p = dmalloc(r.capacity, "growing the attention cache");
+            if (old[r.index].draft && r.capacity > old[r.index].capacity)
+                zero_vram((uint8_t*) r.p + old[r.index].capacity, r.capacity - old[r.index].capacity);
             // Preserve the entire old capacity: speculative draft rows can extend beyond pos_.
             ck(cudaMemcpyAsync(r.p, old[r.index].p, old[r.index].capacity, cudaMemcpyDeviceToDevice, cs(st_)),
                "copying the attention cache");
@@ -2082,13 +2084,21 @@ void* Engine::kv_alloc(size_t bytes, int per) {
     if (opt_.metal_balanced && opt_.kv_grow) {
         const size_t capacity = (size_t) ((kv_rows_for(1) + per - 1) / per) * bytes;
         void* p = dmalloc(capacity, "the initial attention cache");
-        bufs_.push_back({p, bytes, per, capacity});
+        if (alloc_for_draft_ && capacity) zero_vram(p, capacity);
+        Buf b;
+        b.p = p;
+        b.bytes = bytes;
+        b.per = per;
+        b.capacity = capacity;
+        b.draft = alloc_for_draft_;
+        bufs_.push_back(b);
         return p;
     }
 #endif
     void* p = nullptr;
     if (!vmm_ || !opt_.kv_grow) {
         p = dmalloc(all, "the attention cache");
+        if (alloc_for_draft_ && all) zero_vram(p, all);
     } else {
         Kv k;
         k.bytes = bytes;
@@ -2109,20 +2119,31 @@ void* Engine::kv_alloc(size_t bytes, int per) {
         kv_.push_back(std::move(k));
         p = (void*) kv_.back().base;
     }
-    bufs_.push_back({p, bytes, per});
+    Buf b;
+    b.p = p;
+    b.bytes = bytes;
+    b.per = per;
 #if defined(STRATA_GPU_METAL)
-    bufs_.back().capacity = all;
+    b.capacity = all;
 #endif
+    b.draft = alloc_for_draft_;
+    bufs_.push_back(b);
     return p;
 }
 
 void* Engine::seq_alloc(size_t bytes, const char* what) {
     if (again_ != SIZE_MAX) return bufs_.at(again_++).p;
     void* p = dmalloc(bytes, what);
-    bufs_.push_back({p, bytes, 0});
+    if (bytes) zero_vram(p, bytes);
+    Buf b;
+    b.p = p;
+    b.bytes = bytes;
+    b.per = 0;
 #if defined(STRATA_GPU_METAL)
-    bufs_.back().capacity = bytes;
+    b.capacity = bytes;
 #endif
+    b.draft = alloc_for_draft_;
+    bufs_.push_back(b);
     return p;
 }
 
@@ -2130,6 +2151,7 @@ void* Engine::seq_alloc(size_t bytes, const char* what) {
 void Engine::park_bound() {
     Seq& q = seqs_[(size_t) bound_];
     q.pos = pos_;
+    q.draft_pos = draft_pos_;
     q.kv_rows = kv_rows_;
     q.kv_reach = kv_reach_;
     q.ahead_pos = ahead_pos_;
@@ -2157,6 +2179,7 @@ void Engine::park_bound() {
 void Engine::take_bound(int s) {
     Seq& q = seqs_[(size_t) s];
     pos_ = q.pos;
+    draft_pos_ = q.draft_pos;
     kv_rows_ = q.kv_rows;
     kv_reach_ = q.kv_reach;
     ahead_pos_ = q.ahead_pos;
@@ -2205,8 +2228,18 @@ void Engine::copy_seq(int from, int to) {
     if (from != to) {
         OnCard here(device_, split_);
         const int home = bound_;
+        struct RestoreBound {
+            Engine& e;
+            int home;
+            ~RestoreBound() {
+                if (e.bound_ != home) {
+                    try { e.hold(home); } catch (...) {}
+                }
+            }
+        } restore_bound{*this, home};
         hold(from);
         const int64_t pos = pos_;
+        const int64_t draft_pos = draft_pos_;
         const std::vector<Buf> src = bufs_;
         const float* state = state_;
         const std::vector<Image> images = images_;
@@ -2220,10 +2253,15 @@ void Engine::copy_seq(int from, int to) {
         ck(cudaMemcpyAsync(state_, state, state_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq");
         sync_st("copy_seq");
         pos_ = pos;
+        draft_pos_ = draft_pos;
         images_ = images;
         ++images_set_;
         ahead_pos_ = -1;
         on_copy_seq(from, to);
+        if (draft_ && draft_pos_ < pos_) {
+            heal_draft_gap();
+            sync_st("copy_seq");
+        }
         hold(home);
     }
     if (next_) next_->copy_seq(from, to);
@@ -2338,6 +2376,98 @@ size_t Engine::trim_card_kv(int64_t end) {
     }
     kv_rows_ = rows;
     return freed;
+}
+
+size_t Engine::release_kv() {
+    for (const Engine* e = this; e; e = e->next_.get()) {
+        if (e->pos_ != 0 || e->win_ != 0) throw std::logic_error("release_kv: sequence is not reset");
+    }
+    size_t freed = 0;
+    for (Engine* e = this; e; e = e->next_.get()) freed += e->release_card_kv();
+    return freed;
+}
+
+size_t Engine::release_card_kv() {
+    if (pos_ != 0 || win_ != 0) throw std::logic_error("release_kv: sequence is not reset");
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced && opt_.kv_grow) {
+        const int64_t min_rows = kv_rows_for(1);
+        struct Replacement {
+            size_t index, capacity;
+            void* p;
+        };
+        std::vector<Replacement> next;
+        size_t freed = 0;
+        for (size_t i = 0; i < bufs_.size(); ++i) {
+            const Buf& b = bufs_[i];
+            if (!b.per) continue;
+            const size_t min_cap = (size_t) ((min_rows + b.per - 1) / b.per) * b.bytes;
+            if (b.capacity <= min_cap) continue;
+            freed += b.capacity - min_cap;
+            next.push_back({i, min_cap, nullptr});
+        }
+        if (next.empty()) {
+            kv_reach_ = 0;
+            return 0;
+        }
+        sync_st("release kv");
+        metal_sync_memory();
+        const auto release = [&](void* p) {
+            if (!p) return;
+            const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
+            if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+            ck(cudaFree(p), "retiring a Metal attention cache");
+        };
+        const std::vector<Buf> old = bufs_;
+        try {
+            for (Replacement& r : next) {
+                r.p = dmalloc(r.capacity, "shrinking the attention cache");
+                if (old[r.index].draft && r.capacity) zero_vram(r.p, r.capacity);
+            }
+            sync_st("shrinking the attention cache");
+            metal_invalidate_graphs();
+            for (const Replacement& r : next) {
+                bufs_[r.index].p = r.p;
+                bufs_[r.index].capacity = r.capacity;
+            }
+            again_ = 0;
+            alloc_caches();
+            again_ = SIZE_MAX;
+        } catch (...) {
+            bufs_ = old;
+            again_ = 0;
+            try {
+                alloc_caches();
+            } catch (...) {
+                again_ = SIZE_MAX;
+                std::terminate();
+            }
+            again_ = SIZE_MAX;
+            (void) cudaStreamSynchronize(cs(st_));
+            for (const Replacement& r : next) release(r.p);
+            throw;
+        }
+        for (const Replacement& r : next) release(old[r.index].p);
+        kv_rows_ = min_rows;
+        kv_reach_ = 0;
+        return freed;
+    }
+#endif
+    if (!kv_.empty()) {
+        OnCard here(device_, split_);
+        ck(cudaDeviceSynchronize(), "the attention cache");
+        size_t freed = 0;
+        for (Kv& k : kv_) {
+            const size_t had = k.mapped;
+            vmm_unmap(k, 0);
+            freed += had - k.mapped;
+        }
+        kv_rows_ = 0;
+        kv_reach_ = 0;
+        return freed;
+    }
+    kv_reach_ = 0;
+    return 0;
 }
 
 // Every expert on its way into the cache arrives and takes its slot.
@@ -5648,7 +5778,7 @@ void Engine::alloc() {
     for (int s = 1; s <= opt_.batch; ++s) {
         park_bound();
         bound_ = s;
-        pos_ = kv_rows_ = kv_reach_ = 0;
+        pos_ = draft_pos_ = kv_rows_ = kv_reach_ = 0;
         ahead_pos_ = -1;
         state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
         ck(cudaMemset(state_, 0, state_n_ * sizeof(float)), "the recurrent state");
@@ -5998,7 +6128,7 @@ void Engine::reset() {
     full_graph_synced_ = false;
     OnCard here(device_, split_);
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
-    pos_ = 0;
+    pos_ = draft_pos_ = 0;
     ahead_pos_ = -1;
     on_reset();
     if (next_) next_->reset();
@@ -6025,6 +6155,7 @@ void Engine::refreeze_experts() {
 // a 4,833-token prompt (a conversation's checkpoints).
 void Engine::save_state(uint8_t* dst) {
     OnCard here(device_, split_);
+    heal_draft_gap();
     const size_t bytes = card_state_bytes();
     if (h_state_bytes_ < bytes) {
         hfree(h_state_);
@@ -6123,7 +6254,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     h2d(state_, src, state_n_ * sizeof(float));
     sync_st("load state");
     load_extra(src + state_n_ * sizeof(float), pos);
-    pos_ = pos;
+    pos_ = draft_pos_ = pos;
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
@@ -11938,6 +12069,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     for (int i = 0; i < n; ++i) {
         use(seqs[i]);
         pos_ = at[(size_t) i] + 1;
+        if (!draft_) draft_pos_ = pos_;
         ahead_pos_ = -1;
     }
     use(home);
@@ -11953,6 +12085,15 @@ void Engine::keep_step(const int* kept) {
     if (step_seqs_.empty()) throw std::logic_error("keep_step: no step with guesses to keep");
     OnCard here(device_, split_);
     const int home = bound_;
+    struct RestoreBound {
+        Engine& e;
+        int home;
+        ~RestoreBound() {
+            if (e.bound_ != home) {
+                try { e.hold(home); } catch (...) {}
+            }
+        }
+    } restore_bound{*this, home};
     const size_t e = (size_t) n_embd_;
     // The draft block's rows of the kept tokens, every sequence's in one pass: token j at the sequence's position
     // + j, with the model's output for the token before it (hn_'s row j).  draft() wrote the first token's already
@@ -11964,6 +12105,10 @@ void Engine::keep_step(const int* kept) {
         if (k < 1 || k > m) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
         if (!draft_) continue;
         hold(step_seqs_[i]);
+        if (draft_pos_ < pos_) {
+            zero_draft_gap(draft_pos_, pos_ + k);
+            continue;
+        }
         const int32_t* t = step_tok_.data() + 2 * i;
         for (int j = ahead_pos_ == pos_ && t[0] == ahead_tok_ ? 1 : 0; j < k; ++j) {
             ck(cudaMemcpyAsync(step_h_ + rows.size() * e, hn_ + (size_t) j * e, e * sizeof(float),
@@ -11985,6 +12130,7 @@ void Engine::keep_step(const int* kept) {
         // the output the next token pairs with
         if (draft_) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
         pos_ += k;
+        draft_pos_ = pos_;
         ahead_pos_ = -1;
         stats_.tokens += k;
     }
@@ -12065,7 +12211,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     for (int i = 0; i < n; ++i) {
         guesses[i] = -1;
         hold(seqs[i]);
-        if (pos_ + 2 > opt_.max_context) continue;
+        if (pos_ + 2 > opt_.max_context || draft_pos_ < pos_) continue;
         cover(pos_ + 1);
         ck(cudaMemcpyAsync(step_h_ + rows.size() * e, hn_, e * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
            "draft");
@@ -12278,6 +12424,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
         stats_.gpu_experts += layers_[(size_t) il].moe ? n_used_ : 0;
     on_eval_done(pos_, 1);
     pos_ += 1;
+    draft_pos_ = pos_;
     stats_.tokens += 1;
     full_graph_synced_ = true;
     return true;
@@ -12305,6 +12452,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         hand_on(pos_, n, pass_rows(n));
         next_->eval(tokens, n, want_logits);
         pos_ += n;
+        draft_pos_ = pos_;
         stats_.tokens += n;
         return;
     }
@@ -12355,6 +12503,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
     pos_ += n;
+    if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
 }
 
@@ -12375,6 +12524,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
         hand_on(pos_, n, pass_rows(n));
         next_->eval_all_logits(tokens, n, on_slice);
         pos_ += n;
+        draft_pos_ = pos_;
         stats_.tokens += n;
         return;
     }
@@ -12399,6 +12549,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
     pos_ += n;
+    if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
 }
 
@@ -12549,6 +12700,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             for (int j = 0; j < n_co && read; ++j) {
                 e.hold(co[j].seq);
                 e.pos_ = co[j].n;
+                if (!e.draft_) e.draft_pos_ = e.pos_;
             }
             if (n_co > 0) e.hold(lead);
         }
@@ -12620,6 +12772,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 hand_on(pos_, call.m, pass_rows(call.m));
                 behind.go([this, t = tokens + call.at, m = call.m] { next_->eval(t, m, false); });
                 pos_ += call.m;
+                draft_pos_ = pos_;
                 stats_.tokens += call.m;
             } else {
                 eval(tokens + call.at, call.m, false);
@@ -12840,6 +12993,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     if (n_co == 0 && n > 0) on_read_done(pos0, n);
     pos_ = pos0 + n;
+    if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
     return true;
 }
@@ -12948,6 +13102,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     restore();
     if (n > 0) on_read_done(pos0, n);
     pos_ = pos0 + n;
+    draft_pos_ = pos_;
     stats_.tokens += n;
     return true;
 }
@@ -13152,6 +13307,7 @@ void Engine::keep(int n) {
     on_after_keep(pos_ + n);
     if (next_) next_->keep(n);
     pos_ += n;
+    if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
     win_ = 0;
 }
@@ -13197,16 +13353,48 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
     return x;
 }
 
+void Engine::zero_draft_gap(int64_t from, int64_t to) {
+    from = std::max<int64_t>(0, from);
+    to = std::min<int64_t>(to, opt_.max_context);
+    if (!draft_ || to <= from) return;
+    cover(to);
+    for (const Buf& b : bufs_) {
+        if (!b.draft || !b.p) continue;
+        if (b.per > 0) {
+            const size_t first_slot = (size_t) (from / b.per);
+            const size_t end_slot = (size_t) ((to + b.per - 1) / b.per);
+            if (end_slot <= first_slot) continue;
+            const size_t off = first_slot * b.bytes;
+            const size_t len = (end_slot - first_slot) * b.bytes;
+            zero_vram((uint8_t*) b.p + off, len);
+        } else if (b.bytes) {
+            zero_vram(b.p, b.bytes);
+        }
+    }
+    on_zero_draft_gap(from, to);
+}
+
+void Engine::heal_draft_gap() {
+    if (!draft_ || draft_pos_ >= pos_) return;
+    zero_draft_gap(draft_pos_, pos_);
+    if (hn_) zero_vram(hn_, (size_t) draft_h_floats() * sizeof(float));
+    draft_pos_ = pos_;
+    ahead_pos_ = -1;
+}
+
 // The rows the draft block's attention keeps for tokens [first, n) of a call that has run: token i is at pos() + i,
 // and hn_'s row i is the model's output for the token before it.  A row is all a later guess reads of a token, so
 // the rest of the block is not computed for it.  Then the call's last output is the one the next token pairs with.
 void Engine::draft_rows(const int32_t* tokens, int first, int n) {
     const size_t e = (size_t) n_embd_;
-    if (block_layer_ && first < n) {
+    if (draft_pos_ < pos_) {
+        zero_draft_gap(draft_pos_, pos_ + n);
+    } else if (block_layer_ && first < n) {
         draft_input(tokens + first, pos_ + first, hn_ + (size_t) first * e, n - first);
         block_rows(pos_ + first, n - first);
     }
     copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+    draft_pos_ = pos_ + n;
     ahead_pos_ = -1;
 }
 

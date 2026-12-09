@@ -58,6 +58,18 @@ public:
         return slots_[cur_].seq;
     }
 
+    /// The furthest position of `ids` that resume() can take up without copying from a batch slot.
+    int64_t best_reach(const std::vector<int32_t>& ids) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const int64_t n = (int64_t) ids.size();
+        int64_t best = 0;
+        for (size_t i = 0; i < slots_.size(); ++i)
+            best = std::max(best, reach(i, common(slots_[i].seq, ids), n));
+        for (const PinnedEntry& p : pinned_)
+            best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
+        return best;
+    }
+
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
     int64_t resume(const std::vector<int32_t>& ids) {
         std::lock_guard<std::recursive_mutex> lk(m_);
