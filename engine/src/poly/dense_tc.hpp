@@ -64,9 +64,13 @@ public:
                   int type2, const void* w2, float scale2, int n_out2,
                   int n_in, const float* x, float* y1, float* y2, int n, void* stream);
 
+    /// Fused 1..3 q8_planes prefill GEMM sharing one quantized activation plane (e.g. Q/K/V or QKV_gate + beta_alpha).
+    bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                             int n_seg, int n_in, const float* x, int n, void* stream);
+
     /// True when any prefill scratch buffer is currently allocated.
     bool has_scratch() const noexcept {
-        return x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr;
+        return x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr || q8_wscale_ != nullptr;
     }
 
     /// Frees lazy prefill scratch buffers (called from Engine::end_read() so decode keeps 100% VRAM).
@@ -76,6 +80,7 @@ private:
     bool ensure_x(size_t bytes, void* stream) noexcept;
     bool ensure_w(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act(size_t bytes, void* stream) noexcept;
+    bool ensure_q8_wscale(size_t bytes, void* stream) noexcept;
     bool mul_prepared(void* blas, int ggml_type, const void* w, float scale,
                       int n_in, int n_out, float* y, int n, void* stream);
 
@@ -87,6 +92,8 @@ private:
     size_t w_bytes_ = 0;
     void* q8_act_ = nullptr;
     size_t q8_act_bytes_ = 0;
+    uint16_t* q8_wscale_ = nullptr;
+    size_t q8_wscale_bytes_ = 0;
 };
 
 }  // namespace strata::poly

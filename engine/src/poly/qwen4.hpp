@@ -57,6 +57,12 @@ protected:
         if (dmtp_) return std::min(opt_.window, dmtp_->block_size());
         return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window;
     }
+#if !defined(STRATA_GPU_SYCL)
+    bool can_fuse_draft() const override;
+    bool fuse_draft_after_window(const int32_t* w, int t) override;
+    void finish_fused_draft() override;
+    void clear_fused_draft() override;
+#endif
 #else
     bool own_blocks() const override { return df2_ != nullptr; }
     int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
@@ -97,8 +103,12 @@ protected:
     void router_scores(const Layer& L, int n) override;
     int guess_vocab() const override { return 131072; }
     size_t extra_bytes() const override;
+    void save_extra_only(uint8_t* dst) override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
+    void restore_extra_only(const uint8_t* src, int64_t pos) override;
+    bool can_burst_window() const override { return !basinkv_on() && !loop_on(); }
+    void on_burst_rollback() override;
     void alloc_caches() override;
     void assign_scratch() override;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -109,8 +119,9 @@ protected:
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
 #if !defined(STRATA_GPU_METAL)
-    bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
-    void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
+    bool pick_guess(Likeliest* out) override;   // 2-bit shortlist screen / head2 / Leviathan MTP sampler; not on Metal
+    void on_draft_picked(int i) override;       // publishes MTP stochastic top-16 slot into dflash2_draw_context()
+    void prepare_lm_head() override;            // q8_planes in-place repack + opt-in SM120 bit-plane LM head
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead; not on Metal
 #endif
@@ -562,6 +573,34 @@ private:
     int dmtp_last_offered_ = 0;
     int32_t dmtp_last_toks_[DmtpDrafter::kMaxDrafts] = {};
     float dmtp_last_probs_[DmtpDrafter::kMaxDrafts] = {};
+
+    // W2-A: single shared 2-bit DraftHeadScreen table (shared across MTP, DMTP, and DFlash2 — 0 duplicate VRAM)
+    // plus MTP Leviathan top-16 sampler scratch and opt-in STRATA_POLY_MEGA_GRAPH=1 verify->draft event chaining.
+    bool mat_uses_q8_1(const Dev& d, int n) const noexcept;
+    void repack_q8_planes();
+    bool ensure_shared_draft_screen(int64_t n_rows);
+    void ensure_mtp_leviathan_scratch();
+    void* shared_screen_table_ = nullptr;
+    int32_t* shared_screen_dvocab_ = nullptr;
+    int64_t shared_screen_rows_ = 0;
+    bool mtp_screen_active_ = false;
+    void* mtp_screen_scratch_ = nullptr;
+    float* mtp_top_val_ = nullptr;
+    int32_t* mtp_top_tok_ = nullptr;
+    void* mtp_topk_scratch_ = nullptr;
+    int32_t* d_mtp_q_ids_ = nullptr;
+    float* d_mtp_q_p_ = nullptr;
+    int32_t* h_mtp_q_ids_ = nullptr;
+    float* h_mtp_q_p_ = nullptr;
+    int mtp_draw_slot_ = 0;
+    bool mtp_drew_stochastic_ = false;
+    int64_t mtp_logits_rows_ = 0;
+    bool mega_graph_ = false;
+    void* d_tok_embd_ = nullptr;
+    int32_t* h_tok_one_ = nullptr;
+    int32_t* d_tok_one_ = nullptr;
+    void* ev_mega_verify_ = nullptr;
+    bool df2_mega_inflight_ = false;
 #endif
     bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;

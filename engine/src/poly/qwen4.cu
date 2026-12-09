@@ -5318,4 +5318,300 @@ void q4_kv_append_f16_seqs(const float* k, const float* v, const Q4KvF16Seqs& se
     launched("q4_kv_append_f16_seqs");
 }
 
+// ---- 10. MTP Leviathan Top-16 Logits Sampler & MEGA_GRAPH Verify->Draft Chaining ----
+
+namespace {
+
+constexpr int kMtpTopBlocks = 64;
+constexpr int kMtpTopK = 16;
+
+__device__ __forceinline__ bool q4_better_cand(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+template <int OFF>
+__device__ __forceinline__ void q4_topk_step3(float& v, int& id, int& who) {
+    const float ov = __shfl_xor_sync(0xffffffffu, v, OFF, WARP);
+    const int oi = __shfl_xor_sync(0xffffffffu, id, OFF, WARP);
+    const int ow = __shfl_xor_sync(0xffffffffu, who, OFF, WARP);
+    if (q4_better_cand(ov, oi, v, id)) {
+        v = ov;
+        id = oi;
+        who = ow;
+    }
+}
+
+__device__ __forceinline__ float q4_mtp_philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) (counter & 0xffffffffull);
+    uint32_t c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = 0x4D545051u;  // "MTPQ" stream tag
+    uint32_t c3 = 0u;
+    uint32_t k0 = (uint32_t) (seed & 0xffffffffull);
+    uint32_t k1 = (uint32_t) (seed >> 32);
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = (uint64_t) c0 * 0xD2511F53ull;
+        const uint64_t p1 = (uint64_t) c2 * 0xCD9E8D57ull;
+        const uint32_t lo0 = (uint32_t) p0;
+        const uint32_t hi0 = (uint32_t) (p0 >> 32);
+        const uint32_t lo1 = (uint32_t) p1;
+        const uint32_t hi1 = (uint32_t) (p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
+// Zero-local-stack exact per-block top-16 over logits[c0..c1): keeps sorted per-thread top-16 in shared memory
+// (256 * 17 * 8 B = 34,816 B <= 48 KiB) so local stack is 0 B.
+__global__ void __launch_bounds__(256) q4_mtp_logits_topk16_blocks_kernel(
+        const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
+    pdl_wait();
+    __shared__ float sv[256][kMtpTopK + 1];
+    __shared__ int32_t si[256][kMtpTopK + 1];
+    __shared__ float wv[8];
+    __shared__ int32_t wi[8], wt[8];
+
+    const int blk = (int) blockIdx.x, tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int cs = (n + kMtpTopBlocks - 1) / kMtpTopBlocks;
+    const int c0 = blk * cs;
+    const int c1 = min(c0 + cs, n);
+    const float ninf = __int_as_float(0xff800000);
+
+    for (int j = 0; j < kMtpTopK; ++j) {
+        sv[tid][j] = ninf;
+        si[tid][j] = 0x7fffffff;
+    }
+
+    for (int i = c0 + tid; i < c1; i += 256) {
+        float v = logits[i];
+        int id = i;
+        if (!isfinite(v) || !(v > sv[tid][kMtpTopK - 1])) continue;
+        for (int j = 0; j < kMtpTopK; ++j) {
+            if (v > sv[tid][j]) {
+                const float tv = sv[tid][j];
+                const int ti = si[tid][j];
+                sv[tid][j] = v;
+                si[tid][j] = id;
+                v = tv;
+                id = ti;
+            }
+        }
+    }
+
+    int head = 0;
+    for (int k = 0; k < kMtpTopK; ++k) {
+        float v = (head < kMtpTopK) ? sv[tid][head] : ninf;
+        int id = (head < kMtpTopK) ? si[tid][head] : 0x7fffffff;
+        int who = tid;
+        q4_topk_step3<16>(v, id, who);
+        q4_topk_step3<8>(v, id, who);
+        q4_topk_step3<4>(v, id, who);
+        q4_topk_step3<2>(v, id, who);
+        q4_topk_step3<1>(v, id, who);
+        if (lane == 0) {
+            wv[warp] = v;
+            wi[warp] = id;
+            wt[warp] = who;
+        }
+        __syncthreads();
+        float bv = wv[0];
+        int bi = wi[0], bw = wt[0];
+        for (int w = 1; w < 8; ++w) {
+            if (q4_better_cand(wv[w], wi[w], bv, bi)) {
+                bv = wv[w];
+                bi = wi[w];
+                bw = wt[w];
+            }
+        }
+        if (tid == 0) {
+            const int o = blk * kMtpTopK + k;
+            cval[o] = bv;
+            cidx[o] = (bv > ninf) ? bi : -1;
+        }
+        if (tid == bw) ++head;
+        __syncthreads();
+    }
+    pdl_trigger();
+}
+
+__global__ void __launch_bounds__(256) q4_mtp_logits_topk16_merge_sample_kernel(
+        const float* __restrict__ cval, const int32_t* __restrict__ cidx,
+        const int32_t* __restrict__ idx_map, float draw_temp, uint64_t seed, uint64_t counter,
+        Likeliest* __restrict__ out, int32_t* __restrict__ out_q_ids, float* __restrict__ out_q_p) {
+    pdl_wait();
+    constexpr int kNC = kMtpTopBlocks * kMtpTopK;
+    __shared__ float sv[kNC];
+    __shared__ int32_t si[kNC];
+    __shared__ float wv[8];
+    __shared__ int32_t wi[8], wp[8];
+    __shared__ float tv[kMtpTopK];
+    __shared__ int32_t tt[kMtpTopK];
+    __shared__ float tp[kMtpTopK];
+
+    const int tid = (int) threadIdx.x;
+    const float ninf = __int_as_float(0xff800000);
+    for (int i = tid; i < kNC; i += 256) {
+        sv[i] = cval[i];
+        si[i] = cidx[i];
+    }
+    __syncthreads();
+
+    for (int k = 0; k < kMtpTopK; ++k) {
+        float bv = ninf;
+        int bi = 0x7fffffff, bp = -1;
+        for (int i = tid; i < kNC; i += 256) {
+            if (si[i] >= 0 && q4_better_cand(sv[i], si[i], bv, bi)) {
+                bv = sv[i];
+                bi = si[i];
+                bp = i;
+            }
+        }
+        q4_topk_step3<16>(bv, bi, bp);
+        q4_topk_step3<8>(bv, bi, bp);
+        q4_topk_step3<4>(bv, bi, bp);
+        q4_topk_step3<2>(bv, bi, bp);
+        q4_topk_step3<1>(bv, bi, bp);
+        if ((tid & 31) == 0) {
+            wv[tid >> 5] = bv;
+            wi[tid >> 5] = bi;
+            wp[tid >> 5] = bp;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float v = wv[0];
+            int ix = wi[0], p = wp[0];
+            for (int w = 1; w < 8; ++w) {
+                if (q4_better_cand(wv[w], wi[w], v, ix)) {
+                    v = wv[w];
+                    ix = wi[w];
+                    p = wp[w];
+                }
+            }
+            if (p >= 0) si[p] = -1;
+            tv[k] = (p >= 0) ? v : ninf;
+            tt[k] = (p >= 0) ? (idx_map ? idx_map[ix] : ix) : -1;
+            tp[k] = 0.0f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int bj = 0;
+        float bv = tv[0];
+        for (int j = 1; j < kMtpTopK; ++j) {
+            if (tv[j] > bv || (tv[j] == bv && tt[j] >= 0 && (tt[bj] < 0 || tt[j] < tt[bj]))) {
+                bv = tv[j];
+                bj = j;
+            }
+        }
+        int pick = bj;
+        float pick_p = 1.0f;
+        if (draw_temp > 0.0f && bv > ninf) {
+            const float inv_t = 1.0f / draw_temp;
+            float zt = 0.0f;
+            for (int j = 0; j < kMtpTopK; ++j) {
+                const float e = (tv[j] > ninf) ? ((tv[j] == bv) ? 1.0f : __expf((tv[j] - bv) * inv_t)) : 0.0f;
+                tp[j] = e;
+                zt += e;
+            }
+            if (zt > 0.0f) {
+                const float inv_zt = 1.0f / zt;
+                const float u = q4_mtp_philox_uniform(seed, counter);
+                float cum = 0.0f;
+                int chosen = -1;
+                int last_pos = bj;
+                for (int j = 0; j < kMtpTopK; ++j) {
+                    const float pj = tp[j] * inv_zt;
+                    tp[j] = pj;
+                    if (pj > 0.0f) {
+                        last_pos = j;
+                        cum += pj;
+                        if (chosen < 0 && u < cum) chosen = j;
+                    }
+                }
+                pick = (chosen >= 0) ? chosen : last_pos;
+                pick_p = tp[pick];
+            } else {
+                tp[bj] = 1.0f;
+            }
+        } else if (bv > ninf) {
+            float z = 0.0f;
+            for (int j = 0; j < kMtpTopK; ++j) {
+                const float e = (tv[j] > ninf) ? __expf(tv[j] - bv) : 0.0f;
+                tp[j] = e;
+                z += e;
+            }
+            const float inv_z = (z > 0.0f) ? (1.0f / z) : 1.0f;
+            for (int j = 0; j < kMtpTopK; ++j) tp[j] *= inv_z;
+            pick_p = tp[bj];
+        }
+        if (out) {
+            out->token = (tt[pick] >= 0) ? tt[pick] : 0;
+            out->prob = pick_p;
+        }
+        if (out_q_ids && out_q_p) {
+            for (int j = 0; j < kMtpTopK; ++j) {
+                out_q_ids[j] = tt[j];
+                out_q_p[j] = tp[j];
+            }
+        }
+    }
+    pdl_trigger();
+}
+
+__global__ void __launch_bounds__(32) q4_mega_accept_df2_kernel(
+        const Likeliest* __restrict__ w_pick, Q4MegaTokens cand, int t, int64_t pos0,
+        int32_t epoch, int32_t mask_id, int block_size, int32_t* __restrict__ df2_d_meta) {
+    if (threadIdx.x != 0) return;
+    int right = 0;
+    while (right + 1 < t && w_pick[right].token == cand.tok[right + 1]) ++right;
+    const int32_t anchor = w_pick[right].token;
+    const int32_t next_s = (int32_t) (pos0 + right + 1);
+    for (int i = 0; i < 8; ++i) df2_d_meta[i] = 0;
+    for (int i = 0; i < 8; ++i) df2_d_meta[8 + i] = next_s + i;
+    df2_d_meta[16] = anchor;
+    df2_d_meta[17] = next_s;
+    df2_d_meta[18] = epoch;
+    for (int i = 19; i <= 23; ++i) df2_d_meta[i] = 0;
+    df2_d_meta[24] = anchor;
+    for (int i = 1; i < 8; ++i) df2_d_meta[24 + i] = (i < block_size) ? mask_id : mask_id;
+}
+
+}  // namespace
+
+size_t q4_mtp_logits_topk16_scratch_bytes() {
+    return (size_t) kMtpTopBlocks * (size_t) kMtpTopK * (sizeof(float) + sizeof(int32_t));
+}
+
+void q4_mtp_logits_topk16_sample(const float* logits, const int32_t* idx_map, int64_t n_vocab,
+                                 float draw_temp, uint64_t seed, uint64_t counter,
+                                 void* scratch, Likeliest* out, int32_t* out_q_ids, float* out_q_p,
+                                 void* stream) {
+    if (!logits || !scratch || n_vocab <= 0) {
+        throw std::invalid_argument("q4_mtp_logits_topk16_sample: invalid args");
+    }
+    float* cval = static_cast<float*>(scratch);
+    int32_t* cidx = reinterpret_cast<int32_t*>(cval + kMtpTopBlocks * kMtpTopK);
+    launch_pdl(q4_mtp_logits_topk16_blocks_kernel, dim3(kMtpTopBlocks), dim3(256), 0, cs(stream),
+               logits, (int) n_vocab, cval, cidx);
+    launch_pdl(q4_mtp_logits_topk16_merge_sample_kernel, dim3(1), dim3(256), 0, cs(stream),
+               cval, cidx, idx_map, draw_temp, seed, counter, out, out_q_ids, out_q_p);
+    launched("q4_mtp_logits_topk16_sample");
+}
+
+void q4_mega_accept_df2(const Likeliest* w_pick, Q4MegaTokens cand, int t, int64_t pos0,
+                        int32_t epoch, int32_t mask_id, int block_size,
+                        int32_t* df2_d_meta, void* stream) {
+    if (!w_pick || !df2_d_meta || t < 1 || t > 8) return;
+    q4_mega_accept_df2_kernel<<<1, 32, 0, cs(stream)>>>(
+        w_pick, cand, t, pos0, epoch, mask_id, block_size, df2_d_meta);
+    launched("q4_mega_accept_df2");
+}
+
 }  // namespace strata::poly

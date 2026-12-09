@@ -9,6 +9,9 @@
 #include "q35_scratch_arena.hpp"
 #include "qwen4_kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "dense_tc.hpp"
+#include "draft_head_screen.hpp"
+#include "prefill_q8_gemm.hpp"
 #include "qwen4_gr_fused.hpp"
 #endif
 #include "runtime.hpp"
@@ -83,6 +86,29 @@ void Qwen4::begin_pass() {
     mtp_head_q4_act_ = nullptr;
     mtp_head_sub_ = nullptr;
     mtp_head_rows_ = 0;
+#if !defined(STRATA_GPU_METAL)
+    shared_screen_table_ = nullptr;
+    shared_screen_dvocab_ = nullptr;
+    shared_screen_rows_ = 0;
+    mtp_screen_active_ = false;
+    mtp_screen_scratch_ = nullptr;
+    mtp_top_val_ = nullptr;
+    mtp_top_tok_ = nullptr;
+    mtp_topk_scratch_ = nullptr;
+    d_mtp_q_ids_ = nullptr;
+    d_mtp_q_p_ = nullptr;
+    h_mtp_q_ids_ = nullptr;
+    h_mtp_q_p_ = nullptr;
+    mtp_draw_slot_ = 0;
+    mtp_drew_stochastic_ = false;
+    mtp_logits_rows_ = 0;
+    d_tok_embd_ = nullptr;
+    h_tok_one_ = nullptr;
+    d_tok_one_ = nullptr;
+    df2_mega_inflight_ = false;
+    pre_alloc_dmtp_bytes_ = 0;
+    pre_alloc_screen_bytes_ = 0;
+#endif
     full_snaps_ = false;
     pass_ = 0;
 }
@@ -131,11 +157,24 @@ Qwen4::~Qwen4() {
                          (long long) df2_->rounds, df2_->ms_draft / (double) df2_->rounds, df2_->ms_ctx);
         }
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    clear_fused_draft();
+    if (ev_mega_verify_) {
+        cudaEventDestroy((cudaEvent_t) ev_mega_verify_);
+        ev_mega_verify_ = nullptr;
+    }
+#endif
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
     df2_.reset();
 #if !defined(STRATA_GPU_METAL)
     if (dmtp_ && dmtp_->rounds > 0) {
-        if (dmtp_->ms_gpu > 0.0) {
+        if (dmtp_->ms_head > 0.0) {
+            std::fprintf(stderr,
+                         "strata-poly: DMTP stats: %lld rounds, %.3f ms/round wall (%.3f ms/round gpu, %.3f ms/round head, %.1f ms ctx)\n",
+                         (long long) dmtp_->rounds, dmtp_->ms_draft / (double) dmtp_->rounds,
+                         dmtp_->ms_gpu / (double) dmtp_->rounds, dmtp_->ms_head / (double) dmtp_->rounds,
+                         dmtp_->ms_ctx);
+        } else if (dmtp_->ms_gpu > 0.0) {
             std::fprintf(stderr,
                          "strata-poly: DMTP stats: %lld rounds, %.3f ms/round wall (%.3f ms/round gpu, %.1f ms ctx)\n",
                          (long long) dmtp_->rounds, dmtp_->ms_draft / (double) dmtp_->rounds,
@@ -509,6 +548,12 @@ void Qwen4::load_geometry() {
 #else
     bells_on_ = false;
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    {
+        const char* mv = std::getenv("STRATA_POLY_MEGA_GRAPH");
+        mega_graph_ = mv && mv[0] == '1';
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
     // copies, as Inkling 2's (kernel_tables_): the same tables reach the same buffers.  STRATA_QWEN4_KERNEL_TABLES=0
@@ -779,15 +824,127 @@ void Qwen4::load_drafter() {
                      head2_rows_, q4_head2_bytes(head2_rows_) / 1048576.0);
     }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Universal 2-bit shortlist draft head (--draft-screen / STRATA_POLY_DRAFT_SCREEN=1):
+    // builds ONE shared table reused by MTP, DMTP, and DFlash2 (0 duplicate 151.6 MiB allocation).
+    if (mtp_active && output_.p && !draft_head_q4_ && !head2_ && draft_head_screen_enabled() &&
+        draft_head_screen_supported(output_.type, n_embd_)) {
+        const int64_t n_rows = !draft_vocab_ids_.empty()
+                                   ? (int64_t) draft_vocab_ids_.size()
+                                   : (opt_.draft_vocab > 0 ? (int64_t) std::min(opt_.draft_vocab, n_vocab_)
+                                                           : (int64_t) n_vocab_);
+        if (ensure_shared_draft_screen(n_rows)) {
+            const size_t sc_bytes = std::max(draft_head_screen_top1_scratch_bytes(shared_screen_rows_),
+                                             draft_head_screen_topk_scratch_bytes(shared_screen_rows_, 1));
+            mtp_screen_scratch_ = dmalloc(sc_bytes, "MTP draft screen scratch");
+            mtp_top_val_ = (float*) dmalloc(16 * sizeof(float), "MTP draft screen top_val");
+            mtp_top_tok_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "MTP draft screen top_tok");
+            mtp_screen_active_ = true;
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: MTP 2-bit shortlist draft head active (rows=%lld/%d, type=%u, "
+                         "table=%.1f MiB shared)\n",
+                         (long long) shared_screen_rows_, n_vocab_, output_.type,
+                         (double) draft_head_screen_bytes(n_embd_, shared_screen_rows_) / 1048576.0);
+        }
+    }
+#endif
 }
 
 #if !defined(STRATA_GPU_METAL)
+bool Qwen4::ensure_shared_draft_screen(int64_t n_rows) {
+#if !defined(STRATA_GPU_SYCL)
+    if (!output_.p || n_rows <= 0 || !draft_head_screen_supported(output_.type, n_embd_)) return false;
+    if (shared_screen_table_ && shared_screen_rows_ == n_rows) return true;
+    if (shared_screen_table_) return false;   // already packed for a different row count
+    const size_t tbl_bytes = draft_head_screen_bytes(n_embd_, n_rows);
+    const size_t dv_bytes = draft_vocab_ids_.empty() ? 0u : (draft_vocab_ids_.size() * sizeof(int32_t));
+    sync_st("draft screen check");
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        if (free_b < tbl_bytes + dv_bytes + (size_t(256) << 20)) {
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: shared DraftHeadScreen needs %.1f MiB (+256 MiB margin), only %.1f MiB "
+                         "free; falling back to native head\n",
+                         double(tbl_bytes + dv_bytes) / 1048576.0, double(free_b) / 1048576.0);
+            return false;
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (dv_bytes > 0) {
+        shared_screen_dvocab_ = (int32_t*) dmalloc(dv_bytes, "shared draft screen vocab");
+        h2d(shared_screen_dvocab_, draft_vocab_ids_.data(), dv_bytes);
+    }
+    shared_screen_table_ = dmalloc(tbl_bytes, "shared 2-bit draft head screen");
+    draft_head_screen_pack(output_.p, output_.type, n_embd_, n_vocab_, shared_screen_dvocab_, n_rows,
+                           shared_screen_table_, st_);
+    sync_st("shared draft screen pack");
+    shared_screen_rows_ = n_rows;
+    pre_alloc_screen_bytes_ = tbl_bytes + dv_bytes;
+    return true;
+#else
+    (void) n_rows;
+    return false;
+#endif
+}
+
+void Qwen4::ensure_mtp_leviathan_scratch() {
+    if (!d_mtp_q_ids_) {
+        d_mtp_q_ids_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "MTP Leviathan q_ids");
+        d_mtp_q_p_ = (float*) dmalloc(16 * sizeof(float), "MTP Leviathan q_p");
+        h_mtp_q_ids_ = (int32_t*) hmalloc(16 * sizeof(int32_t), "MTP Leviathan host q_ids");
+        h_mtp_q_p_ = (float*) hmalloc(16 * sizeof(float), "MTP Leviathan host q_p");
+    }
+    if (!mtp_screen_active_ && !mtp_topk_scratch_) {
+        mtp_topk_scratch_ = dmalloc(q4_mtp_logits_topk16_scratch_bytes(), "MTP Leviathan topk scratch");
+    }
+}
+
 bool Qwen4::pick_guess(Likeliest* out) {
+    mtp_drew_stochastic_ = false;
+#if !defined(STRATA_GPU_SYCL)
+    const auto& dctx = dflash2_draw_context();
+    const bool want_stoch = (dctx.temperature > 0.0f);
+    if (mtp_screen_active_ && shared_screen_table_) {
+        if (want_stoch) {
+            ensure_mtp_leviathan_scratch();
+            draft_head_screen_topk(shared_screen_table_, output_.p, output_.type, xq_, xn_, n_embd_,
+                                   shared_screen_rows_, 1, 16, output_.scale, shared_screen_dvocab_,
+                                   mtp_screen_scratch_, mtp_top_val_, mtp_top_tok_, st_);
+            draft_head_screen_sample_topk16(mtp_top_val_, mtp_top_tok_, 16, dctx.temperature, dctx.seed,
+                                            dctx.counter + (uint64_t) mtp_draw_slot_, &out->token, &out->prob,
+                                            d_mtp_q_ids_, d_mtp_q_p_, st_);
+            ck(cudaMemcpyAsync(h_mtp_q_ids_, d_mtp_q_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+               "mtp q_ids d2h");
+            ck(cudaMemcpyAsync(h_mtp_q_p_, d_mtp_q_p_, 16 * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+               "mtp q_p d2h");
+            mtp_drew_stochastic_ = true;
+            return true;
+        }
+        draft_head_screen_top1(shared_screen_table_, output_.p, output_.type, xq_, xn_, n_embd_, shared_screen_rows_,
+                               output_.scale, shared_screen_dvocab_, mtp_screen_scratch_, &out->token, nullptr,
+                               &out->prob, st_);
+        return true;
+    }
+#endif
     if (head2_) {
         q4_head2_pick(head2_, output_.p, xn_, head2_rows_, head2_scratch_, out, st_);
         return true;
     }
 #if !defined(STRATA_GPU_SYCL)
+    if (want_stoch) {
+        ensure_mtp_leviathan_scratch();
+        const int64_t nrows = mtp_logits_rows_ > 0 ? mtp_logits_rows_ : (int64_t) Engine::draft_rows();
+        q4_mtp_logits_topk16_sample(logits_, mtp_dvocab_, nrows, dctx.temperature, dctx.seed,
+                                    dctx.counter + (uint64_t) mtp_draw_slot_, mtp_topk_scratch_, out, d_mtp_q_ids_,
+                                    d_mtp_q_p_, st_);
+        ck(cudaMemcpyAsync(h_mtp_q_ids_, d_mtp_q_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+           "mtp q_ids d2h");
+        ck(cudaMemcpyAsync(h_mtp_q_p_, d_mtp_q_p_, 16 * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "mtp q_p d2h");
+        mtp_drew_stochastic_ = true;
+        return true;
+    }
     if (mtp_dvocab_) {
         q4_likeliest_remap(logits_, mtp_head_rows_, mtp_dvocab_, out, st_);
         return true;
@@ -796,7 +953,108 @@ bool Qwen4::pick_guess(Likeliest* out) {
     return false;
 }
 
+void Qwen4::on_draft_picked(int i) {
+    if (!mtp_drew_stochastic_) return;
+    mtp_drew_stochastic_ = false;
+    if (i < 0 || i >= DFlash2Drafter::kMaxDrafts || !h_mtp_q_ids_ || !h_mtp_q_p_) return;
+    auto& dctx = dflash2_draw_context();
+    std::memcpy(dctx.q_ids + (size_t) i * 16u, h_mtp_q_ids_, 16u * sizeof(int32_t));
+    std::memcpy(dctx.q_p + (size_t) i * 16u, h_mtp_q_p_, 16u * sizeof(float));
+    dctx.n_drafts = std::max(dctx.n_drafts, i + 1);
+    dctx.top_k = 16;
+    dctx.valid = true;
+}
+
+bool Qwen4::mat_uses_q8_1(const Dev& d, int n) const noexcept {
+    if (!d.p || d.type == kTypeF32 || d.type == kTypeBF16) return false;
+#if !defined(STRATA_GPU_SYCL)
+    if (d.type == prefill_q8::kTypeQ8Planes) {
+        return !(dense_tc_ && !recording_ && dense_tc_->supported((int) d.type, d.n_in, d.n_out, n));
+    }
+#endif
+    return !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
+}
+
+void Qwen4::repack_q8_planes() {
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!prefill_q8::q8_planes_enabled()) return;
+    auto ok_mat = [](const Dev& d) {
+        return d.p != nullptr && d.type == 8u /* Q8_0 */ && d.n_in >= 256 && (d.n_in % 256) == 0 && d.n_out >= 32 &&
+               (d.n_out % 32) == 0;
+    };
+    std::vector<Dev*> targets;
+    targets.reserve((size_t) n_layer_ * 6u);
+    for (int il = 0; il < n_layer_; ++il) {
+        if (!runs(il)) continue;
+        Block& B = blocks_[(size_t) il];
+        Layer& L = layers_[(size_t) il];
+        if (B.gdn) {
+            if (B.wqkv_gate.p) {
+                if (ok_mat(B.wqkv_gate)) {
+                    targets.push_back(&B.wqkv_gate);
+                    // Only repack beta_alpha when wqkv_gate is also repacked so lin_mixed stays 1-launch fused.
+                    if (ok_mat(B.beta_alpha)) targets.push_back(&B.beta_alpha);
+                }
+            } else if (ok_mat(B.wqkv) && ok_mat(B.wz)) {
+                targets.push_back(&B.wqkv);
+                targets.push_back(&B.wz);
+            }
+            if (ok_mat(B.wo)) targets.push_back(&B.wo);
+        } else {
+            if (ok_mat(B.wq) && ok_mat(B.wk) && ok_mat(B.wv)) {
+                targets.push_back(&B.wq);
+                targets.push_back(&B.wk);
+                targets.push_back(&B.wv);
+            }
+            if (ok_mat(B.wo)) targets.push_back(&B.wo);
+        }
+        if (L.moe) {
+            if (ok_mat(L.sh_gate) && ok_mat(L.sh_up)) {
+                targets.push_back(&L.sh_gate);
+                targets.push_back(&L.sh_up);
+            }
+            if (ok_mat(L.sh_down)) targets.push_back(&L.sh_down);
+        }
+    }
+    if (targets.empty()) return;
+
+    size_t max_bytes = 0;
+    size_t total_bytes = 0;
+    for (const Dev* d : targets) {
+        const size_t b = prefill_q8::q8_planes_bytes(d->n_out, d->n_in);
+        max_bytes = std::max(max_bytes, b);
+        total_bytes += b;
+    }
+    sync_st("q8_planes repack prep");
+    void* tmp = nullptr;
+    if (cudaMalloc(&tmp, max_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: q8_planes repack skipped (could not allocate %.1f MiB temp scratch)\n",
+                     (double) max_bytes / 1048576.0);
+        return;
+    }
+    size_t repacked = 0;
+    for (Dev* d : targets) {
+        if (prefill_q8::repack_q8_0_to_planes_inplace(d->p, d->n_out, d->n_in, tmp, max_bytes, st_)) {
+            d->type = prefill_q8::kTypeQ8Planes;
+            ++repacked;
+        }
+    }
+    sync_st("q8_planes repack done");
+    cudaFree(tmp);
+    prefill_q8::warm_mmvq();
+    if (repacked > 0) {
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: repacked %zu Q8_0 dense tensors -> q8_planes in-place (%.1f MiB weights, "
+                     "0 MiB extra VRAM)\n",
+                     repacked, (double) total_bytes / 1048576.0);
+    }
+#endif
+}
+
 void Qwen4::prepare_lm_head() {
+    repack_q8_planes();
 #if !defined(STRATA_GPU_SYCL)
     if (!q4_lm_head_sm120_enabled() || !output_.p || output_.scale != 1.0f) return;
     if (output_.n_in <= 0 || output_.n_out <= 0 || (output_.n_in & 255) != 0) return;
@@ -871,6 +1129,13 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     }
     if (const char* cb = std::getenv("STRATA_POLY_DMTP_CB_Q4"); cb && cb[0] == '1') opts.codebook_q4 = true;
     opts.head_q4 = draft_head_q4_;
+#if !defined(STRATA_GPU_SYCL)
+    const bool want_dmtp_screen =
+        !draft_head_q4_ && draft_head_screen_enabled() && draft_head_screen_supported(output_.type, n_embd_);
+    opts.head_screen = want_dmtp_screen;
+#else
+    const bool want_dmtp_screen = false;
+#endif
     opts.max_context = (int) opt_.max_context;
     // Strict geometry validation only — NO hardcoded model-name check so fine-tunes/Unbound/GSQ-RCO GGUFs all work
     opts.target_n_layer = n_layer_;
@@ -912,9 +1177,15 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     } else if (opt_.draft_vocab > 0 && opt_.draft_vocab < n_vocab_) {
         bind_rows = active_rows = opt_.draft_vocab;
     } else if (opt_.draft_vocab < 0) {
-        bind_rows = active_rows = Engine::draft_rows();
+        bind_rows = active_rows = want_dmtp_screen ? (int64_t) n_vocab_ : (int64_t) Engine::draft_rows();
     }
-    if (!d->bind_head(output_.p, output_.type, bind_rows, draft_vocab_ids_, err, output_.scale))
+    const void* shared_tbl = nullptr;
+#if !defined(STRATA_GPU_SYCL)
+    if (want_dmtp_screen && draft_vocab_ids_.empty()) {
+        if (ensure_shared_draft_screen(active_rows)) shared_tbl = shared_screen_table_;
+    }
+#endif
+    if (!d->bind_head(output_.p, output_.type, bind_rows, draft_vocab_ids_, err, output_.scale, shared_tbl))
         throw std::runtime_error("failed to bind DMTP LM head: " + err);
 
     d_dmtp_h_mtp_ = (float*) dmalloc((size_t) n_embd_ * sizeof(float), "DMTP h_mtp");
@@ -1018,10 +1289,11 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
                  "head=%s, head_vocab=%lld/%d%s%s, conf_cut=%s%.2f, %.1f MiB VRAM, capture=%.1f ms)\n",
                  d->weight_format_name(), d->config().num_layers, d->block_size(), d->n_taps(),
                  d->config().sliding_window, d->full_ring_window(), d->l4_is_q8() ? "q8_0" : "f16",
-                 draft_head_q4_ ? "q4_0" : "native", (long long) active_rows, n_vocab_,
+                 d->head_screen() ? "screen2" : (draft_head_q4_ ? "q4_0" : "native"), (long long) active_rows, n_vocab_,
                  !draft_vocab_ids_.empty() ? " (file)" : "", dmtp_early_commit_ ? ", early_commit=1" : "",
                  dmtp_conf_cut_mode_ ? "" : "off/", dmtp_conf_cut_mode_ ? dmtp_conf_adapt_.base : 0.f,
                  (double) d->vram_bytes() / 1048576.0, d->ms_capture);
+    pre_alloc_dmtp_bytes_ = d->vram_bytes();
     dmtp_ = std::move(d);
 
     if (opt_.window > kSnapPlaces + 1) {
@@ -1096,8 +1368,20 @@ void Qwen4::load_block_drafter() {
     } else if (opt_.draft_vocab > 0 && opt_.draft_vocab < n_vocab_) {
         bind_rows = active_rows = opt_.draft_vocab;
     } else if (opt_.draft_vocab < 0) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const bool df2_want_screen =
+            !draft_head_q4_ && draft_head_screen_enabled() && draft_head_screen_supported(output_.type, n_embd_);
+        bind_rows = active_rows = df2_want_screen ? (int64_t) n_vocab_ : (int64_t) Engine::draft_rows();
+#else
         bind_rows = active_rows = Engine::draft_rows();
+#endif
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!draft_head_q4_ && draft_head_screen_enabled() && draft_head_screen_supported(output_.type, n_embd_) &&
+        draft_vocab_ids_.empty() && ensure_shared_draft_screen(active_rows)) {
+        d->set_shared_screen_table(shared_screen_table_);
+    }
+#endif
     // Without draft_vocab_ids_ or draft_head_q4_, slices output_.p in-place (zero extra head VRAM).
     // With draft_vocab_ids_ and/or draft_head_q4_, gathers/packs selected rows into a separate draft head while
     // leaving target output_.p 100% untouched.
@@ -1160,7 +1444,7 @@ void Qwen4::load_block_drafter() {
                  "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d, head=%s, "
                  "head_vocab=%lld/%d%s, causal=%d%s, %.1f MiB VRAM, capture=%.1f ms)\n",
                  d->weight_quant_name(), d->config().num_layers, d->block_size(), d->n_taps(),
-                 draft_head_q4_ ? "q4_0" : "native", (long long) active_rows, n_vocab_,
+                 d->head_screen() ? "screen2" : (draft_head_q4_ ? "q4_0" : "native"), (long long) active_rows, n_vocab_,
                  !draft_vocab_ids_.empty() ? " (file)" : "", d->is_causal() ? 1 : 0,
                  df2_early_commit_ ? ", early_commit=1" : "", (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     df2_ = std::move(d);
@@ -1869,8 +2153,12 @@ bool Qwen4::prepare_step_host_only(const int32_t* tokens, int n, const void** h_
 
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n) {
     auto needs_q8 = [&](const Dev& d) {
+#if !defined(STRATA_GPU_METAL)
+        return mat_uses_q8_1(d, n);
+#else
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
+#endif
     };
     const bool q_up = needs_q8(w.up) && (hc_lr_ % 32 == 0);
     void* lo_xq_buf = q_up ? q8_ : nullptr;
@@ -1959,8 +2247,12 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
     }
 #endif
     auto needs_q8 = [&](const Dev& d) {
+#if !defined(STRATA_GPU_METAL)
+        return mat_uses_q8_1(d, n);
+#else
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
+#endif
     };
     const Dev& w_first = w.down_inject.p ? w.down_inject : w.down;
     const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
@@ -1977,8 +2269,12 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
     }
 #endif
     auto needs_q8 = [&](const Dev& d) {
+#if !defined(STRATA_GPU_METAL)
+        return mat_uses_q8_1(d, n);
+#else
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
+#endif
     };
     const Dev& w_first = w.down_inject.p ? w.down_inject : w.down;
     const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
@@ -2317,6 +2613,61 @@ void Qwen4::ple(Block& B, int n) {
 
 void Qwen4::on_loaded() {
     fdec_xor_warmup(device_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (mega_graph_ && all_cached() && !split_ && opt_.batch == 0 && (df2_ || dmtp_) && tok_embd_ && tok_row_ > 0) {
+        const size_t emb_bytes = (size_t) n_vocab_ * tok_row_;
+        bool type_ok = false;
+        switch (tok_type_) {
+        case 0u: case 1u: case 2u: case 6u: case 8u:
+        case 12u: case 13u: case 14u: case 20u: case 23u: case 30u:
+            type_ok = true;
+            break;
+        default:
+            break;
+        }
+        size_t free_b = 0, total_b = 0;
+        if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(1) << 30)) {
+            d_tok_embd_ = dmalloc(emb_bytes, "MEGA_GRAPH device token_embd");
+            h2d(d_tok_embd_, tok_embd_, emb_bytes);
+            sync_st("mega tok_embd upload");
+            std::string err;
+            if (df2_) {
+                if (df2_->bind_device_embed(d_tok_embd_, tok_type_, n_vocab_, err) &&
+                    df2_->prepare(df2_->landing(), err)) {
+                    cudaEvent_t ev = nullptr;
+                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev_mega_verify");
+                    ev_mega_verify_ = ev;
+                    std::fprintf(stderr,
+                                 "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 active for DFlash2 "
+                                 "(device token_embd=%.1f MiB, verify->draft event chaining)\n",
+                                 (double) emb_bytes / 1048576.0);
+                } else {
+                    std::fprintf(stderr, "strata-poly: qwen4: MEGA_GRAPH DFlash2 bind failed (%s); falling back\n",
+                                 err.c_str());
+                }
+            }
+            if (dmtp_) {
+                if (dmtp_->bind_device_embed(d_tok_embd_, tok_type_, n_vocab_, err) && dmtp_->prepare(err)) {
+                    h_tok_one_ = (int32_t*) hmalloc(sizeof(int32_t), "mega tok_one host");
+                    d_tok_one_ = (int32_t*) dmalloc(sizeof(int32_t), "mega tok_one dev");
+                    std::fprintf(stderr,
+                                 "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 active for DMTP "
+                                 "(device token_embd=%.1f MiB, zero host sync MTP->DMTP chaining)\n",
+                                 (double) emb_bytes / 1048576.0);
+                } else {
+                    std::fprintf(stderr, "strata-poly: qwen4: MEGA_GRAPH DMTP bind failed (%s); falling back\n",
+                                 err.c_str());
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 skipped (need %.1f MiB + 1 GiB free for "
+                         "device token_embd, %.1f MiB free)\n",
+                         (double) emb_bytes / 1048576.0, (double) free_b / 1048576.0);
+        }
+    }
+#endif
     if (has_ple_ && runs(ple_layer_)) start_ple_warmer();
 }
 
@@ -2360,8 +2711,40 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
     (void) n;
     return false;
 #else
-    if (!xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
+    if (n < 1 || count < 2 || count > 8) return false;
     const int n_in = ws[0]->n_in;
+#if !defined(STRATA_GPU_SYCL)
+    {
+        bool all_q8p = true;
+        for (int i = 0; i < count; ++i) {
+            if (!ws[i] || !ws[i]->p || ws[i]->type != prefill_q8::kTypeQ8Planes || ws[i]->n_in != n_in) {
+                all_q8p = false;
+                break;
+            }
+        }
+        if (all_q8p) {
+            if (n >= 32 && count <= prefill_q8::kMaxSegments && dense_tc_ && !recording_) {
+                const void* wp[prefill_q8::kMaxSegments];
+                float sc[prefill_q8::kMaxSegments];
+                int no[prefill_q8::kMaxSegments];
+                for (int i = 0; i < count; ++i) {
+                    wp[i] = ws[i]->p;
+                    sc[i] = ws[i]->scale;
+                    no[i] = ws[i]->n_out;
+                }
+                if (dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, count, n_in, xn_, n, st_)) return true;
+            }
+            if (xq_ && count <= prefill_q8::kMaxDecodeMats) {
+                prefill_q8::DecodeMat dm[prefill_q8::kMaxDecodeMats];
+                for (int i = 0; i < count; ++i) dm[i] = {ws[i]->p, ys[i], ws[i]->n_out, ws[i]->scale};
+                prefill_q8::mmvq_multi(dm, count, xq_, n_in, n, st_);
+                return true;
+            }
+            return false;
+        }
+    }
+#endif
+    if (!xq_ || n > 8) return false;
     kernels::NativeMmvqMany m{};
     int types[8];
     bool same_type = true;
@@ -2369,7 +2752,11 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
     bool has_large_b6 = false;
     for (int i = 0; i < count; ++i) {
         const Dev* w = ws[i];
-        if (!w || !w->p || w->type == kTypeF32 || w->type == kTypeBF16 || w->scale != 1.0f || w->n_in != n_in)
+        if (!w || !w->p || w->type == kTypeF32 || w->type == kTypeBF16 ||
+#if !defined(STRATA_GPU_SYCL)
+            w->type == prefill_q8::kTypeQ8Planes ||
+#endif
+            w->scale != 1.0f || w->n_in != n_in)
             return false;
         const int tp = (int) w->type;
         if (b6 > 0 && n >= 2 && w->n_out >= 1024 && (tp == 12 || tp == 13 || tp == 14 || tp == 23))
@@ -2413,9 +2800,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
             lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
         }
-        const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                          !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                          (d_inner_ % 32 == 0);
+        const bool q_wo = mat_uses_q8_1(B.wo, n) && (d_inner_ % 32 == 0);
         q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), S.past, qkv_, alpha_, beta_,
                             fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                             s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
@@ -2428,18 +2813,21 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 
     float* proj = proj_;
     float* z = z_;
-    if (B.wqkv_gate.p) {
-        lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
-    } else {
-        lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
-    }
-
     float* alpha = alpha_;
     float* beta = beta_;
-    if (B.beta_alpha.p) {
-        lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+    if (B.wqkv_gate.p && B.beta_alpha.p) {
+        lin_pair(B.wqkv_gate, B.beta_alpha, xn_, qkv_gate_, beta_alpha_, n, xq_);
     } else {
-        lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+        if (B.wqkv_gate.p) {
+            lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
+        } else {
+            lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+        }
+        if (B.beta_alpha.p) {
+            lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+        } else {
+            lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+        }
     }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
@@ -3287,9 +3675,7 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
         attn_stream_dense(S, slot_idx, pos, n, q_, att_);
     }
 #if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool q_wo = mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
@@ -3533,9 +3919,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     }
 
 #if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool q_wo = mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
@@ -3597,9 +3981,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     const uint16_t* vc = q8 ? nullptr : S.vals;
 
 #if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool q_wo = mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
 #endif
     bool attn_gated_done = false;
 
@@ -3904,9 +4286,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
         }
     }
 #if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool q_wo = mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
@@ -4364,6 +4744,9 @@ void Qwen4::on_reset() {
     }
 #endif
     if (df2_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        clear_fused_draft();
+#endif
         df2_->reset();
         df2_pending_pos0_ = 0;
         df2_pending_n_ = 0;
@@ -4374,20 +4757,100 @@ void Qwen4::on_reset() {
     if (basinkv_) basinkv_->reset_all(st_);
 }
 
+void Qwen4::on_burst_rollback() {
+    df2_ring_dirty_ = false;
+    df2_early_n_ = 0;
+#if !defined(STRATA_GPU_METAL)
+    dmtp_ring_dirty_ = false;
+    dmtp_early_n_ = 0;
+    dmtp_in_window_out_ = false;
+#endif
+}
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+bool Qwen4::can_fuse_draft() const {
+    return mega_graph_ && full_graph_enabled() && df2_ != nullptr && df2_early_commit_ && df2_->uses_device_embed() &&
+           ev_mega_verify_ != nullptr && full_snaps_ && all_cached() && !in_read_ && !split_ && opt_.batch == 0 &&
+           !basinkv_on() && !loop_on() && dflash2_draw_context().temperature <= 0.0f;
+}
+
+bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
+    if (!can_fuse_draft() || !w || !d_picks_ || t < 1 || t > DFlash2Drafter::kMaxRows) return false;
+    if (df2_early_n_ != t || df2_early_pos0_ != pos_) return false;
+    const int nd = std::min(opt_.window - 1, df2_->block_size() - 1);
+    if (nd < 1) return false;
+    if (!df2_->config().use_sliding_window && pos_ + t + df2_->block_size() > DFlash2Drafter::kRing) return false;
+    if (nd != df2_->max_drafts()) df2_->set_max_drafts(nd);
+
+    Q4MegaTokens cand{};
+    for (int i = 0; i < t; ++i) cand.tok[i] = w[i];
+    q4_mega_accept_df2(d_picks_, cand, t, pos_, df2_->epoch_value(), df2_->mask_token(), df2_->block_size(),
+                       df2_->device_meta(), st_);
+    ck(cudaEventRecord((cudaEvent_t) ev_mega_verify_, cs(st_)), "ev_mega_verify");
+
+    std::string err;
+    if (!df2_->draft_launch_mega(ev_mega_verify_, err)) return false;
+    df2_mega_inflight_ = true;
+    return true;
+}
+
+void Qwen4::finish_fused_draft() {
+    if (!df2_mega_inflight_ || !df2_) return;
+    df2_mega_inflight_ = false;
+    int32_t toks[DFlash2Drafter::kMaxDrafts] = {};
+    float probs[DFlash2Drafter::kMaxDrafts] = {};
+    std::string err;
+    if (!df2_->draft_finish(toks, probs, err)) {
+        block_n_ = 0;
+        fused_draft_ready_ = false;
+        throw std::runtime_error("DFlash2 mega draft finish failed: " + err);
+    }
+    const int nd = std::min(opt_.window - 1, df2_->max_drafts());
+    for (int i = 0; i < nd; ++i) {
+        h_block_[i].token = toks[i];
+        h_block_[i].prob = probs[i];
+    }
+    block_n_ = nd;
+}
+
+void Qwen4::clear_fused_draft() {
+    if (df2_mega_inflight_ && df2_) {
+        df2_->draft_discard_inflight();
+        df2_mega_inflight_ = false;
+    }
+    fused_draft_ready_ = false;
+}
+#endif
+
 void Qwen4::guess_block(int32_t token) {
     block_n_ = 0;
 #if !defined(STRATA_GPU_METAL)
     if (dmtp_) {
         const int room = (int) std::min<int64_t>(opt_.window - 1, opt_.max_context - pos_ - 1);
         if (room < 1) return;
-        if (dmtp_pending_n_ > 0) flush_dmtp_pending();
+        const bool mega_dmtp = mega_graph_ && !dmtp_->uses_host_embed();
+        if (dmtp_pending_n_ > 0) {
+            if (mega_dmtp && dmtp_early_commit_ && dmtp_pending_pos0_ + dmtp_pending_n_ == pos_) {
+                std::string cerr;
+                if (dmtp_->commit_after(ev_dmtp_tap_, dmtp_->landing(), dmtp_pending_n_, dmtp_pending_pos0_, cerr)) {
+                    dmtp_pending_n_ = 0;
+                } else {
+                    flush_dmtp_pending();
+                }
+            } else {
+                flush_dmtp_pending();
+            }
+        }
 
         // Step 1: Run native Qwen4 MTP 1 step on st_ -> produces h_mtp (in d_dmtp_h_mtp_) & T1 + t1_prob (in d_dmtp_t1_)
         cover(pos_ + 1);
-        sync_st("dmtp draft");
+        if (!mega_dmtp) sync_st("dmtp draft");
+        mtp_draw_slot_ = 0;
         draft_step(token, 0);
         if (!pick_guess(d_dmtp_t1_)) likeliest(logits_, Engine::draft_rows(), d_dmtp_t1_, st_);
-        ck(cudaMemcpyAsync(h_guess_, d_dmtp_t1_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "dmtp t1 d2h");
+        if (dmtp_->uses_host_embed()) {
+            ck(cudaMemcpyAsync(h_guess_, d_dmtp_t1_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "dmtp t1 d2h");
+        }
         ck(cudaEventRecord((cudaEvent_t) ev_mtp_done_, cs(st_)), "ev_mtp_done");
         ahead_pos_ = pos_;
         ahead_tok_ = token;
@@ -4408,10 +4871,22 @@ void Qwen4::guess_block(int32_t token) {
         std::string err;
         if (!dmtp_->draft(pos_, token, t1_tok, toks, probs, got, err, wait_ev))
             throw std::runtime_error("DMTP draft failed: " + err);
+        if (mtp_drew_stochastic_) {
+            // Ensure ev_mtp_done_ (and prior D2H of h_mtp_q_ids_/h_mtp_q_p_) is host-visible before reading.
+            if (wait_ev) ck(cudaEventSynchronize((cudaEvent_t) wait_ev), "dmtp mtp q sync");
+            mtp_drew_stochastic_ = false;
+            auto& dctx = dflash2_draw_context();
+            if (h_mtp_q_ids_ && h_mtp_q_p_) {
+                std::memcpy(dctx.q_ids, h_mtp_q_ids_, 16u * sizeof(int32_t));
+                std::memcpy(dctx.q_p, h_mtp_q_p_, 16u * sizeof(float));
+            }
+        }
+        if (mega_dmtp && got > 0) ple_read_ahead(toks[0], pos_ + 1);
 
         const int avail = std::min({room, got, DmtpDrafter::kMaxDrafts});
         int keep = avail;
-        if (dmtp_conf_cut_mode_ != 0) keep = dmtp_conf_adapt_.keep_count(probs, avail, avail);
+        if (dmtp_conf_cut_mode_ != 0 && dflash2_draw_context().temperature <= 0.0f)
+            keep = dmtp_conf_adapt_.keep_count(probs, avail, avail);
         for (int i = 0; i < keep; ++i) {
             h_block_[i].token = toks[i];
             h_block_[i].prob = probs[i];
@@ -4425,6 +4900,9 @@ void Qwen4::guess_block(int32_t token) {
     }
 #endif
     if (!df2_) return;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    clear_fused_draft();
+#endif
     const int room = (int) std::min<int64_t>(opt_.window - 1, opt_.max_context - pos_ - 1);
     const int nd = std::min(room, df2_->block_size() - 1);
     if (nd < 1) return;
@@ -4458,6 +4936,9 @@ void Qwen4::guess_block(int32_t token) {
 void Qwen4::output_rows(int first, int rows, float* h) {
     gr_read(out_hc_, r_ + (size_t) first * (size_t) hc_dim_, h, nullptr, nullptr, rows);
 #if !defined(STRATA_GPU_METAL)
+    if (dmtp_ && dmtp_l39_slot_ >= 0 && dmtp_ring_dirty_ && !in_read_ && !dmtp_in_replay_ && first == 0) {
+        dmtp_record_prompt_tap(h, dmtp_l39_slot_, pos_, rows);
+    }
     if (dmtp_ && dmtp_in_window_out_) {
         dmtp_in_window_out_ = false;
         if (dmtp_l39_slot_ >= 0 && first == 0 && rows == dmtp_win_n_ && !in_read_ && !dmtp_in_replay_ &&
@@ -4558,9 +5039,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
     float* ys[2] = {g_, u_};
     if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
-    const bool q_down = L.sh_down.p && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
-                        !(mmq_ && n >= kStageRows && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in)) &&
-                        (n_ff_shexp_ % 32 == 0);
+    const bool q_down = mat_uses_q8_1(L.sh_down, n) && (n_ff_shexp_ % 32 == 0);
     if (q_down) {
         q4_swiglu_clamp_q8_1(g_, u_, q8_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_);
         lin(L.sh_down, h_, fo_, n, q8_);
@@ -4595,6 +5074,14 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
 #else
     (void) synced_metal;
     float* direct_cur = nullptr;
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (mega_graph_ && d_tok_embd_ && d_tok_one_ && h_tok_one_ && n == 1 && !image_at(row)) {
+        if (tokens[0] < 0 || tokens[0] >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
+        *h_tok_one_ = tokens[0];
+        ck(cudaMemcpyAsync(d_tok_one_, h_tok_one_, sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "mega tok_one");
+        DmtpDrafter::gather_embed_rows(d_tok_embd_, tok_type_, n_vocab_, d_tok_one_, 1, n_embd_, cur_, st_);
+    } else
 #endif
     if (direct_cur) {
         for (int t = 0; t < n; ++t) input(tokens[t], row + t, direct_cur + (size_t) t * e);
@@ -4671,6 +5158,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + hc_dim_;
 #if !defined(STRATA_GPU_METAL)
+    mtp_draw_slot_ = i;
     ple_read_ahead(token, pos_ + i);   // the next window's rows of this token, read while the guesses are drafted
 #endif
     draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
@@ -4683,7 +5171,10 @@ void Qwen4::draft_step(int32_t token, int i) {
                             kernels::native_mmvq_ids_supported((int) L.u_type) &&
                             kernels::native_mmvq_ids_supported((int) L.d_type);
 #else
-    const bool draft_card = false;
+    const bool draft_card = mega_graph_ && all_cached() && card_moe(1) && L.card != 0 &&
+                            kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                            kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                            kernels::native_mmvq_ids_supported((int) L.d_type);
 #endif
     if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, 1);
@@ -4699,12 +5190,14 @@ void Qwen4::draft_step(int32_t token, int i) {
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
 #if !defined(STRATA_GPU_METAL)
     if (dmtp_ && d_dmtp_h_mtp_) copy2(xn_, d_dmtp_h_mtp_, n_embd_, nullptr, nullptr, 0, st_);
+    if (mtp_screen_active_) return;   // pick_guess() scores & samples directly via shared 2-bit DraftHeadScreen
 #endif
     if (head2_) return;   // pick_guess() scores the rows from xn_
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (mtp_head_q4_) {
         q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale, st_);
         finish_logits(logits_, 1);
+        mtp_logits_rows_ = mtp_head_rows_;
         return;
     }
     if (mtp_head_sub_) {
@@ -4713,6 +5206,7 @@ void Qwen4::draft_step(int32_t token, int i) {
         head.n_out = mtp_head_rows_;
         lin(head, xn_, logits_, 1, xq_);
         finish_logits(logits_, 1);
+        mtp_logits_rows_ = mtp_head_rows_;
         return;
     }
 #endif
@@ -4720,11 +5214,41 @@ void Qwen4::draft_step(int32_t token, int i) {
     head.n_out = Engine::draft_rows();
     lin(head, xn_, logits_, 1, xq_);
     finish_logits(logits_, 1);
+#if !defined(STRATA_GPU_METAL)
+    mtp_logits_rows_ = head.n_out;
+#endif
 }
 
 // ---- State & Cache Serialization (Conversations / Checkpoints) ----
 
 void Qwen4::save_run(int il, int64_t pos, uint8_t* dst) { save_slots(il, pass_of(il), pos, dst); }
+
+void Qwen4::save_extra_only(uint8_t* dst) {
+    if (extra_bytes_ == 0 || !dst) return;
+    if (has_ple_ && runs(ple_layer_)) {
+        const int n_prev = ple_ngram_ - 1;
+        int32_t prev[8];
+        const auto& rg = ple_ring_[(size_t) bound_];
+        for (int s = 0; s < n_prev; ++s)
+            prev[s] = (pos_ >= s + 1) ? rg[(size_t) ((pos_ - (s + 1)) & (kPleRing - 1))] : ple_eos_;
+        std::memcpy(dst + ple_extra_off_, prev, (size_t) n_prev * sizeof(int32_t));
+    }
+    for (const CacheSlot& S : slots_) {
+        const Block& B = blocks_[(size_t) S.il];
+        if (!runs(S.il) || B.gdn || B.idx_block <= 0 || !S.idx_raw_ring) continue;
+        uint8_t* edst = dst + S.extra_off;
+        const size_t row_b = (size_t) idx_dim_ * sizeof(float);
+        const int tail = (int) (pos_ % B.idx_block);
+        std::memset(edst, 0, (size_t) (B.idx_block - 1) * row_b);
+        for (int k = 0; k < tail; ++k) {
+            const int64_t pt = pos_ - tail + k;
+            const int slot = (int) (pt & (kIdxRawRing - 1));
+            ck(cudaMemcpyAsync(edst + (size_t) k * row_b, S.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
+                               cudaMemcpyDeviceToHost, cs(st_)),
+               "save extra idx raw tail");
+        }
+    }
+}
 
 void Qwen4::save_layer(int il, int64_t pos, uint8_t* dst) { save_slots(il, -1, pos, dst); }
 
@@ -4765,7 +5289,7 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
     }
 }
 
-void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
+void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
     if (has_ple_ && runs(ple_layer_)) {
         const int n_prev = ple_ngram_ - 1;
         int32_t prev[8];
@@ -4789,7 +5313,16 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
             copied = true;
         }
     }
-    if (copied) ck(cudaStreamSynchronize(cs(st_)), "load extra");
+    if (copied) ck(cudaStreamSynchronize(cs(st_)), "restore extra");
+    if (basinkv_) {
+        basinkv_->truncate_all((int32_t) pos, st_);
+        return;
+    }
+    sync_hot_ring(pos);
+}
+
+void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
+    restore_extra_only(src, pos);
     if (df2_) {
         df2_->reset();
         df2_pending_pos0_ = 0;
@@ -4812,11 +5345,6 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
         dmtp_conf_adapt_.reset();
     }
 #endif
-    if (basinkv_) {
-        basinkv_->truncate_all((int32_t) pos, st_);
-        return;
-    }
-    sync_hot_ring(pos);
 }
 
 void Qwen4::sync_hot_ring(int64_t pos) {

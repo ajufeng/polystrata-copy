@@ -119,6 +119,15 @@ void draft_head_screen_top1(const void* screen, const void* head_src, uint32_t s
                             const float* x_f32, int n_in, int64_t n_rows, float head_scale, const int32_t* vocab_dev,
                             void* scratch, int32_t* out_id, float* out_logit, float* out_prob, void* stream);
 
+/// Samples one token from exact top-K (`1 <= k <= 16`) logits + token IDs using Philox4x32 (`"MTPQ"` tag).
+/// When `draw_temp > 0.0f`, computes softmax(val / draw_temp), samples one token into `*out_id` / `*out_prob`,
+/// and writes the exact 16-entry proposal distribution to `out_q_ids[0..15]` and `out_q_p[0..15]` (padded with -1 / 0).
+/// When `draw_temp <= 0.0f`, writes greedy argmax into `*out_id` and its top-K softmax probability into `*out_prob`.
+/// Output pointers may be mapped pinned host memory.
+void draft_head_screen_sample_topk16(const float* top_val, const int32_t* top_tok, int k, float draw_temp,
+                                     uint64_t seed, uint64_t counter, int32_t* out_id, float* out_prob,
+                                     int32_t* out_q_ids, float* out_q_p, void* stream);
+
 #else
 
 inline void draft_head_screen_pack(const void*, uint32_t, int, int64_t, const int32_t*, int64_t, void*, void*) {}

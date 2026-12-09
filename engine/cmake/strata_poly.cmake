@@ -762,11 +762,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_sources(strata_poly_kernels PRIVATE src/poly/dmtp_poly.cu)
   target_link_libraries(strata_poly_kernels PUBLIC strata_poly_mmq)
   if(STRATA_BUILD_TESTS)
-    add_executable(poly_dmtp_test src/poly/dmtp_poly_test.cu src/poly/dmtp_poly.cu src/poly/kernels.cu)
+    add_executable(poly_dmtp_test src/poly/dmtp_poly_test.cu src/poly/dmtp_poly.cu src/poly/draft_head_screen.cu
+                                  src/poly/kernels.cu)
     target_include_directories(poly_dmtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                       ${_strata_gpu_include_directories})
-    target_link_libraries(poly_dmtp_test PRIVATE strata_poly_mmq strata_kernels strata_quant
+    target_link_libraries(poly_dmtp_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                  Threads::Threads)
     add_test(NAME poly_dmtp_test COMMAND poly_dmtp_test)

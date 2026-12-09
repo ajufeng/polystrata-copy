@@ -4,8 +4,10 @@
 // Zero edits to upstream Strata core: lives strictly in engine/src/poly/ and links only public headers plus
 // fattn.hpp (fdec_xor_warmup + fdec_xor_ring_f16/q8) and draft_head_q4.hpp.
 #include "dmtp_poly.hpp"
+#include "dflash2_poly.hpp"
 #include "dmtp_ops.cuh"
 #include "draft_head_q4.hpp"
+#include "draft_head_screen.hpp"
 #include "fattn.hpp"
 #include "poly_pdl.hpp"
 
@@ -1131,12 +1133,38 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     return (float) ((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
 }
 
+__device__ __forceinline__ float dmtp_philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) (counter & 0xffffffffull);
+    uint32_t c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = 0x444D5451u;  // "DMTQ" stream tag
+    uint32_t c3 = 0u;
+    uint32_t k0 = (uint32_t) (seed & 0xffffffffull);
+    uint32_t k1 = (uint32_t) (seed >> 32);
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = (uint64_t) c0 * 0xD2511F53ull;
+        const uint64_t p1 = (uint64_t) c2 * 0xCD9E8D57ull;
+        const uint32_t lo0 = (uint32_t) p0;
+        const uint32_t hi0 = (uint32_t) (p0 >> 32);
+        const uint32_t lo1 = (uint32_t) p1;
+        const uint32_t hi1 = (uint32_t) (p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
 template <bool Q4>
 __global__ void __launch_bounds__(256)
 select_kernel(const float* hp, const float* unary, const int32_t* tok,
               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb,
               int rank, int rows, int64_t vocab_size, const int32_t* start_tok_dev,
-              int32_t* out_tok, float* out_prob) {
+              int32_t* out_tok, float* out_prob,
+              const int32_t* draw_meta, int32_t* out_q_ids, float* out_q_p) {
     poly_pdl_trigger();
     poly_pdl_wait();
     __shared__ float vp[256];
@@ -1191,7 +1219,48 @@ select_kernel(const float* hp, const float* unary, const int32_t* tok,
             }
             float z = 0.0f;
             for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : expf(sc[j] - bv);
-            out_tok[i] = tok[i * kTopK + bj];
+
+            const float draw_temp = draw_meta ? __int_as_float(draw_meta[0]) : 0.0f;
+            int pick = bj;
+            if (draw_temp > 0.0f) {
+                const uint64_t seed =
+                    (uint64_t) (uint32_t) draw_meta[1] | ((uint64_t) (uint32_t) draw_meta[2] << 32);
+                const uint64_t counter =
+                    (uint64_t) (uint32_t) draw_meta[3] | ((uint64_t) (uint32_t) draw_meta[4] << 32);
+                const float inv_t = 1.0f / draw_temp;
+                float qw[kTopK];
+                float zt = 0.0f;
+                for (int j = 0; j < kTopK; ++j) {
+                    const float e = (sc[j] == -INFINITY) ? 0.0f : ((sc[j] == bv) ? 1.0f : __expf((sc[j] - bv) * inv_t));
+                    qw[j] = e;
+                    zt += e;
+                }
+                if (zt > 0.0f) {
+                    const float inv_zt = 1.0f / zt;
+                    // Counter offset +1 reserves +0 for MTP T1 so DMTP draws never collide with T1's Philox draw.
+                    const float u = dmtp_philox_uniform(seed, counter + 1ull + (uint64_t) i);
+                    float cum = 0.0f;
+                    int chosen = -1;
+                    int last_pos = bj;
+                    for (int j = 0; j < kTopK; ++j) {
+                        const float pj = qw[j] * inv_zt;
+                        if (out_q_ids) out_q_ids[i * kTopK + j] = tok[i * kTopK + j];
+                        if (out_q_p) out_q_p[i * kTopK + j] = pj;
+                        if (pj > 0.0f) {
+                            last_pos = j;
+                            cum += pj;
+                            if (chosen < 0 && u < cum) chosen = j;
+                        }
+                    }
+                    pick = (chosen >= 0) ? chosen : last_pos;
+                } else {
+                    for (int j = 0; j < kTopK; ++j) {
+                        if (out_q_ids) out_q_ids[i * kTopK + j] = tok[i * kTopK + j];
+                        if (out_q_p) out_q_p[i * kTopK + j] = (j == bj) ? 1.0f : 0.0f;
+                    }
+                }
+            }
+            out_tok[i] = tok[i * kTopK + pick];
             out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
             prev = (out_tok[i] >= 0 && (int64_t) out_tok[i] < vocab_size) ? out_tok[i] : 0;
         }
@@ -1556,6 +1625,10 @@ struct DmtpDrafter::Impl {
     void* head_sub = nullptr;
     void* q4_head = nullptr;
     void* q4_act = nullptr;
+    const void* screen_table = nullptr;
+    bool screen_table_owned = false;
+    void* screen_scratch = nullptr;
+    bool head_screen_opt = false;
     int32_t* dvocab = nullptr;
     uint32_t head_type = 0;
     int64_t head_vocab = 0;
@@ -1563,6 +1636,7 @@ struct DmtpDrafter::Impl {
     float head_scale = 1.0f;
     bool head_bound = false;
     bool fused_topk = true;
+    bool head_timing = false;
 
     // MTP device sources
     const int32_t* t1_tok_src = nullptr;
@@ -1577,7 +1651,14 @@ struct DmtpDrafter::Impl {
     cudaEvent_t ev_hs[2] = {nullptr, nullptr};
     cudaEvent_t ev_t0 = nullptr;
     cudaEvent_t ev_t1 = nullptr;
+    cudaEvent_t ev_head_a = nullptr;
+    cudaEvent_t ev_head_b = nullptr;
     bool early_inflight = false;
+    bool launched = false;
+    bool last_draw_active = false;
+    int64_t last_draw_pos = -1;
+    int32_t last_draw_anchor = -1;
+    Clock::time_point launch_t0{};
 
     // Device scratch (block + context lanes)
     float* tap_landing = nullptr;     // [kMaxWindowRows][n_taps * N] FP32
@@ -1642,6 +1723,8 @@ struct DmtpDrafter::Impl {
 
     // Mapped metadata & output staging for single CUDA Graph replay
     // meta[0] = anchor_pos, meta[1] = anchor_tok, meta[2..7] = MASK+1..MASK+6
+    // meta[8] = Leviathan draw_temp bits (0 = greedy argmax; > 0 = stochastic top-16 draw)
+    // meta[9..10] = Philox seed (lo, hi), meta[11..12] = Philox counter (lo, hi)
     int32_t* h_meta = nullptr;
     int32_t* m_meta = nullptr;
     int32_t* d_meta = nullptr;
@@ -1650,6 +1733,10 @@ struct DmtpDrafter::Impl {
     int32_t* m_out_ids = nullptr;
     float* h_out_conf = nullptr;      // mapped [kMaxDrafts]
     float* m_out_conf = nullptr;
+    int32_t* h_out_q_ids = nullptr;   // mapped [kMaxDrafts * kTopK] (Leviathan top-16 ids for DMTP rows 0..Dn-1)
+    int32_t* m_out_q_ids = nullptr;
+    float* h_out_q_p = nullptr;       // mapped [kMaxDrafts * kTopK] (Leviathan top-16 probs for DMTP rows 0..Dn-1)
+    float* m_out_q_p = nullptr;
 
     // Captured CUDA Graphs
     cudaGraphExec_t draft_graph = nullptr;
@@ -1671,6 +1758,8 @@ struct DmtpDrafter::Impl {
                 if (ev_hs[i]) cudaEventDestroy(ev_hs[i]);
             if (ev_t0) cudaEventDestroy(ev_t0);
             if (ev_t1) cudaEventDestroy(ev_t1);
+            if (ev_head_a) cudaEventDestroy(ev_head_a);
+            if (ev_head_b) cudaEventDestroy(ev_head_b);
             if (cs) cudaStreamDestroy(cs);
             if (cs2) cudaStreamDestroy(cs2);
             if (early) cudaStreamDestroy(early);
@@ -2026,8 +2115,13 @@ struct DmtpDrafter::Impl {
             cudaEventRecord(ev_hs[1], cs2);
         }
 
-        // Target LM head over Dn = 6 scored rows
-        if (q4_head != nullptr && fused_topk && N <= 2048 && Dn <= 8) {
+        // Target LM head over Dn = 6 scored rows (opt-in universal 2-bit shortlist + exact rescoring, Q4_0, or native)
+        if (head_timing && !graphs_on && ev_head_a) cudaEventRecord(ev_head_a, st);
+        if (screen_table != nullptr) {
+            kernels::native_quantize_q8_1(hidden, xq_head, N, Dn, st);
+            draft_head_screen_topk(screen_table, head_w, head_type, xq_head, hidden, N, n_dvocab, Dn, kTopK,
+                                   head_scale, dvocab, screen_scratch, topval, toptok, st);
+        } else if (q4_head != nullptr && fused_topk && N <= 2048 && Dn <= 8) {
             const int max_b = std::min<int>(kMaxTopBlocks, std::max<int>(1, (int) ((n_dvocab + 255) / 256)));
             int n_blocks = max_b;
             if (sm_count > 0 && sm_count <= max_b) n_blocks = (max_b / sm_count) * sm_count;
@@ -2070,6 +2164,7 @@ struct DmtpDrafter::Impl {
                             cval, cidx, dvocab, kTopBlocks, topval, toptok);
             check_kernel("topk_merge");
         }
+        if (head_timing && !graphs_on && ev_head_b) cudaEventRecord(ev_head_b, st);
 
         if (hs_fork) {
             cudaStreamWaitEvent(st, ev_hs[1], 0);
@@ -2083,11 +2178,11 @@ struct DmtpDrafter::Impl {
         if (cb_q4) {
             poly_launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st,
                             hsel, topval, toptok, pred_cb, succ_cb, cfg.selector_rank, Dn, cfg.vocab_size,
-                            d_tok + cfg.t1_slot, out_tok, out_prob);
+                            d_tok + cfg.t1_slot, out_tok, out_prob, d_meta + 8, m_out_q_ids, m_out_q_p);
         } else {
             poly_launch_pdl(select_kernel<false>, dim3(1), dim3(256), 0, st,
                             hsel, topval, toptok, pred_cb, succ_cb, cfg.selector_rank, Dn, cfg.vocab_size,
-                            d_tok + cfg.t1_slot, out_tok, out_prob);
+                            d_tok + cfg.t1_slot, out_tok, out_prob, d_meta + 8, m_out_q_ids, m_out_q_p);
         }
         check_kernel("select");
     }
@@ -2461,6 +2556,11 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         }
     }
     impl->l4_q8 = (l4_q8_req >= 0) ? (l4_q8_req != 0) : (impl->full_cap > 4096);
+    impl->head_screen_opt = !impl->head_q4_opt && (opts.head_screen || draft_head_screen_enabled());
+    if (const char* ht = std::getenv("STRATA_POLY_DMTP_HEAD_TIMING"); ht && ht[0] == '1') {
+        impl->head_timing = true;
+        impl->graphs_on = false;   // stream-level events measure exact LM head stage duration
+    }
 
     // 3. Create streams & events
     if (cudaStreamCreateWithFlags(&impl->cs, cudaStreamNonBlocking) != cudaSuccess ||
@@ -2473,6 +2573,12 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         cudaEventCreate(&impl->ev_t1) != cudaSuccess) {
         err = "dmtp_poly: failed to create CUDA streams/events";
         return false;
+    }
+    if (impl->head_timing) {
+        if (cudaEventCreate(&impl->ev_head_a) != cudaSuccess || cudaEventCreate(&impl->ev_head_b) != cudaSuccess) {
+            err = "dmtp_poly: failed to create head timing events";
+            return false;
+        }
     }
 
     // 4. Read & upload all weights from model.safetensors (single streaming pass + GPU quant)
@@ -2826,6 +2932,8 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         !map_buf(16 * sizeof(int32_t), (void**) &impl->h_early_meta, (void**) &impl->m_early_meta) ||
         !map_buf(16 * sizeof(int32_t), (void**) &impl->h_out_ids, (void**) &impl->m_out_ids) ||
         !map_buf(16 * sizeof(float), (void**) &impl->h_out_conf, (void**) &impl->m_out_conf) ||
+        !map_buf((size_t) kMaxDrafts * kTopK * sizeof(int32_t), (void**) &impl->h_out_q_ids, (void**) &impl->m_out_q_ids) ||
+        !map_buf((size_t) kMaxDrafts * kTopK * sizeof(float), (void**) &impl->h_out_q_p, (void**) &impl->m_out_q_p) ||
         !map_buf((size_t) 2 * (size_t) N * sizeof(float), (void**) &impl->h_emb_pair, (void**) &impl->m_emb_pair)) {
         return false;
     }
@@ -2875,7 +2983,8 @@ bool DmtpDrafter::bind_host_embed(HostEmbedFn fn, std::string& err) {
 }
 
 bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
-                            const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale) {
+                            const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale,
+                            const void* shared_screen_table) {
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
     if (!head_w_dev || head_rows <= 0) { err = "dmtp_poly: invalid head pointer"; return false; }
     OnDevice dev_guard(impl_->device);
@@ -2888,6 +2997,9 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
     impl_->head_scale = head_scale;
     impl_->q4_head = nullptr;
     impl_->head_sub = nullptr;
+    impl_->screen_table = nullptr;
+    impl_->screen_table_owned = false;
+    impl_->screen_scratch = nullptr;
     impl_->dvocab = nullptr;
 
     const int64_t active_rows = !draft_vocab.empty() ? (int64_t) draft_vocab.size() : head_rows;
@@ -2899,6 +3011,81 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
             if (err.empty()) err = "dmtp_poly: failed to upload draft_vocab";
             return false;
         }
+    }
+
+    bool used_screen = false;
+    if (impl_->head_screen_opt && !impl_->head_q4_opt && draft_head_screen_supported(head_type, N)) {
+        const size_t tbl_bytes = draft_head_screen_bytes(N, active_rows);
+        const size_t scr_bytes = draft_head_screen_topk_scratch_bytes(active_rows, Dn);
+        if (shared_screen_table != nullptr) {
+            void* scr = impl_->dmalloc(scr_bytes, err, "dmtp screen_scratch");
+            if (scr) {
+                impl_->screen_table = shared_screen_table;
+                impl_->screen_table_owned = false;
+                impl_->screen_scratch = scr;
+                impl_->head_w = head_w_dev;  // native target head untouched for exact rescoring
+                used_screen = true;
+                std::fprintf(stderr,
+                             "dmtp_poly: 2-bit shortlist draft head active (shared table, rows=%lld/%lld, type=%u, "
+                             "scratch=%.1f MiB, 0 MiB extra table)\n",
+                             (long long) active_rows, (long long) head_rows, head_type,
+                             double(scr_bytes) / 1048576.0);
+            } else {
+                err.clear();
+                (void) cudaGetLastError();
+            }
+        } else {
+            size_t free_b = 0, total_b = 0;
+            const bool have_info = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+            const size_t need_b = tbl_bytes + scr_bytes + (256ULL << 20);
+            if (have_info && free_b < need_b) {
+                std::fprintf(stderr,
+                             "dmtp_poly: 2-bit shortlist head needs %.1f MiB (+256 MiB margin), only %.1f MiB free; "
+                             "falling back to native head\n",
+                             double(tbl_bytes + scr_bytes) / 1048576.0, double(free_b) / 1048576.0);
+            } else {
+                void* tbl = impl_->dmalloc(tbl_bytes, err, "dmtp screen_table");
+                void* scr = tbl ? impl_->dmalloc(scr_bytes, err, "dmtp screen_scratch") : nullptr;
+                bool s_ok = (tbl != nullptr && scr != nullptr);
+                if (s_ok) {
+                    try {
+                        draft_head_screen_pack(head_w_dev, head_type, N, head_rows, impl_->dvocab, active_rows, tbl,
+                                               impl_->cs);
+                        s_ok = (cudaStreamSynchronize(impl_->cs) == cudaSuccess);
+                    } catch (const std::exception& ex) {
+                        std::fprintf(stderr,
+                                     "dmtp_poly: 2-bit shortlist pack failed (%s); falling back to native head\n",
+                                     ex.what());
+                        s_ok = false;
+                    }
+                }
+                if (s_ok) {
+                    impl_->screen_table = tbl;
+                    impl_->screen_table_owned = true;
+                    impl_->screen_scratch = scr;
+                    impl_->head_w = head_w_dev;
+                    used_screen = true;
+                    std::fprintf(stderr,
+                                 "dmtp_poly: 2-bit shortlist draft head active (rows=%lld/%lld, type=%u, table=%.1f MiB, "
+                                 "scratch=%.1f MiB)\n",
+                                 (long long) active_rows, (long long) head_rows, head_type,
+                                 double(tbl_bytes) / 1048576.0, double(scr_bytes) / 1048576.0);
+                } else {
+                    err.clear();
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+    }
+
+    if (used_screen) {
+        // 2-bit shortlist path quantizes hidden -> xq_head (Q8_1) for screening and reads head_w directly for exact
+        // FP32 rescoring; skips the large [Dn][n_dvocab] logits buffer entirely.
+        const size_t q8_1_bytes = kernels::native_q8_1_bytes(N, Dn);
+        impl_->xq_head = impl_->dmalloc(align256(q8_1_bytes + 4096), err, "dmtp xq_head");
+        if (!impl_->xq_head) return false;
+        impl_->head_bound = true;
+        return true;
     }
 
     if (impl_->head_q4_opt && q4_draft_head_type_supported(head_type)) {
@@ -3130,16 +3317,14 @@ bool DmtpDrafter::early_commit_sync(std::string& err) {
     return true;
 }
 
-bool DmtpDrafter::draft(int64_t pos, int32_t anchor, int32_t t1_host_tok, int32_t* ids_out, float* probs_out,
-                        int& n_out, std::string& err, void* wait_ev) {
-    n_out = 0;
+bool DmtpDrafter::draft_launch(int64_t pos, int32_t anchor, int32_t t1_host_tok, std::string& err, void* wait_ev) {
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
     if (!impl_->head_bound || !impl_->t1_tok_src || !impl_->t1_prob_src || !impl_->h_mtp_src) {
         err = "dmtp_poly: head or MTP sources not bound";
         return false;
     }
     OnDevice dev_guard(impl_->device);
-    const auto t0 = Clock::now();
+    impl_->launch_t0 = Clock::now();
     const int B = impl_->cfg.block_size, N = impl_->cfg.hidden_size;
 
     // Wait for any in-flight early context commit & MTP done event on GPU stream
@@ -3151,10 +3336,25 @@ bool DmtpDrafter::draft(int64_t pos, int32_t anchor, int32_t t1_host_tok, int32_
         cudaStreamWaitEvent(impl_->cs, (cudaEvent_t) wait_ev, 0);
     }
 
-    // Stage metadata [pos0, anchor, MASK+1..MASK+6]
+    // Stage metadata [pos0, anchor, MASK+1..MASK+6] + Leviathan draw metadata [8..12]
     impl_->h_meta[0] = (int32_t) pos;
     impl_->h_meta[1] = anchor;
     for (int j = 2; j < B; ++j) impl_->h_meta[j] = impl_->cfg.mask_token_id + j - 1;
+    {
+        auto& dctx = dflash2_draw_context();
+        const float dt = dctx.temperature;
+        int32_t dt_bits = 0;
+        std::memcpy(&dt_bits, &dt, sizeof(dt_bits));
+        impl_->h_meta[8] = dt_bits;
+        impl_->h_meta[9] = (int32_t) (uint32_t) (dctx.seed & 0xffffffffull);
+        impl_->h_meta[10] = (int32_t) (uint32_t) (dctx.seed >> 32);
+        impl_->h_meta[11] = (int32_t) (uint32_t) (dctx.counter & 0xffffffffull);
+        impl_->h_meta[12] = (int32_t) (uint32_t) (dctx.counter >> 32);
+        impl_->last_draw_active = (dt > 0.0f);
+        impl_->last_draw_pos = pos;
+        impl_->last_draw_anchor = anchor;
+        if (impl_->last_draw_active) dctx.valid = false;
+    }
 
     // For host-mapped embeddings, stage [E(anchor), E(T1)] (2 rows = 16 KB -> ~2 us)
     if (impl_->embed_kind == Impl::EmbedKind::kHostFn) {
@@ -3181,21 +3381,63 @@ bool DmtpDrafter::draft(int64_t pos, int32_t anchor, int32_t t1_host_tok, int32_
             return false;
         }
     }
+    impl_->launched = true;
+    return true;
+}
 
+bool DmtpDrafter::draft_finish(int32_t* ids_out, float* probs_out, int& n_out, std::string& err) {
+    n_out = 0;
+    if (!impl_ || !impl_->launched) {
+        err = "dmtp_poly: draft_finish() without draft_launch()";
+        return false;
+    }
+    impl_->launched = false;
+    OnDevice dev_guard(impl_->device);
     if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
         err = std::string("dmtp_poly: draft sync failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     float gpu_ms = 0.0f;
     if (cudaEventElapsedTime(&gpu_ms, impl_->ev_t0, impl_->ev_t1) == cudaSuccess) ms_gpu += (double) gpu_ms;
-    ms_draft += ms_since(t0);
+    if (impl_->head_timing && impl_->ev_head_a && impl_->ev_head_b) {
+        float hg = 0.0f;
+        if (cudaEventElapsedTime(&hg, impl_->ev_head_a, impl_->ev_head_b) == cudaSuccess) ms_head += (double) hg;
+    }
+    ms_draft += ms_since(impl_->launch_t0);
     ++rounds;
 
-    const int total = 1 + dflash_drafts();
-    std::memcpy(ids_out, impl_->h_out_ids, (size_t) total * sizeof(int32_t));
-    std::memcpy(probs_out, impl_->h_out_conf, (size_t) total * sizeof(float));
+    const int Dn = dflash_drafts();
+    const int total = 1 + Dn;
+    if (ids_out) std::memcpy(ids_out, impl_->h_out_ids, (size_t) total * sizeof(int32_t));
+    if (probs_out) std::memcpy(probs_out, impl_->h_out_conf, (size_t) total * sizeof(float));
+    if (impl_->last_draw_active) {
+        auto& dctx = dflash2_draw_context();
+        const int copy_d = std::min(Dn, kMaxDrafts - 1);
+        const bool mtp_populated_slot0 =
+            (dctx.n_drafts == 1 && dctx.pos == impl_->last_draw_pos && dctx.anchor == impl_->last_draw_anchor);
+        if (!mtp_populated_slot0) {
+            // Standalone DMTP call without MTP slot-0 q: emit exact one-hot delta(T1) for slot 0.
+            std::memset(dctx.q_ids, 0, (size_t) kTopK * sizeof(int32_t));
+            std::memset(dctx.q_p, 0, (size_t) kTopK * sizeof(float));
+            dctx.q_ids[0] = impl_->h_out_ids[0];
+            dctx.q_p[0] = 1.0f;
+        }
+        std::memcpy(dctx.q_ids + kTopK, impl_->h_out_q_ids, (size_t) copy_d * kTopK * sizeof(int32_t));
+        std::memcpy(dctx.q_p + kTopK, impl_->h_out_q_p, (size_t) copy_d * kTopK * sizeof(float));
+        dctx.pos = impl_->last_draw_pos;
+        dctx.anchor = impl_->last_draw_anchor;
+        dctx.n_drafts = 1 + copy_d;
+        dctx.top_k = kTopK;
+        dctx.valid = true;
+        impl_->last_draw_active = false;
+    }
     n_out = total;
     return true;
+}
+
+bool DmtpDrafter::draft(int64_t pos, int32_t anchor, int32_t t1_host_tok, int32_t* ids_out, float* probs_out,
+                        int& n_out, std::string& err, void* wait_ev) {
+    return draft_launch(pos, anchor, t1_host_tok, err, wait_ev) && draft_finish(ids_out, probs_out, n_out, err);
 }
 
 bool DmtpDrafter::draft_core(const float* emb_dev, const float* h_mtp_dev, int64_t pos,
@@ -3263,6 +3505,7 @@ const char* DmtpDrafter::weight_format_name() const {
 int DmtpDrafter::full_ring_window() const { return impl_ ? impl_->full_window : 0; }
 int DmtpDrafter::full_ring_cap() const { return impl_ ? impl_->full_cap : 0; }
 bool DmtpDrafter::l4_is_q8() const { return impl_ && impl_->l4_q8; }
+bool DmtpDrafter::head_screen() const { return impl_ && impl_->screen_table != nullptr; }
 int DmtpDrafter::device() const { return impl_ ? impl_->device : 0; }
 uint64_t DmtpDrafter::vram_bytes() const { return impl_ ? impl_->vram_bytes : 0; }
 float* DmtpDrafter::landing() const { return impl_ ? impl_->tap_landing : nullptr; }
@@ -3278,6 +3521,13 @@ void DmtpDrafter::tap_copy_rows(const float* src, int64_t src_stride, float* out
 void DmtpDrafter::f32_to_bf16(const float* src, uint16_t* dst, size_t n, void* stream) {
     if (n == 0) return;
     f32_to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(src, dst, n);
+}
+
+void DmtpDrafter::gather_embed_rows(const void* tok_embd_dev, uint32_t tok_type, int64_t n_vocab,
+                                    const int32_t* tokens_dev, int rows, int n_embd, float* out, void* stream) {
+    if (!tok_embd_dev || !tokens_dev || !out || rows <= 0 || n_embd <= 0) return;
+    embed_gather_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(tok_embd_dev), tok_type, n_vocab, tokens_dev, n_embd, out);
 }
 
 }  // namespace strata::poly

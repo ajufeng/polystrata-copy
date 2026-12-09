@@ -1321,4 +1321,123 @@ void draft_head_screen_top1(const void* screen, const void* head_src, uint32_t s
     check_screen_err("top1");
 }
 
+namespace {
+
+__device__ __forceinline__ float sc_mtp_philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) (counter & 0xffffffffull);
+    uint32_t c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = 0x4D545051u;  // "MTPQ" stream tag
+    uint32_t c3 = 0u;
+    uint32_t k0 = (uint32_t) (seed & 0xffffffffull);
+    uint32_t k1 = (uint32_t) (seed >> 32);
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = (uint64_t) c0 * 0xD2511F53ull;
+        const uint64_t p1 = (uint64_t) c2 * 0xCD9E8D57ull;
+        const uint32_t lo0 = (uint32_t) p0;
+        const uint32_t hi0 = (uint32_t) (p0 >> 32);
+        const uint32_t lo1 = (uint32_t) p1;
+        const uint32_t hi1 = (uint32_t) (p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
+__global__ void __launch_bounds__(32) screen_sample_topk16_kernel(
+        const float* __restrict__ top_val, const int32_t* __restrict__ top_tok, int k, float draw_temp,
+        uint64_t seed, uint64_t counter, int32_t* __restrict__ out_id, float* __restrict__ out_prob,
+        int32_t* __restrict__ out_q_ids, float* __restrict__ out_q_p) {
+    pdl_wait();
+    __shared__ float sv[16];
+    __shared__ int32_t st[16];
+    __shared__ float sp[16];
+    const int tid = threadIdx.x;
+    const float ninf = __int_as_float(0xff800000);
+    if (tid < 16) {
+        const bool ok = (tid < k) && (top_tok[tid] >= 0) && isfinite(top_val[tid]);
+        sv[tid] = ok ? top_val[tid] : ninf;
+        st[tid] = ok ? top_tok[tid] : -1;
+        sp[tid] = 0.0f;
+    }
+    __syncwarp();
+    if (tid == 0) {
+        int bj = 0;
+        float bv = sv[0];
+        for (int j = 1; j < 16; ++j) {
+            if (sv[j] > bv || (sv[j] == bv && st[j] >= 0 && (st[bj] < 0 || st[j] < st[bj]))) {
+                bv = sv[j];
+                bj = j;
+            }
+        }
+        int pick = bj;
+        float pick_p = 1.0f;
+        if (draw_temp > 0.0f && bv > ninf) {
+            const float inv_t = 1.0f / draw_temp;
+            float zt = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const float e = (sv[j] > ninf) ? ((sv[j] == bv) ? 1.0f : __expf((sv[j] - bv) * inv_t)) : 0.0f;
+                sp[j] = e;
+                zt += e;
+            }
+            if (zt > 0.0f) {
+                const float inv_zt = 1.0f / zt;
+                const float u = sc_mtp_philox_uniform(seed, counter);
+                float cum = 0.0f;
+                int chosen = -1;
+                int last_pos = bj;
+                for (int j = 0; j < 16; ++j) {
+                    const float pj = sp[j] * inv_zt;
+                    sp[j] = pj;
+                    if (pj > 0.0f) {
+                        last_pos = j;
+                        cum += pj;
+                        if (chosen < 0 && u < cum) chosen = j;
+                    }
+                }
+                pick = (chosen >= 0) ? chosen : last_pos;
+                pick_p = sp[pick];
+            } else {
+                sp[bj] = 1.0f;
+            }
+        } else if (bv > ninf) {
+            float z = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const float e = (sv[j] > ninf) ? __expf(sv[j] - bv) : 0.0f;
+                sp[j] = e;
+                z += e;
+            }
+            const float inv_z = (z > 0.0f) ? (1.0f / z) : 1.0f;
+            for (int j = 0; j < 16; ++j) sp[j] *= inv_z;
+            pick_p = sp[bj];
+        }
+        if (out_id) *out_id = (st[pick] >= 0) ? st[pick] : 0;
+        if (out_prob) *out_prob = pick_p;
+        if (out_q_ids && out_q_p) {
+            for (int j = 0; j < 16; ++j) {
+                out_q_ids[j] = st[j];
+                out_q_p[j] = sp[j];
+            }
+        }
+    }
+    pdl_trigger();
+}
+
+}  // namespace
+
+void draft_head_screen_sample_topk16(const float* top_val, const int32_t* top_tok, int k, float draw_temp,
+                                     uint64_t seed, uint64_t counter, int32_t* out_id, float* out_prob,
+                                     int32_t* out_q_ids, float* out_q_p, void* stream) {
+    if (k < 1 || k > 16 || !top_val || !top_tok) {
+        throw std::invalid_argument("draft_head_screen_sample_topk16: invalid k or pointers");
+    }
+    launch_pdl(screen_sample_topk16_kernel, dim3(1), dim3(32), 0, static_cast<cudaStream_t>(stream),
+               top_val, top_tok, k, draw_temp, seed, counter, out_id, out_prob, out_q_ids, out_q_p);
+    check_screen_err("sample_topk16");
+}
+
 }  // namespace strata::poly

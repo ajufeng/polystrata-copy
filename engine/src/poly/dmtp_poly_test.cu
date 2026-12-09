@@ -8,8 +8,11 @@
 //   3. Full synthetic DMTP safetensors loader + strict geometry validation (NO model-name check) + independent FP64 CPU
 //      reference forward parity across bf16/q8/nvfp4, sliding+full wraparound, early commit, and graph vs non-graph!
 //   4. Optional real-checkpoint parity & microbench: `--ckpt /path/to/dmtp [--dump-io /tmp/dir] [--bench]`
+#include "dflash2_poly.hpp"
 #include "dmtp_poly.hpp"
+#include "draft_head_screen.hpp"
 #include "fattn.hpp"
+#include "sampler.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -28,6 +31,21 @@
 #include <vector>
 
 using namespace strata::poly;
+
+namespace strata::poly {
+int most_likely(const float* logits, int n) {
+    if (n <= 0) return 0;
+    int best = 0;
+    float bv = logits[0];
+    for (int i = 1; i < n; ++i) {
+        if (logits[i] > bv) {
+            bv = logits[i];
+            best = i;
+        }
+    }
+    return best;
+}
+}  // namespace strata::poly
 
 namespace {
 
@@ -956,6 +974,231 @@ void test_synthetic_dmtp(int dev) {
             }
             // Test warm_commit & early commit path
             REQUIRE(d.warm_commit(err), ("warm_commit failed: " + err).c_str());
+
+            // Test W2-A Deliverable 1: DMTP + DraftHeadScreen (shared & owned table) greedy exact parity + graph=non-graph
+            // AND exact Leviathan rejection sampling statistical parity (N=4096, chi-squared & KS p > 0.05)!
+            if (wf == DmtpWeightFormat::kBF16 && l4_q8 == 0) {
+                const size_t scr_bytes = draft_head_screen_bytes(M.N, M.V);
+                void* d_shared_scr = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_shared_scr, scr_bytes));
+                draft_head_screen_pack(d_head, 0u /*F32*/, M.N, M.V, nullptr, M.V, d_shared_scr, nullptr);
+                CHECK_CUDA(cudaDeviceSynchronize());
+
+                // 3b. Shared DraftHeadScreen table (zero duplicate VRAM allocation!)
+                DmtpDrafter::LoadOptions sopts = opts;
+                sopts.head_screen = true;
+                DmtpDrafter ds;
+                REQUIRE(ds.load(dir, dev, err, sopts), ("screen load failed: " + err).c_str());
+                const uint64_t vram_before_bind = ds.vram_bytes();
+                REQUIRE(ds.bind_host_embed(
+                    [&](int32_t tok, float* out) {
+                        std::memcpy(out, &h_embed_table[(size_t) tok * M.N], (size_t) M.N * sizeof(float));
+                    }, err), ("screen bind_host_embed failed: " + err).c_str());
+                REQUIRE(ds.bind_head(d_head, 0u /*F32*/, M.V, {}, err, 1.0f, d_shared_scr),
+                        ("screen bind_head shared failed: " + err).c_str());
+                REQUIRE(ds.head_screen(), "DMTP shared DraftHeadScreen must be active");
+                REQUIRE(ds.vram_bytes() < vram_before_bind + scr_bytes,
+                        "shared DraftHeadScreen must not duplicate screen table VRAM");
+                ds.set_draft_sources(d_t1_tok, d_t1_prob, d_hmtp);
+                REQUIRE(ds.context(d_taps, 100, 0, err), ("screen context 0..100 failed: " + err).c_str());
+                REQUIRE(ds.context(d_taps + (size_t) 100 * M.NT * M.N, ctx_len - 100, 100, err),
+                        ("screen context 100..140 failed: " + err).c_str());
+
+                int32_t stok_ng[7] = {}, stok_g[7] = {};
+                float sprob_ng[7] = {}, sprob_g[7] = {};
+                int sn_ng = 0, sn_g = 0;
+                ds.set_graphs_enabled(false);
+                REQUIRE(ds.draft(ctx_len, anchor, t1_tok, stok_ng, sprob_ng, sn_ng, err),
+                        ("screen draft non-graph failed: " + err).c_str());
+                ds.set_graphs_enabled(true);
+                REQUIRE(ds.prepare(err), ("screen prepare graph failed: " + err).c_str());
+                REQUIRE(ds.draft(ctx_len, anchor, t1_tok, stok_g, sprob_g, sn_g, err),
+                        ("screen draft graph failed: " + err).c_str());
+                REQUIRE(sn_ng == 7 && sn_g == 7, "screen draft must return 7 tokens");
+                for (int i = 0; i < 7; ++i) {
+                    REQUIRE(stok_ng[i] == tok_ng[i], "DMTP DraftHeadScreen non-graph greedy mismatch vs native head");
+                    REQUIRE(stok_g[i] == tok_g[i], "DMTP DraftHeadScreen graph greedy mismatch vs native head");
+                    REQUIRE(std::abs(sprob_ng[i] - sprob_g[i]) < 1e-5f, "DMTP DraftHeadScreen graph vs non-graph prob mismatch");
+                }
+                std::printf("  PASS: DMTP + shared DraftHeadScreen greedy exact parity vs native head + graph=non-graph\n");
+
+                // 3c. Owned DraftHeadScreen table (shared_screen_table = nullptr)
+                {
+                    DmtpDrafter ds_own;
+                    REQUIRE(ds_own.load(dir, dev, err, sopts), ("owned screen load failed: " + err).c_str());
+                    REQUIRE(ds_own.bind_host_embed(
+                        [&](int32_t tok, float* out) {
+                            std::memcpy(out, &h_embed_table[(size_t) tok * M.N], (size_t) M.N * sizeof(float));
+                        }, err), ("owned screen bind_host_embed failed: " + err).c_str());
+                    REQUIRE(ds_own.bind_head(d_head, 0u /*F32*/, M.V, {}, err, 1.0f, nullptr),
+                            ("owned screen bind_head failed: " + err).c_str());
+                    REQUIRE(ds_own.head_screen(), "DMTP owned DraftHeadScreen must be active");
+                    ds_own.set_draft_sources(d_t1_tok, d_t1_prob, d_hmtp);
+                    REQUIRE(ds_own.context(d_taps, ctx_len, 0, err), ("owned screen context failed: " + err).c_str());
+                    int32_t otok[7] = {};
+                    float oprob[7] = {};
+                    int on = 0;
+                    REQUIRE(ds_own.draft(ctx_len, anchor, t1_tok, otok, oprob, on, err),
+                            ("owned screen draft failed: " + err).c_str());
+                    REQUIRE(on == 7, "owned screen draft must return 7 tokens");
+                    for (int i = 0; i < 7; ++i) {
+                        REQUIRE(otok[i] == tok_g[i], "DMTP owned DraftHeadScreen greedy mismatch vs native head");
+                    }
+                }
+
+                // 3d. DMTP exact Leviathan statistical parity (N = 4096 draws via captured graph + Sampler::verify_leviathan)
+                {
+                    // Build target logits closely correlated with DMTP slot 1's exact logits + mild perturbation
+                    std::vector<float> target_logits((size_t) M.V, 0.0f);
+                    std::mt19937 l_rng(9001);
+                    std::normal_distribution<float> l_nd(0.0f, 0.15f);
+                    for (int v = 0; v < M.V; ++v) {
+                        double dot = 0.0;
+                        for (int k = 0; k < M.N; ++k) dot += (double) h_head[(size_t) v * M.N + k] * (double) ref_hidden[(size_t) k];
+                        target_logits[(size_t) v] = (float) (dot * 4.0) + l_nd(l_rng);
+                    }
+                    Sampling samp;
+                    samp.temperature = 0.7f;
+                    samp.top_k = 20;
+                    samp.top_p = 0.95f;
+                    samp.min_p = 0.0f;
+
+                    // Compute exact target distribution p_exact[0..V-1] matching Sampler::pick()
+                    struct Cand { float l; int id; };
+                    std::vector<Cand> cs((size_t) M.V);
+                    for (int v = 0; v < M.V; ++v) cs[(size_t) v] = {target_logits[(size_t) v], v};
+                    std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) { return a.l != b.l ? a.l > b.l : a.id < b.id; });
+                    cs.resize((size_t) samp.top_k);
+                    auto sm_c = [&](const std::vector<Cand>& c) {
+                        std::vector<double> p(c.size());
+                        double mx = c[0].l, z = 0.0;
+                        for (size_t i = 0; i < c.size(); ++i) z += (p[i] = std::exp((double) c[i].l - mx));
+                        for (double& x : p) x /= z;
+                        return p;
+                    };
+                    {
+                        auto p0 = sm_c(cs);
+                        double cum = 0.0;
+                        size_t keep = cs.size();
+                        for (size_t i = 0; i < cs.size(); ++i) {
+                            cum += p0[i];
+                            if (cum >= samp.top_p) { keep = i + 1; break; }
+                        }
+                        cs.resize(keep);
+                    }
+                    for (Cand& c : cs) c.l /= samp.temperature;
+                    auto pf = sm_c(cs);
+                    std::vector<double> p_exact((size_t) M.V, 0.0);
+                    for (size_t i = 0; i < cs.size(); ++i) p_exact[(size_t) cs[i].id] = pf[i];
+
+                    constexpr int kDraws = 4096;
+                    std::vector<int> counts((size_t) M.V, 0);
+                    Sampler sp_lev;
+                    std::mt19937_64 rng_lev(20261209ull);
+                    auto& dctx = dflash2_draw_context();
+                    int n_acc = 0;
+                    for (int iter = 0; iter < kDraws; ++iter) {
+                        dctx.temperature = samp.temperature * 0.4f;
+                        dctx.seed = 0x5152535455565758ull;
+                        dctx.counter = (uint64_t) iter * 16ull;
+                        dctx.valid = false;
+                        int32_t dt[7] = {};
+                        float dp[7] = {};
+                        int dn = 0;
+                        REQUIRE(ds.draft(ctx_len, anchor, t1_tok, dt, dp, dn, err),
+                                ("DMTP Leviathan draft failed: " + err).c_str());
+                        REQUIRE(dctx.valid && dctx.n_drafts == 7 && dctx.top_k == 16,
+                                "DMTP Leviathan must populate dflash2_draw_context");
+                        const int32_t* q_ids = dctx.q_ids + 1 * 16;  // slot 1 (DMTP's first drafted token)
+                        const float* q_p = dctx.q_p + 1 * 16;
+                        if (iter == 0) {
+                            double qsum = 0.0;
+                            bool found = false;
+                            for (int j = 0; j < 16; ++j) {
+                                qsum += q_p[j];
+                                if (q_ids[j] == dt[1] && q_p[j] > 0.0f) found = true;
+                            }
+                            REQUIRE(std::abs(qsum - 1.0) < 1e-3, "DMTP q_p must sum to ~1");
+                            REQUIRE(found, "DMTP sampled token must appear in q_ids with q_p > 0");
+                        }
+                        int32_t out_tok = -1;
+                        if (sp_lev.verify_leviathan(target_logits.data(), M.V, samp, {}, rng_lev, dt[1],
+                                                    q_ids, q_p, 16, out_tok)) {
+                            ++n_acc;
+                        }
+                        REQUIRE(out_tok >= 0 && out_tok < M.V, "verify_leviathan out_tok out of range");
+                        ++counts[(size_t) out_tok];
+                    }
+                    dctx.clear();
+
+                    // Chi-squared + KS goodness-of-fit test against p_exact
+                    std::vector<int> bins;
+                    for (int v = 0; v < M.V; ++v) if (p_exact[(size_t) v] * kDraws >= 5.0) bins.push_back(v);
+                    double chi2 = 0.0, other_exp = 0.0;
+                    int other_obs = 0;
+                    std::vector<uint8_t> in_bin((size_t) M.V, 0);
+                    for (int v : bins) {
+                        in_bin[(size_t) v] = 1;
+                        const double exp_c = p_exact[(size_t) v] * kDraws;
+                        const double diff = (double) counts[(size_t) v] - exp_c;
+                        chi2 += diff * diff / exp_c;
+                    }
+                    for (int v = 0; v < M.V; ++v) {
+                        if (!in_bin[(size_t) v]) {
+                            other_exp += p_exact[(size_t) v] * kDraws;
+                            other_obs += counts[(size_t) v];
+                        }
+                    }
+                    int df = (int) bins.size() - 1;
+                    if (other_exp >= 5.0) {
+                        const double diff = (double) other_obs - other_exp;
+                        chi2 += diff * diff / other_exp;
+                        ++df;
+                    }
+                    // Upper-tail chi-squared p-value Q(df/2, chi2/2)
+                    auto chi2_p = [](double x, int d) {
+                        if (d <= 0 || x <= 0.0) return 1.0;
+                        const double a = 0.5 * d, z = 0.5 * x, lga = std::lgamma(a);
+                        if (z < a + 1.0) {
+                            double ap = a, sum = 1.0 / a, del = sum;
+                            for (int n = 1; n <= 400; ++n) {
+                                ap += 1.0; del *= z / ap; sum += del;
+                                if (std::fabs(del) < std::fabs(sum) * 1e-13) break;
+                            }
+                            return std::clamp(1.0 - sum * std::exp(-z + a * std::log(z) - lga), 0.0, 1.0);
+                        }
+                        double b = z + 1.0 - a, c = 1.0 / 1e-30, dd = 1.0 / b, h = dd;
+                        for (int i = 1; i <= 400; ++i) {
+                            const double an = -(double) i * ((double) i - a);
+                            b += 2.0; dd = an * dd + b; if (std::fabs(dd) < 1e-30) dd = 1e-30;
+                            c = b + an / c; if (std::fabs(c) < 1e-30) c = 1e-30;
+                            dd = 1.0 / dd; const double del = dd * c; h *= del;
+                            if (std::fabs(del - 1.0) < 1e-13) break;
+                        }
+                        return std::clamp(std::exp(-z + a * std::log(z) - lga) * h, 0.0, 1.0);
+                    };
+                    double cdf_obs = 0.0, cdf_exp = 0.0, d_ks = 0.0;
+                    for (int v = 0; v < M.V; ++v) {
+                        cdf_obs += (double) counts[(size_t) v] / kDraws;
+                        cdf_exp += p_exact[(size_t) v];
+                        d_ks = std::max(d_ks, std::fabs(cdf_obs - cdf_exp));
+                    }
+                    const double s_n = std::sqrt((double) kDraws);
+                    const double lam = (s_n + 0.12 + 0.11 / s_n) * d_ks;
+                    double ks_sum = 0.0;
+                    for (int k = 1; k <= 100; ++k) {
+                        const double term = std::exp(-2.0 * (double) (k * k) * lam * lam);
+                        ks_sum += (k & 1) ? term : -term;
+                        if (term < 1e-14) break;
+                    }
+                    const double p_chi2 = chi2_p(chi2, df);
+                    const double p_ks = std::clamp(2.0 * ks_sum, 0.0, 1.0);
+                    std::printf("  [DMTP-LEVIATHAN] N=%d acc=%.3f chi2=%.2f (df=%d, p=%.4f) KS=%.4f (p=%.4f)\n",
+                                kDraws, (double) n_acc / kDraws, chi2, df, p_chi2, d_ks, p_ks);
+                    REQUIRE(p_chi2 > 0.05 && p_ks > 0.05, "DMTP Leviathan failed statistical parity (p <= 0.05)");
+                }
+                cudaFree(d_shared_scr);
+            }
         }
     }
 

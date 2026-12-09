@@ -25,6 +25,7 @@ namespace {
 
 constexpr int kTypeQ8_0_Id = 8;
 constexpr int kTypeBF16_Id = 30;
+constexpr int kTypeQ8Planes_Id = static_cast<int>(prefill_q8::kTypeQ8Planes);
 constexpr size_t kVramHeadroomBytes = size_t(96) << 20;   // keep >= 96 MiB free on 8 GB cards
 constexpr size_t kWTileTightBytes   = size_t(16) << 20;   // 16 MiB tile when free VRAM < 4 GiB
 constexpr size_t kWTileWideBytes    = size_t(32) << 20;   // 32 MiB tile when free VRAM >= 4 GiB
@@ -412,9 +413,32 @@ bool DenseTc::thin_gemm(bool f16, const uint16_t* x, const ThinSeg* segs, int ns
     sg.tile0[nseg] = tiles;
 
     const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>((t + TH_BM - 1) / TH_BM));
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
     if (f16) {
+        static std::atomic<bool> thin_f16_optin[64];
+        if (!thin_f16_optin[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(thin_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, TH_SMEM) !=
+                cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            thin_f16_optin[dev].store(true, std::memory_order_release);
+        }
         thin_kernel<true><<<grid, 128, TH_SMEM, cs(stream)>>>(x, sg, t, k, beta);
     } else {
+        static std::atomic<bool> thin_bf16_optin[64];
+        if (!thin_bf16_optin[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(thin_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, TH_SMEM) !=
+                cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            thin_bf16_optin[dev].store(true, std::memory_order_release);
+        }
         thin_kernel<false><<<grid, 128, TH_SMEM, cs(stream)>>>(x, sg, t, k, beta);
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -435,6 +459,9 @@ bool DenseTc::thin_gemm(bool f16, const uint16_t* x, const ThinSeg* segs, int ns
 
 bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcept {
     if (!sm80_ || !enabled()) return false;
+    if (ggml_type == kTypeQ8Planes_Id && prefill_q8::q8_tc_enabled()) {
+        return n >= 32 && n_in >= 64 && n_out >= 32 && (n_in % 32) == 0;
+    }
     if (n < min_rows()) return false;
     if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
         return n_in >= 64 && n_out >= 32 && (n_in % 32) == 0;
@@ -520,6 +547,29 @@ bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
     return true;
 }
 
+bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
+    if (bytes <= q8_wscale_bytes_ && q8_wscale_) return true;
+    if (q8_wscale_) {
+        if (stream) cudaStreamSynchronize(cs(stream));
+        cudaFree(q8_wscale_);
+        q8_wscale_ = nullptr;
+        q8_wscale_bytes_ = 0;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    q8_wscale_ = static_cast<uint16_t*>(p);
+    q8_wscale_bytes_ = bytes;
+    return true;
+}
+
 void DenseTc::release() noexcept {
     if (x_bf16_) {
         cudaFree(x_bf16_);
@@ -535,6 +585,11 @@ void DenseTc::release() noexcept {
         cudaFree(q8_act_);
         q8_act_ = nullptr;
         q8_act_bytes_ = 0;
+    }
+    if (q8_wscale_) {
+        cudaFree(q8_wscale_);
+        q8_wscale_ = nullptr;
+        q8_wscale_bytes_ = 0;
     }
 }
 
@@ -577,9 +632,43 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
     return true;
 }
 
+bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                                  int n_seg, int n_in, const float* x, int n, void* stream) {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
+    if (!ws || !scales || !n_outs || !ys || !x || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
+    if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
+
+    size_t off[prefill_q8::kMaxSegments];
+    size_t total_sc = 0;
+    for (int i = 0; i < n_seg; ++i) {
+        if (!ws[i] || !ys[i] || n_outs[i] < 32) return false;
+        total_sc = (total_sc + 15u) & ~size_t(15u);
+        off[i] = total_sc;
+        total_sc += prefill_q8::scale_plane_bytes(n_outs[i], n_in);
+    }
+    const size_t need_act = prefill_q8::act_bytes(n, n_in);
+    if (!ensure_q8_act(need_act, stream) || !ensure_q8_wscale(total_sc, stream)) return false;
+
+    prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+    prefill_q8::Segment segs[prefill_q8::kMaxSegments];
+    uint8_t* sc_base = reinterpret_cast<uint8_t*>(q8_wscale_);
+    for (int i = 0; i < n_seg; ++i) {
+        uint16_t* sc_t = reinterpret_cast<uint16_t*>(sc_base + off[i]);
+        prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(ws[i], n_outs[i], n_in),
+                                     n_outs[i], n_in, sc_t, stream);
+        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i]};
+    }
+    return prefill_q8::gemm_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+}
+
 bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
                   const float* x, float* y, int n, void* stream) {
-    if (!supported(ggml_type, n_in, n_out, n) || !blas || !w || !x || !y) return false;
+    if (!supported(ggml_type, n_in, n_out, n) || !w || !x || !y) return false;
+    if (ggml_type == kTypeQ8Planes_Id && prefill_q8::q8_tc_enabled()) {
+        const float sc = 1.0f;
+        return mul_q8_planes_multi(&w, &sc, &n_out, &y, 1, n_in, x, n, stream);
+    }
+    if (!blas) return false;
     if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
         const size_t need_act = prefill_q8::act_bytes(n, n_in);
         if (!ensure_q8_act(need_act, stream)) return false;
@@ -598,7 +687,18 @@ bool DenseTc::mul_pair(void* blas,
                        int type2, const void* w2, float scale2, int n_out2,
                        int n_in, const float* x, float* y1, float* y2, int n, void* stream) {
     if (!supported(type1, n_in, n_out1, n) || !supported(type2, n_in, n_out2, n)) return false;
-    if (!blas || !w1 || !w2 || !x || !y1 || !y2) return false;
+    if (!w1 || !w2 || !x || !y1 || !y2) return false;
+
+    // Fused W8A8 q8_planes pair: quantize X once, transpose tiny scales, run both matrices in 1 launch.
+    if (type1 == kTypeQ8Planes_Id && type2 == kTypeQ8Planes_Id && prefill_q8::q8_tc_enabled()) {
+        const void* ws[2] = {w1, w2};
+        const float scs[2] = {scale1, scale2};
+        const int outs[2] = {n_out1, n_out2};
+        float* ys[2] = {y1, y2};
+        return mul_q8_planes_multi(ws, scs, outs, ys, 2, n_in, x, n, stream);
+    }
+
+    if (!blas) return false;
 
     // Fused W8A8 Q8_0 pair: quantize X once, run both matrices in a single segmented INT8 TC GEMM launch.
     if (type1 == kTypeQ8_0_Id && type2 == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
@@ -612,8 +712,8 @@ bool DenseTc::mul_pair(void* blas,
         return prefill_q8::gemm_q8_0_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
     }
 
-    // Mixed Q8_0 + non-Q8_0 pair: run each via its optimal path (fallback cleanly if scaled).
-    if (type1 == kTypeQ8_0_Id || type2 == kTypeQ8_0_Id) {
+    // Mixed Q8_0 / q8_planes + non-Q8 pair: run each via its optimal path (fallback cleanly if scaled).
+    if (type1 == kTypeQ8_0_Id || type2 == kTypeQ8_0_Id || type1 == kTypeQ8Planes_Id || type2 == kTypeQ8Planes_Id) {
         if (scale1 != 1.0f || scale2 != 1.0f) return false;
         if (!mul(blas, type1, w1, n_in, n_out1, x, y1, n, stream)) return false;
         return mul(blas, type2, w2, n_in, n_out2, x, y2, n, stream);

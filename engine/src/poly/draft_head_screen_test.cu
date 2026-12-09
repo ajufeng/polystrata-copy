@@ -904,6 +904,191 @@ bool test_leviathan_statistical() {
 }
 
 // ============================================================================
+// Test 4b: End-to-End GPU MTP DraftHeadScreen + screen_sample_topk16 Leviathan Parity
+// ============================================================================
+
+bool test_mtp_screen_leviathan_gpu() {
+    std::printf("\n=== GPU MTP DraftHeadScreen + screen_sample_topk16 Leviathan Statistical Proof ===\n");
+    constexpr int N_IN = 512;
+    constexpr int64_t N_ROWS = 1024;
+    constexpr uint32_t TYPE = 14u;  // Q6_K
+    constexpr int K = 16;
+    constexpr int kDraws = 4096;
+
+    std::mt19937 rng(20261209u);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    std::vector<float> h_x(N_IN);
+    for (float& v : h_x) v = nd(rng);
+    std::vector<float> h_w((size_t) N_ROWS * N_IN);
+    for (float& v : h_w) v = nd(rng) * 0.25f;
+    // Plant 12 correlated tokens with realistic LLM logit spread (~2.5 logits across top-12) so ~10 bins are active
+    for (int r = 0; r < 12; ++r) {
+        const float gain = 0.06f - 0.003f * (float) r;
+        for (int j = 0; j < N_IN; ++j) h_w[(size_t) r * N_IN + j] += gain * h_x[(size_t) j];
+    }
+
+    const size_t rbytes = gguf_row_bytes(TYPE, N_IN);
+    std::vector<uint8_t> h_head((size_t) N_ROWS * rbytes);
+    std::vector<float> deq_row(N_IN);
+    std::vector<float> exact_logits((size_t) N_ROWS);
+    for (int64_t r = 0; r < N_ROWS; ++r) {
+        quantize_and_dequant_row(&h_w[(size_t) r * N_IN], N_IN, TYPE, &h_head[(size_t) r * rbytes], deq_row.data());
+        double dot = 0.0;
+        for (int j = 0; j < N_IN; ++j) dot += (double) deq_row[(size_t) j] * (double) h_x[(size_t) j];
+        exact_logits[(size_t) r] = (float) dot;
+    }
+
+    // Target logits = slight perturbation of MTP logits (realistic draft vs target mismatch)
+    std::vector<float> target_logits = exact_logits;
+    std::normal_distribution<float> perturb(0.0f, 0.18f);
+    for (float& v : target_logits) v += perturb(rng);
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    void *d_head = nullptr, *d_screen = nullptr, *d_scratch = nullptr, *d_xq = nullptr;
+    float *d_x = nullptr, *d_top_val = nullptr, *d_out_prob = nullptr, *d_q_p = nullptr;
+    int32_t *d_top_tok = nullptr, *d_out_id = nullptr, *d_q_ids = nullptr;
+    CK(cudaMalloc(&d_head, h_head.size()));
+    CK(cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_screen, draft_head_screen_bytes(N_IN, N_ROWS)));
+    CK(cudaMalloc(&d_scratch, draft_head_screen_topk_scratch_bytes(N_ROWS, 1)));
+    CK(cudaMalloc(&d_x, N_IN * sizeof(float)));
+    CK(cudaMemcpy(d_x, h_x.data(), N_IN * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_xq, strata::kernels::native_q8_1_bytes(N_IN, 1) + 4096));
+    CK(cudaMalloc(&d_top_val, K * sizeof(float)));
+    CK(cudaMalloc(&d_top_tok, K * sizeof(int32_t)));
+    CK(cudaMalloc(&d_out_id, sizeof(int32_t)));
+    CK(cudaMalloc(&d_out_prob, sizeof(float)));
+    CK(cudaMalloc(&d_q_ids, K * sizeof(int32_t)));
+    CK(cudaMalloc(&d_q_p, K * sizeof(float)));
+
+    draft_head_screen_pack(d_head, TYPE, N_IN, N_ROWS, nullptr, N_ROWS, d_screen, st);
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, N_IN, 1, st);
+    draft_head_screen_topk(d_screen, d_head, TYPE, d_xq, d_x, N_IN, N_ROWS, 1, K, 1.0f, nullptr, d_scratch, d_top_val,
+                           d_top_tok, st);
+    CK(cudaStreamSynchronize(st));
+
+    Sampling samp;
+    samp.temperature = 0.7f;
+    samp.top_k = 24;
+    samp.top_p = 0.95f;
+    samp.min_p = 0.0f;
+    const std::vector<double> p_exact = exact_target_probs(target_logits, samp, {});
+
+    std::vector<int> counts((size_t) N_ROWS, 0), counts_q((size_t) N_ROWS, 0);
+    Sampler sp_lev;
+    std::mt19937_64 rng_lev(0xC0FFEE1234ull);
+    int32_t h_id = -1;
+    float h_prob = 0.0f;
+    int32_t h_q_ids[K] = {};
+    float h_q_p[K] = {};
+    int n_acc = 0;
+    bool ok = true;
+
+    for (int iter = 0; iter < kDraws; ++iter) {
+        draft_head_screen_sample_topk16(d_top_val, d_top_tok, K, samp.temperature * 0.4f, 0x1122334455667788ull,
+                                        (uint64_t) iter, d_out_id, d_out_prob, d_q_ids, d_q_p, st);
+        CK(cudaMemcpyAsync(&h_id, d_out_id, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(&h_prob, d_out_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
+        if (iter == 0) {
+            CK(cudaMemcpyAsync(h_q_ids, d_q_ids, K * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(h_q_p, d_q_p, K * sizeof(float), cudaMemcpyDeviceToHost, st));
+        }
+        CK(cudaStreamSynchronize(st));
+        if (iter == 0) {
+            double qsum = 0.0;
+            for (int j = 0; j < K; ++j) qsum += h_q_p[j];
+            if (std::fabs(qsum - 1.0) > 1e-3) {
+                std::fprintf(stderr, "  FAIL: MTP screen q_p sum=%.6f != 1\n", qsum);
+                ok = false;
+            }
+        }
+        if (h_id >= 0 && h_id < (int) N_ROWS) ++counts_q[(size_t) h_id];
+        int32_t out_tok = -1;
+        if (sp_lev.verify_leviathan(target_logits.data(), (int) N_ROWS, samp, {}, rng_lev, h_id, h_q_ids, h_q_p, K,
+                                    out_tok)) {
+            ++n_acc;
+        }
+        ++counts[(size_t) out_tok];
+    }
+
+    // Verify raw GPU Philox q draw distribution matches h_q_p directly (zero sampler bias)
+    double q_chi2 = 0.0;
+    int q_df = -1;
+    double q_other_exp = 0.0;
+    int q_other_obs = 0;
+    for (int j = 0; j < K; ++j) {
+        if (h_q_ids[j] < 0) continue;
+        const double exp_c = (double) h_q_p[j] * kDraws;
+        const int obs_c = counts_q[(size_t) h_q_ids[j]];
+        if (exp_c >= 5.0) {
+            const double diff = (double) obs_c - exp_c;
+            q_chi2 += diff * diff / exp_c;
+            ++q_df;
+        } else {
+            q_other_exp += exp_c;
+            q_other_obs += obs_c;
+        }
+    }
+    if (q_other_exp >= 5.0) {
+        const double diff = (double) q_other_obs - q_other_exp;
+        q_chi2 += diff * diff / q_other_exp;
+        ++q_df;
+    }
+    const double p_q_chi2 = chi2_pvalue(q_chi2, q_df);
+
+    std::vector<int> bins;
+    for (int v = 0; v < (int) N_ROWS; ++v) if (p_exact[(size_t) v] * kDraws >= 5.0) bins.push_back(v);
+    double chi2 = 0.0, other_exp = 0.0;
+    int other_obs = 0;
+    std::vector<uint8_t> in_bin((size_t) N_ROWS, 0);
+    for (int v : bins) {
+        in_bin[(size_t) v] = 1;
+        const double exp_c = p_exact[(size_t) v] * kDraws;
+        const double diff = (double) counts[(size_t) v] - exp_c;
+        chi2 += diff * diff / exp_c;
+    }
+    for (int v = 0; v < (int) N_ROWS; ++v) {
+        if (!in_bin[(size_t) v]) {
+            other_exp += p_exact[(size_t) v] * kDraws;
+            other_obs += counts[(size_t) v];
+        }
+    }
+    int df = (int) bins.size() - 1;
+    if (other_exp >= 5.0) {
+        const double diff = (double) other_obs - other_exp;
+        chi2 += diff * diff / other_exp;
+        ++df;
+    }
+    double cdf_obs = 0.0, cdf_exp = 0.0, d_ks = 0.0;
+    for (int v = 0; v < (int) N_ROWS; ++v) {
+        cdf_obs += (double) counts[(size_t) v] / kDraws;
+        cdf_exp += p_exact[(size_t) v];
+        d_ks = std::max(d_ks, std::fabs(cdf_obs - cdf_exp));
+    }
+    const double p_chi2 = chi2_pvalue(chi2, df);
+    const double p_ks = ks_pvalue(d_ks, (double) kDraws);
+    ok &= (p_q_chi2 > 0.05) && (p_chi2 > 0.05) && (p_ks > 0.05);
+    std::printf("[MTP-SCREEN-LEV] N=%d acc=%.3f q_chi2=%.2f(df=%d,p=%.4f) p_chi2=%.2f(df=%d,p=%.4f) KS=%.4f(p=%.4f) : %s\n",
+                kDraws, (double) n_acc / kDraws, q_chi2, q_df, p_q_chi2, chi2, df, p_chi2, d_ks, p_ks,
+                ok ? "PASS" : "FAIL");
+
+    cudaStreamDestroy(st);
+    cudaFree(d_head);
+    cudaFree(d_screen);
+    cudaFree(d_scratch);
+    cudaFree(d_x);
+    cudaFree(d_xq);
+    cudaFree(d_top_val);
+    cudaFree(d_top_tok);
+    cudaFree(d_out_id);
+    cudaFree(d_out_prob);
+    cudaFree(d_q_ids);
+    cudaFree(d_q_p);
+    return ok;
+}
+
+// ============================================================================
 // Test 5: Separate MTP vs DFlash2 confidence bins & DraftCumAdapt
 // ============================================================================
 
@@ -1042,6 +1227,7 @@ int main(int argc, char** argv) {
 
     // Test 4: Exact Leviathan statistical KS & chi-squared proof
     ok &= test_leviathan_statistical();
+    ok &= test_mtp_screen_leviathan_gpu();
 
     // Test 5: Separate MTP vs DFlash2 confidence bins
     ok &= test_guesses_mtp_bins();

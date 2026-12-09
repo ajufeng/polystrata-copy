@@ -17,6 +17,12 @@
 namespace strata::poly::prefill_q8 {
 
 constexpr int kMaxSegments = 3;
+constexpr int kMaxDecodeMats = 5;
+
+/// PolyStrata-internal GGUF type sentinel for GPU-only in-place repacked q8_planes tensors (#2015).
+/// Layout: contiguous int8 codes [n_out][n_in], followed by row-major fp16 scales [n_out][n_in / 32]
+/// (identical byte count to raw ggml Q8_0: 0 extra persistent VRAM).
+constexpr uint32_t kTypeQ8Planes = 1002u;
 
 /// Row stride (in elements) of coalesced activation scales [cols / 32][act_scale_ld(rows)].
 inline int64_t act_scale_ld(int64_t rows) noexcept { return (rows + 127) & ~int64_t(127); }
@@ -45,6 +51,38 @@ bool q8_tc_enabled() noexcept;
 
 /// Test override for STRATA_POLY_Q8_TC: -1 = read env, 0 = force OFF, 1 = force ON.
 void q8_tc_override(int mode) noexcept;
+
+/// True when STRATA_POLY_Q8_PLANES in-place repacking (#2015) is enabled (opt-in =1 on SM80+ when Q8_TC is enabled;
+/// default 0 keeps raw Q8_0 path byte-identical).
+bool q8_planes_enabled() noexcept;
+
+/// Test override for STRATA_POLY_Q8_PLANES: -1 = read env, 0 = force OFF, 1 = force ON.
+void q8_planes_override(int mode) noexcept;
+
+/// Pointer to the row-major FP16 scales plane inside a packed q8_planes buffer [rows x cols].
+inline const uint16_t* q8_planes_scales(const void* planes, int64_t rows, int64_t cols) noexcept {
+    return reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(planes) +
+                                             static_cast<size_t>(rows) * static_cast<size_t>(cols));
+}
+
+/// One matrix entry for fused multi-matrix q8_planes decode MMVQ (`mmvq_multi`, up to kMaxDecodeMats).
+struct DecodeMat {
+    const void* planes = nullptr;   ///< q8_planes buffer: int8 codes [n_out][n_in] + fp16 scales [n_out][n_in/32]
+    float* y = nullptr;             ///< FP32 output [ncols][n_out]
+    int n_out = 0;
+    float scale = 1.0f;             ///< optional scalar output multiplier
+};
+
+/// Pre-warms dynamic shared memory attributes for q8_planes decode kernels on an idle device (CUDA Graph capture safe).
+void warm_mmvq() noexcept;
+
+/// Multi-matrix fused q8_planes decode MMVQ (1..kMaxDecodeMats independent matrices sharing `x_q8_1`).
+/// `n_in` must be a multiple of 256; `ncols >= 1` (1..3 via warp DP4A, 4..16 via SM80+ INT8 TC, >16 chunked).
+void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in, int ncols, void* stream);
+
+/// Convenience wrapper for a single q8_planes matrix decode MMVQ.
+void mmvq(const void* planes, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+          void* stream, float scale = 1.0f);
 
 /// True when the active GPU is CUDA SM80+ and can run prefill_q8 INT8 Tensor Core GEMM.
 bool q8_tc_device_supported() noexcept;

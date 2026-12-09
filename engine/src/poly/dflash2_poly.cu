@@ -2695,7 +2695,9 @@ struct DFlash2Drafter::Impl {
     uint8_t* dhead = nullptr;        // owned if draft_vocab provided (non-Q4 path)
     void* q4_head = nullptr;         // owned if head_q4 enabled (planar Q4_0 draft LM head)
     void* q4_act = nullptr;          // owned if head_q4 enabled (planar Q8_0 activation scratch)
-    void* screen_table = nullptr;    // owned if head_screen enabled (2-bit bit-plane shortlist table)
+    void* screen_table = nullptr;    // owned or borrowed if head_screen enabled (2-bit bit-plane shortlist table)
+    bool screen_table_owned = false;
+    const void* ext_screen_table = nullptr;   // optional externally owned table set via set_shared_screen_table()
     void* screen_scratch = nullptr;  // owned if head_screen enabled (per-tile top candidates scratch)
     uint64_t head_vram = 0;          // bytes owned by current bind_head() (subtracted on rebind)
 
@@ -2726,8 +2728,10 @@ struct DFlash2Drafter::Impl {
 
     // Graphs: exec[0] = n_new==0 (block only), exec[1..kMaxRows] = context(n_new) + block
     // exec_ctx[1..kMaxRows] = early context commit only (on `early` stream for `landing`)
+    // exec_mega = n_new==0 mega-graph variant (device d_meta already populated by verify-tail kernel)
     cudaGraphExec_t exec[kMaxRows + 1] = {};
     cudaGraphExec_t exec_ctx[kMaxRows + 1] = {};
+    cudaGraphExec_t exec_mega = nullptr;
     const float* graph_taps = nullptr;
 
     // Device scratch & ring buffers
@@ -2805,6 +2809,10 @@ struct DFlash2Drafter::Impl {
                 e = nullptr;
             }
         }
+        if (exec_mega) {
+            cudaGraphExecDestroy(exec_mega);
+            exec_mega = nullptr;
+        }
         if (drop_early) {
             if (early) cudaStreamSynchronize(early);
             early_inflight = false;
@@ -2867,8 +2875,10 @@ struct DFlash2Drafter::Impl {
         q4_head = nullptr;
         fr(q4_act);
         q4_act = nullptr;
-        fr(screen_table);
+        if (screen_table_owned) fr(screen_table);
         screen_table = nullptr;
+        screen_table_owned = false;
+        ext_screen_table = nullptr;
         fr(screen_scratch);
         screen_scratch = nullptr;
         head_vram = 0;
@@ -3515,6 +3525,44 @@ struct DFlash2Drafter::Impl {
             fork_active = false;
             return ok;
         }
+    }
+
+    bool record_round_mega(cudaStream_t st, std::string& err) {
+        poly_launch_pdl(rope_table_inv_kernel, dim3((unsigned) cfg.block_size), dim3(64), 0, st, d_meta + 8,
+                        cfg.block_size, rope_inv, rt_blk);
+        check_kernel("rope_table_blk");
+        fork_active = fork_default && cs2 != nullptr;
+        bool ok = record_block(st, err, false, false);
+        fork_active = false;
+        return ok;
+    }
+
+    bool capture_mega_graph(std::string& err) {
+        if (exec_mega) return true;
+        if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            err = "dflash2_poly: cudaStreamBeginCapture(mega) failed";
+            return false;
+        }
+        bool ok = false;
+        {
+            Df2PdlScope pdl(pdl_on);
+            ok = record_round_mega(cs, err);
+        }
+        cudaGraph_t graph = nullptr;
+        const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+        if (!ok) {
+            if (graph) cudaGraphDestroy(graph);
+            return false;
+        }
+        if (ce != cudaSuccess || cudaGraphInstantiate(&exec_mega, graph, 0) != cudaSuccess) {
+            if (graph) cudaGraphDestroy(graph);
+            err = std::string("dflash2_poly: mega graph capture failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        cudaGraphDestroy(graph);
+        cudaGraphUpload(exec_mega, cs);
+        cudaStreamSynchronize(cs);
+        return true;
     }
 
     bool capture_graph(int n_new, const float* taps, std::string& err) {
@@ -4372,8 +4420,9 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         impl_->q4_act = nullptr;
     }
     if (impl_->screen_table) {
-        cudaFree(impl_->screen_table);
+        if (impl_->screen_table_owned) cudaFree(impl_->screen_table);
         impl_->screen_table = nullptr;
+        impl_->screen_table_owned = false;
     }
     if (impl_->screen_scratch) {
         cudaFree(impl_->screen_scratch);
@@ -4405,8 +4454,9 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
             impl_->q4_act = nullptr;
         }
         if (impl_->screen_table) {
-            cudaFree(impl_->screen_table);
+            if (impl_->screen_table_owned) cudaFree(impl_->screen_table);
             impl_->screen_table = nullptr;
+            impl_->screen_table_owned = false;
         }
         if (impl_->screen_scratch) {
             cudaFree(impl_->screen_scratch);
@@ -4437,25 +4487,35 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     bool used_screen = false;
     if (impl_->head_screen && !impl_->head_q4 && draft_head_screen_supported(head_type, N)) {
         const size_t dv_bytes = draft_vocab.size() * sizeof(int32_t);
-        const size_t tbl_bytes = draft_head_screen_bytes(N, active_rows);
+        const bool borrow_shared = (impl_->ext_screen_table != nullptr && draft_vocab.empty());
+        const size_t tbl_bytes = borrow_shared ? 0u : draft_head_screen_bytes(N, active_rows);
         const size_t scr_bytes = draft_head_screen_topk_scratch_bytes(active_rows, kMaxDrafts);
         size_t free_b = 0, total_b = 0;
         const bool have_info = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
-        const size_t need_b = dv_bytes + tbl_bytes + scr_bytes + (256ULL << 20);
+        const size_t need_b = dv_bytes + tbl_bytes + scr_bytes + (borrow_shared ? (64ULL << 20) : (256ULL << 20));
         if (have_info && free_b < need_b) {
             std::fprintf(stderr,
-                         "dflash2_poly: 2-bit shortlist head needs %.1f MiB (+256 MiB margin), only %.1f MiB free; "
+                         "dflash2_poly: 2-bit shortlist head needs %.1f MiB (+%u MiB margin), only %.1f MiB free; "
                          "falling back to native head\n",
-                         double(dv_bytes + tbl_bytes + scr_bytes) / 1048576.0, double(free_b) / 1048576.0);
+                         double(dv_bytes + tbl_bytes + scr_bytes) / 1048576.0, borrow_shared ? 64u : 256u,
+                         double(free_b) / 1048576.0);
         } else {
             bool s_ok = true;
             if (dv_bytes > 0) {
                 s_ok = cudaMalloc((void**) &impl_->dvocab, dv_bytes) == cudaSuccess &&
                        cudaMemcpy(impl_->dvocab, draft_vocab.data(), dv_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
             }
-            if (s_ok) s_ok = cudaMalloc(&impl_->screen_table, tbl_bytes) == cudaSuccess;
-            if (s_ok) s_ok = cudaMalloc(&impl_->screen_scratch, scr_bytes) == cudaSuccess;
             if (s_ok) {
+                if (borrow_shared) {
+                    impl_->screen_table = const_cast<void*>(impl_->ext_screen_table);
+                    impl_->screen_table_owned = false;
+                } else {
+                    s_ok = cudaMalloc(&impl_->screen_table, tbl_bytes) == cudaSuccess;
+                    impl_->screen_table_owned = s_ok;
+                }
+            }
+            if (s_ok) s_ok = cudaMalloc(&impl_->screen_scratch, scr_bytes) == cudaSuccess;
+            if (s_ok && !borrow_shared) {
                 try {
                     draft_head_screen_pack(head_w_dev, head_type, N, head_rows, impl_->dvocab, active_rows,
                                            impl_->screen_table, impl_->cs);
@@ -4471,10 +4531,11 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
                 active_head = head_w_dev;   // native target head stays untouched for exact rescoring
                 used_screen = true;
                 std::fprintf(stderr,
-                             "dflash2_poly: 2-bit shortlist draft head active (rows=%lld/%lld, type=%u, table=%.1f MiB, "
+                             "dflash2_poly: 2-bit shortlist draft head active (rows=%lld/%lld, type=%u, table=%.1f MiB%s, "
                              "scratch=%.1f MiB)\n",
                              (long long) active_rows, (long long) head_rows, head_type,
-                             double(tbl_bytes) / 1048576.0, double(scr_bytes) / 1048576.0);
+                             double(draft_head_screen_bytes(N, active_rows)) / 1048576.0,
+                             borrow_shared ? " shared" : "", double(scr_bytes) / 1048576.0);
             } else {
                 (void) cudaGetLastError();
                 free_new_head();
@@ -4587,9 +4648,21 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     return true;
 }
 
+void DFlash2Drafter::set_shared_screen_table(const void* tbl) {
+    if (impl_) impl_->ext_screen_table = tbl;
+}
+
 void DFlash2Drafter::reset() {
     if (!impl_->loaded) return;
     const OnDevice on_dev(impl_->device);
+    if (impl_->launched) {
+        (void) cudaStreamSynchronize(impl_->cs);
+        impl_->launched = false;
+        if (impl_->draft_waited_early) {
+            impl_->early_inflight = false;
+            impl_->draft_waited_early = false;
+        }
+    }
     if (impl_->early_inflight) {
         (void) cudaEventSynchronize(impl_->early_done);
         impl_->early_inflight = false;
@@ -4870,6 +4943,9 @@ bool DFlash2Drafter::prepare(const float* taps_dev, std::string& err) {
     for (int n = 0; n <= kMaxRows; ++n) {
         if (!impl_->capture_graph(n, taps_dev, err)) return false;
     }
+    if (impl_->embed_kind == Impl::EmbedKind::kDeviceBuf) {
+        if (!impl_->capture_mega_graph(err)) return false;
+    }
     ms_capture += ms_since(t0);
     return true;
 }
@@ -5020,6 +5096,70 @@ bool DFlash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     ms_draft += ms_since(impl_->launch_t0);
     ++rounds;
     return true;
+}
+
+bool DFlash2Drafter::draft_launch_mega(void* verify_ev, std::string& err) {
+    if (!loaded() || !bound() || impl_->embed_kind != Impl::EmbedKind::kDeviceBuf) {
+        err = "dflash2_poly: mega launch requires loaded + bound device_embed";
+        return false;
+    }
+    if (!context_wait(err)) return false;
+
+    const OnDevice on_dev(impl_->device);
+    impl_->launch_t0 = Clock::now();
+    impl_->draft_waited_early = false;
+    impl_->last_draw_active = false;
+    if (impl_->graphs_on && !impl_->exec_mega) {
+        const Clock::time_point tc = Clock::now();
+        if (!impl_->capture_mega_graph(err)) return false;
+        ms_capture += ms_since(tc);
+    }
+    if (impl_->early_inflight) {
+        if (cudaStreamWaitEvent(impl_->cs, impl_->early_done, 0) != cudaSuccess) {
+            err = std::string("dflash2_poly: mega draft wait early: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        impl_->draft_waited_early = true;
+    }
+    if (verify_ev != nullptr) {
+        if (cudaStreamWaitEvent(impl_->cs, static_cast<cudaEvent_t>(verify_ev), 0) != cudaSuccess) {
+            err = std::string("dflash2_poly: mega draft wait verify: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    if (impl_->graphs_on && impl_->exec_mega) {
+        if (impl_->timing) cudaEventRecord(impl_->ev_a, impl_->cs);
+        const cudaError_t le = cudaGraphLaunch(impl_->exec_mega, impl_->cs);
+        if (le != cudaSuccess) {
+            err = std::string("dflash2_poly: mega cudaGraphLaunch: ") + cudaGetErrorString(le);
+            return false;
+        }
+        if (impl_->timing) cudaEventRecord(impl_->ev_b, impl_->cs);
+    } else {
+        if (impl_->timing) cudaEventRecord(impl_->ev_a, impl_->cs);
+        if (!impl_->record_round_mega(impl_->cs, err)) return false;
+        if (impl_->timing) cudaEventRecord(impl_->ev_b, impl_->cs);
+    }
+    impl_->launched = true;
+    return true;
+}
+
+void DFlash2Drafter::draft_discard_inflight() {
+    if (!impl_ || !impl_->launched) return;
+    const OnDevice on_dev(impl_->device);
+    (void) cudaStreamSynchronize(impl_->cs);
+    impl_->launched = false;
+    impl_->last_draw_active = false;
+    if (impl_->draft_waited_early) {
+        impl_->early_inflight = false;
+        impl_->draft_waited_early = false;
+    }
+}
+
+int32_t* DFlash2Drafter::device_meta() const { return impl_ ? impl_->d_meta : nullptr; }
+int32_t DFlash2Drafter::epoch_value() const { return impl_ ? impl_->epoch : 0; }
+bool DFlash2Drafter::uses_device_embed() const {
+    return impl_ && impl_->bound_embed && impl_->embed_kind == Impl::EmbedKind::kDeviceBuf;
 }
 
 bool DFlash2Drafter::draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts,

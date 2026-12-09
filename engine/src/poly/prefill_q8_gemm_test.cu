@@ -510,6 +510,152 @@ void test_inplace_q8_planes_repack(std::mt19937& rng, cudaStream_t st) {
 }
 
 // ============================================================================
+// Test (b2): q8_planes Decode MMVQ (single & fused 1..3 matrices, ncols=1..20)
+// ============================================================================
+void test_q8_planes_mmvq_decode(std::mt19937& rng, cudaStream_t st) {
+    q8::warm_mmvq();
+    const int ncols_list[] = {1, 2, 3, 4, 7, 8, 9, 15, 16, 20};
+    const int k = 2048;
+    const int n0 = 1024, n1 = 512, n2 = 256;
+    const float s0 = 1.0f, s1 = 0.75f, s2 = 1.25f;
+
+    std::vector<BlockQ8_0> wb0, wb1, wb2;
+    make_q8_0(make_randn(static_cast<size_t>(n0) * k, rng, 0.5f), n0, k, wb0);
+    make_q8_0(make_randn(static_cast<size_t>(n1) * k, rng, 0.5f), n1, k, wb1);
+    make_q8_0(make_randn(static_cast<size_t>(n2) * k, rng, 0.5f), n2, k, wb2);
+
+    const size_t b0 = q8::q8_planes_bytes(n0, k);
+    const size_t b1 = q8::q8_planes_bytes(n1, k);
+    const size_t b2 = q8::q8_planes_bytes(n2, k);
+    uint8_t *d_raw0 = d_alloc<uint8_t>(b0), *d_raw1 = d_alloc<uint8_t>(b1), *d_raw2 = d_alloc<uint8_t>(b2);
+    uint8_t *d_pln0 = d_alloc<uint8_t>(b0), *d_pln1 = d_alloc<uint8_t>(b1), *d_pln2 = d_alloc<uint8_t>(b2);
+    uint8_t* d_tmp = d_alloc<uint8_t>(std::max({b0, b1, b2}));
+    ck(cudaMemcpy(d_raw0, wb0.data(), b0, cudaMemcpyHostToDevice), "mmvq raw0");
+    ck(cudaMemcpy(d_raw1, wb1.data(), b1, cudaMemcpyHostToDevice), "mmvq raw1");
+    ck(cudaMemcpy(d_raw2, wb2.data(), b2, cudaMemcpyHostToDevice), "mmvq raw2");
+    ck(cudaMemcpy(d_pln0, wb0.data(), b0, cudaMemcpyHostToDevice), "mmvq pln0");
+    ck(cudaMemcpy(d_pln1, wb1.data(), b1, cudaMemcpyHostToDevice), "mmvq pln1");
+    ck(cudaMemcpy(d_pln2, wb2.data(), b2, cudaMemcpyHostToDevice), "mmvq pln2");
+
+    if (!q8::repack_q8_0_to_planes_inplace(d_pln0, n0, k, d_tmp, std::max({b0, b1, b2}), st) ||
+        !q8::repack_q8_0_to_planes_inplace(d_pln1, n1, k, d_tmp, std::max({b0, b1, b2}), st) ||
+        !q8::repack_q8_0_to_planes_inplace(d_pln2, n2, k, d_tmp, std::max({b0, b1, b2}), st)) {
+        fail("mmvq decode test: inplace repack failed");
+    }
+
+    const int max_c = 20;
+    const auto hx = make_randn(static_cast<size_t>(max_c) * k, rng, 0.7f);
+    float* d_x = d_upload(hx);
+    void* d_xq = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(k, 1) * (size_t) max_c + 4096);
+    float *d_ref0 = d_alloc<float>(static_cast<size_t>(max_c) * n0);
+    float *d_ref1 = d_alloc<float>(static_cast<size_t>(max_c) * n1);
+    float *d_ref2 = d_alloc<float>(static_cast<size_t>(max_c) * n2);
+    float *d_got0 = d_alloc<float>(static_cast<size_t>(max_c) * n0);
+    float *d_got1 = d_alloc<float>(static_cast<size_t>(max_c) * n1);
+    float *d_got2 = d_alloc<float>(static_cast<size_t>(max_c) * n2);
+
+    for (int nc : ncols_list) {
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, k * nc, 1, st);
+        const size_t q8_col_bytes = strata::kernels::native_q8_1_bytes(k, 1);
+        for (int off = 0; off < nc; off += 8) {
+            const int chunk = std::min(8, nc - off);
+            const uint8_t* xq_off = reinterpret_cast<const uint8_t*>(d_xq) + (size_t) off * q8_col_bytes;
+            strata::kernels::native_mmvq(8, d_raw0, xq_off, d_ref0 + (size_t) off * n0, k, n0, chunk, st);
+            strata::kernels::native_mmvq(8, d_raw1, xq_off, d_ref1 + (size_t) off * n1, k, n1, chunk, st);
+            strata::kernels::native_mmvq(8, d_raw2, xq_off, d_ref2 + (size_t) off * n2, k, n2, chunk, st);
+        }
+
+        // Single-matrix mmvq (s0 == 1.0f)
+        q8::mmvq(d_pln0, d_xq, d_got0, k, n0, nc, st, s0);
+        ck(cudaStreamSynchronize(st), "sync mmvq single");
+        const auto st_single = compare_vec(d_download(d_got0, static_cast<size_t>(nc) * n0),
+                                           d_download(d_ref0, static_cast<size_t>(nc) * n0));
+        const double rel_s = st_single.max_abs / std::max(st_single.max_ref, 1e-6);
+        if (st_single.nans || st_single.cosine < 0.999999 || rel_s > 1e-4) {
+            std::fprintf(stderr, "FAIL q8::mmvq single nc=%d: cos=%.8f rel=%.3e max=%.3e\n",
+                         nc, st_single.cosine, rel_s, st_single.max_abs);
+            std::exit(1);
+        }
+
+        // Fused 3-matrix mmvq_multi with non-unit scales
+        const q8::DecodeMat mats[3] = {
+            {d_pln0, d_got0, n0, s0},
+            {d_pln1, d_got1, n1, s1},
+            {d_pln2, d_got2, n2, s2},
+        };
+        q8::mmvq_multi(mats, 3, d_xq, k, nc, st);
+        ck(cudaStreamSynchronize(st), "sync mmvq multi");
+
+        auto check_scaled = [&](const float* d_g, const float* d_r, int n_out, float sc, int idx) {
+            const auto hg = d_download(d_g, static_cast<size_t>(nc) * n_out);
+            auto hr = d_download(d_r, static_cast<size_t>(nc) * n_out);
+            if (sc != 1.0f) for (float& v : hr) v *= sc;
+            const auto st_m = compare_vec(hg, hr);
+            const double rel_m = st_m.max_abs / std::max(st_m.max_ref, 1e-6);
+            if (st_m.nans || st_m.cosine < 0.999999 || rel_m > 1e-4) {
+                std::fprintf(stderr, "FAIL q8::mmvq_multi[%d] nc=%d: cos=%.8f rel=%.3e max=%.3e\n",
+                             idx, nc, st_m.cosine, rel_m, st_m.max_abs);
+                std::exit(1);
+            }
+        };
+        check_scaled(d_got0, d_ref0, n0, s0, 0);
+        check_scaled(d_got1, d_ref1, n1, s1, 1);
+        check_scaled(d_got2, d_ref2, n2, s2, 2);
+    }
+
+    // Verify 4-chain bitwise parity across DP4A (ncols=1,4) and TC (ncols=5,8,16) paths AND K=512 (sh_down shape).
+    {
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, k * 16, 1, st);
+        q8::mmvq(d_pln0, d_xq, d_got0, k, n0, 1, st, 1.0f);
+        ck(cudaStreamSynchronize(st), "sync mmvq bit1");
+        const auto h1 = d_download(d_got0, static_cast<size_t>(n0));
+        for (int nc : {4, 5, 8, 16}) {
+            q8::mmvq(d_pln0, d_xq, d_got0, k, n0, nc, st, 1.0f);
+            ck(cudaStreamSynchronize(st), "sync mmvq bitN");
+            const auto hn = d_download(d_got0, static_cast<size_t>(n0));  // col 0
+            if (std::memcmp(h1.data(), hn.data(), h1.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL q8::mmvq bitwise 4-chain parity: nc=1 != nc=%d col0\n", nc);
+                std::exit(1);
+            }
+        }
+        // K=512, N=2048 (Qwen4 shared expert down projection shape)
+        const int ks = 512, ns = 2048;
+        std::vector<BlockQ8_0> wbs;
+        make_q8_0(make_randn(static_cast<size_t>(ns) * ks, rng, 0.5f), ns, ks, wbs);
+        const size_t bs = q8::q8_planes_bytes(ns, ks);
+        uint8_t* d_rs = d_alloc<uint8_t>(bs);
+        uint8_t* d_ps = d_alloc<uint8_t>(bs);
+        uint8_t* d_ts = d_alloc<uint8_t>(bs);
+        ck(cudaMemcpy(d_rs, wbs.data(), bs, cudaMemcpyHostToDevice), "mmvq sh_down raw");
+        ck(cudaMemcpy(d_ps, wbs.data(), bs, cudaMemcpyHostToDevice), "mmvq sh_down pln");
+        if (!q8::repack_q8_0_to_planes_inplace(d_ps, ns, ks, d_ts, bs, st)) fail("sh_down inplace repack failed");
+        float* d_yref = d_alloc<float>(static_cast<size_t>(ns) * 8);
+        float* d_ygot = d_alloc<float>(static_cast<size_t>(ns) * 8);
+        for (int nc : {1, 4, 8}) {
+            strata::kernels::native_quantize_q8_1(d_x, d_xq, ks * nc, 1, st);
+            strata::kernels::native_mmvq(8, d_rs, d_xq, d_yref, ks, ns, nc, st);
+            q8::mmvq(d_ps, d_xq, d_ygot, ks, ns, nc, st, 1.0f);
+            ck(cudaStreamSynchronize(st), "sync sh_down");
+            const auto st_s = compare_vec(d_download(d_ygot, static_cast<size_t>(ns) * nc),
+                                          d_download(d_yref, static_cast<size_t>(ns) * nc));
+            const double rel_sh = st_s.max_abs / std::max(st_s.max_ref, 1e-6);
+            if (st_s.nans || st_s.cosine < 0.999999 || rel_sh > 1e-4) {
+                std::fprintf(stderr, "FAIL q8::mmvq K=512 N=2048 nc=%d: cos=%.8f rel=%.3e\n", nc, st_s.cosine, rel_sh);
+                std::exit(1);
+            }
+        }
+        cudaFree(d_rs); cudaFree(d_ps); cudaFree(d_ts); cudaFree(d_yref); cudaFree(d_ygot);
+    }
+
+    cudaFree(d_raw0); cudaFree(d_raw1); cudaFree(d_raw2);
+    cudaFree(d_pln0); cudaFree(d_pln1); cudaFree(d_pln2);
+    cudaFree(d_tmp); cudaFree(d_x); cudaFree(d_xq);
+    cudaFree(d_ref0); cudaFree(d_ref1); cudaFree(d_ref2);
+    cudaFree(d_got0); cudaFree(d_got1); cudaFree(d_got2);
+    std::printf("[PASS] (b2) q8_planes decode MMVQ (single & 3-mat fused, ncols=1..20, 4-chain bitwise & K=512)\n");
+}
+
+// ============================================================================
 // Test (c): 64x64 Thin Prefill Kernel (81c623d4) vs FP32 reference
 // ============================================================================
 void test_thin_prefill(std::mt19937& rng, cudaStream_t st) {
@@ -1126,6 +1272,71 @@ void run_microbench(std::mt19937& rng, cudaStream_t st) {
         cudaFree(d_i8x);
         cudaFree(d_b);
     }
+
+    // Decode MMVQ microbench: q8_planes mmvq / mmvq_multi vs native_mmvq across ncols = 1, 4, 8, 16
+    std::printf("\n--- Decode MMVQ Microbench (q8_planes vs raw Q8_0 native_mmvq) ---\n");
+    {
+        const int k = 2048;
+        const int n_big = 8192, n_small = 2048;
+        std::vector<BlockQ8_0> wb_a, wb_b;
+        make_q8_0(make_randn(static_cast<size_t>(n_big) * k, rng, 0.5f), n_big, k, wb_a);
+        make_q8_0(make_randn(static_cast<size_t>(n_small) * k, rng, 0.5f), n_small, k, wb_b);
+        const size_t ba = q8::q8_planes_bytes(n_big, k);
+        const size_t bb = q8::q8_planes_bytes(n_small, k);
+        uint8_t *d_ra = d_alloc<uint8_t>(ba), *d_pa = d_alloc<uint8_t>(ba);
+        uint8_t *d_rb = d_alloc<uint8_t>(bb), *d_pb = d_alloc<uint8_t>(bb);
+        uint8_t* d_tmp = d_alloc<uint8_t>(ba);
+        ck(cudaMemcpy(d_ra, wb_a.data(), ba, cudaMemcpyHostToDevice), "db ra");
+        ck(cudaMemcpy(d_pa, wb_a.data(), ba, cudaMemcpyHostToDevice), "db pa");
+        ck(cudaMemcpy(d_rb, wb_b.data(), bb, cudaMemcpyHostToDevice), "db rb");
+        ck(cudaMemcpy(d_pb, wb_b.data(), bb, cudaMemcpyHostToDevice), "db pb");
+        q8::repack_q8_0_to_planes_inplace(d_pa, n_big, k, d_tmp, ba, st);
+        q8::repack_q8_0_to_planes_inplace(d_pb, n_small, k, d_tmp, ba, st);
+        float* d_x = d_upload(make_randn(16u * k, rng, 0.7f));
+        void* d_xq = d_alloc<uint8_t>(strata::kernels::native_q8_1_bytes(k, 1) * 16u + 4096);
+        float *d_ya = d_alloc<float>(16u * n_big), *d_yb = d_alloc<float>(16u * n_small);
+        q8::warm_mmvq();
+        const size_t q8_col_b = strata::kernels::native_q8_1_bytes(k, 1);
+        for (int nc : {1, 4, 8, 16}) {
+            strata::kernels::native_quantize_q8_1(d_x, d_xq, k * nc, 1, st);
+            auto bench_fn = [&](auto fn) {
+                for (int i = 0; i < WARM; ++i) fn();
+                ck(cudaEventRecord(e0, st), "rec0");
+                for (int i = 0; i < ITERS; ++i) fn();
+                ck(cudaEventRecord(e1, st), "rec1");
+                ck(cudaEventSynchronize(e1), "sync");
+                float ms = 0.0f;
+                ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                return (ms * 1000.0f) / ITERS;
+            };
+            const float us_raw = bench_fn([&]() {
+                for (int off = 0; off < nc; off += 8) {
+                    const int ch = std::min(8, nc - off);
+                    strata::kernels::native_mmvq(8, d_ra, reinterpret_cast<const uint8_t*>(d_xq) + (size_t) off * q8_col_b,
+                                                 d_ya + (size_t) off * n_big, k, n_big, ch, st);
+                }
+            });
+            const float us_pln = bench_fn([&]() {
+                q8::mmvq(d_pa, d_xq, d_ya, k, n_big, nc, st, 1.0f);
+            });
+            const q8::DecodeMat pair[2] = {{d_pa, d_ya, n_big, 1.0f}, {d_pb, d_yb, n_small, 1.0f}};
+            const float us_raw2 = bench_fn([&]() {
+                for (int off = 0; off < nc; off += 8) {
+                    const int ch = std::min(8, nc - off);
+                    const uint8_t* xqo = reinterpret_cast<const uint8_t*>(d_xq) + (size_t) off * q8_col_b;
+                    strata::kernels::native_mmvq(8, d_ra, xqo, d_ya + (size_t) off * n_big, k, n_big, ch, st);
+                    strata::kernels::native_mmvq(8, d_rb, xqo, d_yb + (size_t) off * n_small, k, n_small, ch, st);
+                }
+            });
+            const float us_pln2 = bench_fn([&]() {
+                q8::mmvq_multi(pair, 2, d_xq, k, nc, st);
+            });
+            std::printf("  decode nc=%2d [8192x2048]: raw=%5.1f us | q8p=%5.1f us (%.2fx) | pair[+2048]: raw=%5.1f us | q8p=%5.1f us (%.2fx)\n",
+                        nc, us_raw, us_pln, us_raw / us_pln, us_raw2, us_pln2, us_raw2 / us_pln2);
+        }
+        cudaFree(d_ra); cudaFree(d_pa); cudaFree(d_rb); cudaFree(d_pb);
+        cudaFree(d_tmp); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_ya); cudaFree(d_yb);
+    }
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
 }
@@ -1153,6 +1364,7 @@ int main(int argc, char** argv) {
 
     test_w8a8_q8_gemm(rng, st);
     test_inplace_q8_planes_repack(rng, st);
+    test_q8_planes_mmvq_decode(rng, st);
     test_thin_prefill(rng, st);
     test_qsa_prompt_union(rng, st);
     test_kv_q8_finite_scale_guard(rng, st);

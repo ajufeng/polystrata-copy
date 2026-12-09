@@ -290,7 +290,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 15;
+constexpr uint32_t kPolyEngineAbiRev = 16;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -482,6 +482,16 @@ public:
     }
     void keep(int n);
 
+    /// Opt-in AIMD burst lookup verification (STRATA_POLY_LOOKUP_AIMD=1): verifies up to `max_burst_window()`
+    /// tokens (up to 64 when prompt buffers are resident, 15 when VMM-lent) in a single batched forward pass,
+    /// evaluating LM head slices of `wlogits_rows_` and stopping immediately when `on_slice(off, count)` returns false.
+    /// Zero extra VRAM allocated. Must be followed by `burst_keep(accepted_n)`.
+    int max_burst_window() const;
+    virtual bool can_burst_window() const { return !next_ && !split_; }
+    void burst_window(const int32_t* tokens, int t, bool picks,
+                      const std::function<bool(int off, int count)>& on_slice);
+    void burst_keep(int n);
+
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
     /// token before it, and gives what the model would likely say after the token.  drafts(): it is there and runs.
     /// draft(token, 0, &p) takes the token at pos(), picked and not fed yet, and returns the guess at the one after
@@ -503,7 +513,8 @@ public:
     virtual bool can_fuse_draft() const { return false; }
     virtual int draft_block_cap() const { return opt_.window; }
     bool fused_draft_ready() const { return fused_draft_ready_; }
-    void clear_fused_draft() { fused_draft_ready_ = false; }
+    virtual void finish_fused_draft() {}
+    virtual void clear_fused_draft() { fused_draft_ready_ = false; }
     int block_drafts() const { return block_n_; }
     int32_t block_token(int i) const { return h_block_[i].token; }
     float block_prob(int i) const { return h_block_[i].prob; }
@@ -615,6 +626,18 @@ public:
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
     virtual bool card_cache_bias() const { return false; }
+    /// Detailed breakdown of post-cache VRAM allocations charged before sizing the GPU expert cache (#1461).
+    struct PostCacheVramBreakdown {
+        size_t graphs = 0;   ///< solo/window CUDA graphs (~48 MiB)
+        size_t draft = 0;    ///< drafter graph headroom (~32 MiB)
+        size_t batch = 0;    ///< batched step graphs (~64 MiB)
+        size_t dmtp = 0;     ///< post-cache DMTP estimate (0 if already pre-allocated before fill_expert_cache)
+        size_t screen = 0;   ///< post-cache DraftHeadScreen estimate (0 if already pre-allocated)
+        size_t stage = 0;    ///< narrow staging buffer if mmq_ && !stage_ && !pool_on_
+        size_t extra = 0;    ///< STRATA_POLY_EXTRA_VRAM_MIB integration hook
+        size_t total() const noexcept { return graphs + draft + batch + dmtp + screen + stage + extra; }
+    };
+    virtual PostCacheVramBreakdown post_cache_vram_breakdown() const;
     /// Estimated post-cache VRAM allocations (narrow staging buffer, solo/draft/batch CUDA graphs, plus
     /// STRATA_POLY_EXTRA_VRAM_MIB integration hook) charged before sizing the GPU expert cache (#1461 / 096440a1).
     virtual size_t post_cache_vram_bytes() const;
@@ -659,6 +682,8 @@ protected:
     /// After draft_step(): the guess and its probability into *out (mapped host memory) on the stream, true where the
     /// architecture picks them itself (and draft_step() left logits_ alone); false: likeliest() over logits_.
     virtual bool pick_guess(Likeliest* out) { (void) out; return false; }
+    /// Called immediately after `sync_st("draft")` in Engine::draft() so stochastic MTP can publish slot `i` to dctx.
+    virtual void on_draft_picked(int i) { (void) i; }
     /// Optional post-dense-upload hook (before alloc() / fill_expert_cache()) to build architecture-specific LM head
     /// views (e.g., opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane head for Qwen4).
     virtual void prepare_lm_head() {}
@@ -853,7 +878,10 @@ protected:
     /// What a sequence has beside its recurrent state and its rows, in bytes: it is saved and brought back with
     /// the state (save_state(), load_state()).  load_extra() gets the position the state is for.
     virtual size_t extra_bytes() const { return 0; }
+    virtual void save_extra_only(uint8_t* dst) { (void) dst; }
     virtual void load_extra(const uint8_t* src, int64_t pos) { (void) src, (void) pos; }
+    virtual void restore_extra_only(const uint8_t* src, int64_t pos) { load_extra(src, pos); }
+    virtual void on_burst_rollback() {}
     /// Layer il's part of what save_state() writes, to its place in dst: the layer's recurrent state, and what
     /// extra_bytes() counts for it, as they are once the layer has run every token before `pos`.  The card is
     /// done with the layer when this is called.  save_state() is this for every layer; read() calls it for a
@@ -1279,6 +1307,12 @@ protected:
     std::map<std::vector<int>, uint64_t> pass_used_;   ///< LRU timestamp per passes_ key (GraphLru cap)
     uint64_t pass_clock_ = 0;
     size_t pass_graph_cap_ = 0;                        ///< 0: unbounded; >0: bounded GraphLru cap on passes_
+    bool graph_stats_ = false;                         ///< STRATA_POLY_GRAPH_STATS=1: log pass-graph hit/evict stats
+    int64_t pass_hits_ = 0;
+    int64_t pass_captures_ = 0;
+    int64_t pass_evictions_ = 0;
+    double pass_capture_ms_ = 0.0;
+    double pass_evict_ms_ = 0.0;
     void evict_pass_graphs(size_t max_keep);
     double probe_h2d_gbps();
     std::map<std::vector<int>, void*> full_eval_passes_;  ///< STRATA_POLY_FULL_GRAPH=1: H2D + layers + output + logits
@@ -1479,6 +1513,9 @@ protected:
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
+    int burst_n_ = 0;            ///< active AIMD burst lookup window tokens awaiting burst_keep()
+    std::vector<int32_t> burst_tok_;
+    std::vector<uint8_t> burst_extra_;
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
     // (run()).  Which takes less time depends on the card, on the CPU and on how many of the experts the cache
     // has, so each way's time is kept for each window size (pick_way(), took_way()).
@@ -1750,6 +1787,8 @@ protected:
     bool auto_profile_loaded_ = false;    ///< true when built-in qwen4exp-40x256.prof was auto-loaded
     bool post_cache_budget_ = true;       ///< STRATA_POLY_POST_CACHE_BUDGET (default ON)
     size_t extra_vram_bytes_ = 0;         ///< STRATA_POLY_EXTRA_VRAM_MIB integration hook
+    size_t pre_alloc_dmtp_bytes_ = 0;     ///< VRAM already allocated for DMTP before fill_expert_cache()
+    size_t pre_alloc_screen_bytes_ = 0;   ///< VRAM already allocated for DraftHeadScreen before fill_expert_cache()
     bool async_swap_ = true;              ///< STRATA_POLY_ASYNC_SWAP (default ON: single-scan + overlapped ranker)
     struct SwapPair {
         int in_il = -1, in_e = 0, out_il = -1, out_e = 0;

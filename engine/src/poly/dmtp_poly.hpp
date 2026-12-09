@@ -97,6 +97,7 @@ public:
         int l4_kv_q8 = -1;         ///< -1: auto (Q8_0 ring on layer 4 when cap > 4096); 0: FP16; 1: Q8_0
         bool codebook_q4 = false;  ///< opt-in Q4_0 selector codebooks (~183 MiB VRAM saved)
         bool head_q4 = false;      ///< opt-in Q4_0 draft LM head copy
+        bool head_screen = false;  ///< opt-in universal 2-bit shortlist + exact rescoring head (STRATA_POLY_DRAFT_SCREEN=1)
         int max_context = 8192;    ///< target model max_context (used to size layer-4 full ring)
         // Strict geometry validation (NO hardcoded model-name checks)
         int target_n_layer = 0;
@@ -159,9 +160,12 @@ public:
     /// stages [E(anchor), E(T1)] via mapped pinned memory per round).
     bool bind_host_embed(HostEmbedFn fn, std::string& err);
 
-    /// Bind target model's device-side `output.weight` (reuses in-place unless draft_vocab / head_q4 requested).
+    /// Bind target model's device-side `output.weight` (reuses in-place unless draft_vocab / head_q4 / head_screen requested).
+    /// When `shared_screen_table != nullptr` and `head_screen` is active, borrows that externally owned 2-bit screen
+    /// table instead of allocating a duplicate 151.6 MiB table (so Qwen4 MTP and DMTP share one table).
     bool bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
-                   const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f);
+                   const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f,
+                   const void* shared_screen_table = nullptr);
 
     /// Wire native MTP device outputs read directly inside the captured DMTP draft graph:
     /// `t1_tok_dev` (int32[1]), `t1_prob_dev` (float[1]), `h_mtp_dev` (float[n_embd]).
@@ -200,6 +204,10 @@ public:
     bool draft(int64_t pos, int32_t anchor, int32_t t1_host_tok, int32_t* ids_out, float* probs_out, int& n_out,
                std::string& err, void* wait_ev = nullptr);
 
+    /// Split async DMTP draft API: launch single graph on internal stream (waiting on `wait_ev`), then sync & collect.
+    bool draft_launch(int64_t pos, int32_t anchor, int32_t t1_host_tok, std::string& err, void* wait_ev = nullptr);
+    bool draft_finish(int32_t* ids_out, float* probs_out, int& n_out, std::string& err);
+
     /// Unit-test / parity forward entry (matches Basalt dmtp_forward_test):
     /// Given device `emb_dev [block][N]` and `h_mtp_dev [N]` at `pos`, runs conditioner + 5 HC layers + final mixer
     /// (skips embed gather, LM head, and selector) and copies scored hidden `[6][N]` and `delta [N]` to device outputs.
@@ -218,6 +226,7 @@ public:
     int full_ring_window() const;   ///< effective layer-4 visible window (0 = uncapped)
     int full_ring_cap() const;      ///< allocated layer-4 KV ring capacity in cells
     bool l4_is_q8() const;
+    bool head_screen() const;
     int device() const;
     uint64_t vram_bytes() const;
     float* landing() const;         ///< fixed device buffer [kMaxWindowRows][n_taps * N] FP32
@@ -234,11 +243,15 @@ public:
                               int n_embd, int rows, void* stream);
     /// Convert FP32 rows to BF16 for compact long-prompt host tap ring staging.
     static void f32_to_bf16(const float* src, uint16_t* dst, size_t n, void* stream);
+    /// Gather `rows` token embeddings from device `tok_embd_dev` (`tok_type`, `n_vocab`) for device `tokens_dev[rows]`.
+    static void gather_embed_rows(const void* tok_embd_dev, uint32_t tok_type, int64_t n_vocab,
+                                  const int32_t* tokens_dev, int rows, int n_embd, float* out, void* stream);
 
     double ms_draft = 0.0;
     double ms_gpu = 0.0;
     double ms_ctx = 0.0;
     double ms_capture = 0.0;
+    double ms_head = 0.0;
     int64_t rounds = 0;
 
 private:

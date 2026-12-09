@@ -303,6 +303,31 @@ struct Q4KvF16Seqs {
 /// and writes K/V to `seqs.keys[t]` / `seqs.vals[t]` at row `at[2 * t]`.
 void q4_kv_append_f16_seqs(const float* k, const float* v, const Q4KvF16Seqs& seqs,
                            const long long* at, int kv_stride, int rows, void* stream);
+
+// ---- 10. MTP Leviathan Top-16 Logits Sampler & MEGA_GRAPH Verify->Draft Chaining ----
+
+/// Scratch bytes required for `q4_mtp_logits_topk16_sample` (64 blocks * 16 pairs * 8 B = 8 KiB).
+size_t q4_mtp_logits_topk16_scratch_bytes();
+
+/// Exact GPU top-16 extraction + Philox4x32 ("MTPQ") softmax draw from full `logits[n_vocab]` (optionally remapped
+/// through `idx_map[n_vocab]`). Writes sampled token & probability into `*out` and exact top-16 proposal into
+/// `out_q_ids[16]` / `out_q_p[16]`. Output pointers may be mapped pinned host memory.
+void q4_mtp_logits_topk16_sample(const float* logits, const int32_t* idx_map, int64_t n_vocab,
+                                 float draw_temp, uint64_t seed, uint64_t counter,
+                                 void* scratch, Likeliest* out, int32_t* out_q_ids, float* out_q_p,
+                                 void* stream);
+
+/// Candidate token IDs submitted to `Engine::window()` for GPU-side greedy verify->draft metadata update.
+struct Q4MegaTokens {
+    int32_t tok[8] = {};
+};
+
+/// 1-block GPU kernel run on the verify stream right after `likeliest_rows` computes `w_pick[0..t-1]`.
+/// Computes greedy acceptance count `right`, next anchor token `w_pick[right].token`, and `next_s = pos0 + right + 1`,
+/// writing DFlash2's 32-int `df2_d_meta` directly on GPU so `DFlash2Drafter::draft_launch_mega` runs with 0 host sync.
+void q4_mega_accept_df2(const Likeliest* w_pick, Q4MegaTokens cand, int t, int64_t pos0,
+                        int32_t epoch, int32_t mask_id, int block_size,
+                        int32_t* df2_d_meta, void* stream);
 #endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)

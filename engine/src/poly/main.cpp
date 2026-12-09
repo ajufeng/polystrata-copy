@@ -533,11 +533,15 @@ struct Session {
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
     int mtp_window = kBlockWindow;        // --mtp-window / STRATA_POLY_MTP_WINDOW (default 8 on Qwen4 when window>=8, else 4)
     bool leviathan = false;               // --leviathan / STRATA_POLY_LEVIATHAN=1: exact lossless rejection sampling
-    float draw_temp_scale = 0.4f;         // --draw-temp / STRATA_POLY_DRAW_TEMP: DFlash2 draw temperature scale
+    bool stochastic_mtp = true;           // --stochastic-mtp / STRATA_POLY_STOCHASTIC_MTP (default ON under --leviathan)
+    float draw_temp_scale = 0.4f;         // --draw-temp / STRATA_POLY_DRAW_TEMP: DFlash2/DMTP draw temperature scale
+    float mtp_draw_temp_scale = 0.4f;     // STRATA_POLY_MTP_DRAW_TEMP: MTP draw temperature scale (default = draw_temp_scale)
+    bool lookup_aimd = false;             // STRATA_POLY_LOOKUP_AIMD=1: opt-in adaptive AIMD burst lookup window (up to 64)
     int batch_mtp_cap = 0;                // --batch-mtp-cap / STRATA_POLY_BATCH_MTP_CAP (0 = auto row budget cap)
-    uint64_t draw_round_ctr = 0;          // monotonic counter for DFlash2 Philox stream
+    uint64_t draw_round_ctr = 0;          // monotonic counter for DFlash2/DMTP/MTP Philox stream
 
-    void configure_spec(int req_mtp_window, bool lev, float draw_scale, int bm_cap) {
+    void configure_spec(int req_mtp_window, bool lev, bool stoch_mtp, float draw_scale, float mtp_draw_scale,
+                        bool aimd_lookup, int bm_cap) {
         const bool is_qwen4 = engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
         if (req_mtp_window > 0) {
             mtp_window = std::clamp(req_mtp_window, 1, most);
@@ -545,7 +549,11 @@ struct Session {
             mtp_window = std::min(most, (is_qwen4 && most >= 8) ? 8 : kBlockWindow);
         }
         leviathan = lev;
+        stochastic_mtp = stoch_mtp;
         draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
+        mtp_draw_temp_scale =
+            (std::isfinite(mtp_draw_scale) && mtp_draw_scale >= 0.f) ? mtp_draw_scale : draw_temp_scale;
+        lookup_aimd = aimd_lookup;
         batch_mtp_cap = std::max(0, bm_cap);
         float cpu_scale = 1.0f;
         if (engine.total_experts() > 0 && engine.outside_gib() > 0.01) {
@@ -788,7 +796,13 @@ struct Session {
         const bool card_picks =
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         if (max_new > 0) {
-            int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+            const int aimd_cap =
+                (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : most;
+            int aimd_win = most;
+            std::vector<int32_t> w_buf(
+                (size_t) std::max({most, aimd_cap, (int) strata::spec::DraftPolicy::kMaxT}));
+            int32_t* const w = w_buf.data();
+            int32_t d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
@@ -811,6 +825,74 @@ struct Session {
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 const int64_t draft_pos = engine.pos();
+                // Opt-in STRATA_POLY_LOOKUP_AIMD=1: adaptive burst lookup verification up to min(64, max_burst_window())
+                // on 100% exact lookup streaks; byte-identical default path when lookup_aimd == false.
+                if (lookup_aimd && look && aimd_win > most && engine.can_burst_window()) {
+                    const int64_t ctx_room = engine.max_context() - draft_pos;
+                    const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
+                    const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, ctx_room, tok_room});
+                    if (burst_want > most) {
+                        const int b_off = repeats.propose(burst_want - 1, w + 1);
+                        const int b_match = repeats.last_match();
+                        if (b_off >= most && b_match >= kCopyMatch) {
+                            const int bt = 1 + b_off;
+                            w[0] = t;
+                            prefetched_draft = false;
+                            engine.clear_fused_draft();
+                            strata::poly::dflash2_draw_context().clear();
+                            int right = 0;
+                            bool more = true;
+                            int32_t next_t = t;
+                            engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                                for (int j = 0; j < m; ++j) {
+                                    const int idx = off + j;
+                                    if (idx < bt - 1) {
+                                        if (use_leviathan) {
+                                            const float* lg = engine.logits_of(j);
+                                            picked_from = lg;
+                                            int32_t tok_out = 0;
+                                            const bool acc = sampler.verify_leviathan(
+                                                lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
+                                                tok_out);
+                                            next_t = tok_out;
+                                            if (acc) {
+                                                more = show(next_t);
+                                                if (!more) return false;
+                                                ++right;
+                                            } else {
+                                                return false;
+                                            }
+                                        } else {
+                                            next_t = card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                            if (next_t == w[idx + 1]) {
+                                                more = show(next_t);
+                                                if (!more) return false;
+                                                ++right;
+                                            } else {
+                                                return false;
+                                            }
+                                        }
+                                    } else {
+                                        next_t = card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                    }
+                                }
+                                return true;
+                            });
+                            t = next_t;
+                            engine.burst_keep(right + 1);
+                            kept.read(w, right + 1);
+                            r.guessed += bt - 1;
+                            r.guessed_right += right + (more ? 0 : 1);
+                            if (right == bt - 1 && more) {
+                                aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
+                            } else {
+                                aimd_win = std::max(most, aimd_win / 2);
+                            }
+                            if (!more) break;
+                            continue;
+                        }
+                    }
+                }
                 const bool room = draft_pos + most <= engine.max_context();
                 const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 const int match = repeats.last_match();
@@ -826,9 +908,11 @@ struct Session {
                 const auto count = [&](int in, int n, bool fused = false) {
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
                 };
-                const bool have_prefetched =
-                    prefetched_draft && prefetched_anchor == t && prefetched_pos == draft_pos && engine.fused_draft_ready();
+                const bool have_prefetched = ask && prefetched_draft && prefetched_anchor == t &&
+                                             prefetched_pos == draft_pos && engine.fused_draft_ready();
+                const bool use_prefetched = have_prefetched && guesses.has_ask_ms();
                 prefetched_draft = false;
+                if (!use_prefetched && engine.fused_draft_ready()) engine.clear_fused_draft();
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 int dcut_sent = 0;
                 if (ask) {
@@ -844,11 +928,26 @@ struct Session {
                         } else {
                             dctx.clear();
                         }
+                    } else {
+                        auto& dctx = strata::poly::dflash2_draw_context();
+                        if (use_leviathan && stochastic_mtp && mtp_draw_temp_scale > 0.f) {
+                            dctx.temperature = s.temperature * mtp_draw_temp_scale;
+                            dctx.seed = lev_seed;
+                            dctx.counter = ((uint64_t) draft_pos << 4) + (draw_round_ctr++ << 3);
+                            dctx.pos = draft_pos;
+                            dctx.anchor = t;
+                            dctx.n_drafts = 0;
+                            dctx.top_k = 16;
+                            dctx.valid = false;
+                        } else {
+                            dctx.clear();
+                        }
                     }
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
-                        if (have_prefetched && guesses.has_ask_ms()) {
+                        if (use_prefetched) {
+                            engine.finish_fused_draft();
                             avail = std::min(max_d, engine.block_drafts());
                             for (int i = 0; i < avail; ++i) {
                                 d[i] = engine.block_token(i);
@@ -866,7 +965,8 @@ struct Session {
                         }
                         n_d = guesses.choose_block(dp, avail, ask_ms);
                         dcut_sent = n_d;
-                    } else if (have_prefetched && guesses.has_ask_ms()) {
+                    } else if (use_prefetched) {
+                        engine.finish_fused_draft();
                         const int avail = std::min(max_d, engine.block_drafts());
                         for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
                             d[n_d] = engine.block_token(i);
@@ -892,6 +992,8 @@ struct Session {
                         }
                     }
                     use = policy.choose(1 + n_d, k, match);
+                } else {
+                    strata::poly::dflash2_draw_context().clear();
                 }
                 if (use.t == 1) {
                     engine.clear_fused_draft();
@@ -900,6 +1002,7 @@ struct Session {
                     kept.read(&t, 1);
                     t = card_picks ? engine.picked(0) : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
+                    if (lookup_aimd) aimd_win = most;
                     continue;
                 }
                 w[0] = t;
@@ -948,7 +1051,7 @@ struct Session {
                 bool more = true;
                 if (use_leviathan) {
                     const auto& dctx = strata::poly::dflash2_draw_context();
-                    const bool have_df2_q = engine.guesses_at_once() && !use.lookup && dctx.valid &&
+                    const bool have_df2_q = !use.lookup && dctx.valid &&
                                             dctx.pos == draft_pos && dctx.anchor == w[0] && dctx.n_drafts >= use.t - 1;
                     bool accepted_all = true;
                     for (int j = 0; j < use.t - 1; ++j) {
@@ -988,7 +1091,19 @@ struct Session {
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
-                if (!more) break;
+                if (lookup_aimd && look && aimd_cap > most) {
+                    if (use.lookup && use.t == most && right == use.t - 1 && more) {
+                        aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
+                    } else if (use.lookup && right < use.t - 1) {
+                        aimd_win = std::max(most, aimd_win / 2);
+                    } else if (!use.lookup) {
+                        aimd_win = most;
+                    }
+                }
+                if (!more) {
+                    engine.clear_fused_draft();
+                    break;
+                }
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;
                     prefetched_anchor = t;
@@ -2514,14 +2629,17 @@ void usage() {
                  "                         also STRATA_QWEN4_DRAFT_VOCAB_FILE; target head untouched)\n"
                  "  --draft-head-q4        opt-in 4-bit (Q4_0) draft LM head copy for qwen4exp DFlash2/MTP\n"
                  "                         (CUDA/HIP; also STRATA_QWEN4_DRAFT_HEAD_Q4=1; target head untouched)\n"
-                 "  --draft-screen         opt-in universal 2-bit shortlist + exact rescoring DFlash2 draft head\n"
-                 "                         (CUDA/HIP; also STRATA_POLY_DRAFT_SCREEN=1; full 248K vocab, target head untouched)\n"
+                 "  --draft-screen         opt-in universal 2-bit shortlist + exact rescoring draft head\n"
+                 "                         (CUDA/HIP; DFlash2, DMTP & MTP; also STRATA_POLY_DRAFT_SCREEN=1;\n"
+                 "                         full 248K vocab, target head untouched)\n"
                  "  --mtp-window N         MTP draft block window size (1..--window; default: 8 on Qwen4 when --window>=8,\n"
                  "                         else 4; also STRATA_POLY_MTP_WINDOW; 4 = legacy rollback)\n"
                  "  --leviathan            opt-in exact Leviathan lossless rejection sampling for temperature > 0\n"
-                 "                         speculative decode (DFlash2 & MTP; also STRATA_POLY_LEVIATHAN=1)\n"
-                 "  --draw-temp F          DFlash2 draft draw temperature scale under --leviathan (default 0.4;\n"
-                 "                         also STRATA_POLY_DRAW_TEMP)\n"
+                 "                         speculative decode (DFlash2, DMTP & MTP; also STRATA_POLY_LEVIATHAN=1)\n"
+                 "  --stochastic-mtp       enable stochastic top-16 MTP drafting under --leviathan (implies --leviathan;\n"
+                 "                         --no-stochastic-mtp or STRATA_POLY_STOCHASTIC_MTP=0 rolls back to one-hot MTP)\n"
+                 "  --draw-temp F          draft draw temperature scale under --leviathan (default 0.4;\n"
+                 "                         also STRATA_POLY_DRAW_TEMP; STRATA_POLY_MTP_DRAW_TEMP overrides MTP)\n"
                  "  --batch-mtp-cap N      cap drafted slots per --batch-mtp step (0 = auto row budget; also\n"
                  "                         STRATA_POLY_BATCH_MTP_CAP)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
@@ -2754,6 +2872,12 @@ int main(int argc, char** argv) {
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     bool want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
     bool want_leviathan = env_flag_truthy("STRATA_POLY_LEVIATHAN");
+    bool want_stochastic_mtp = true;
+    if (const char* v = std::getenv("STRATA_POLY_STOCHASTIC_MTP"); v && *v) {
+        want_stochastic_mtp = !(v[0] == '0' && v[1] == '\0') && std::strcmp(v, "false") != 0 &&
+                              std::strcmp(v, "off") != 0;
+        if (want_stochastic_mtp) want_leviathan = true;
+    }
     int req_mtp_window = -1;   // -1 = auto (8 for Qwen4 when --window>=8, else 4)
     if (const char* v = std::getenv("STRATA_POLY_MTP_WINDOW"); v && *v) req_mtp_window = std::atoi(v);
     float draw_temp_scale = 0.4f;
@@ -2761,6 +2885,12 @@ int main(int argc, char** argv) {
         const float x = std::strtof(v, nullptr);
         if (std::isfinite(x) && x >= 0.f) draw_temp_scale = x;
     }
+    float mtp_draw_temp_scale = -1.f;
+    if (const char* v = std::getenv("STRATA_POLY_MTP_DRAW_TEMP"); v && *v) {
+        const float x = std::strtof(v, nullptr);
+        if (std::isfinite(x) && x >= 0.f) mtp_draw_temp_scale = x;
+    }
+    const bool want_lookup_aimd = env_flag_truthy("STRATA_POLY_LOOKUP_AIMD");
     int batch_mtp_cap = 0;
     if (const char* v = std::getenv("STRATA_POLY_BATCH_MTP_CAP"); v && *v) batch_mtp_cap = std::max(0, std::atoi(v));
     std::string images, pinned, pin_dir;
@@ -2943,6 +3073,11 @@ int main(int argc, char** argv) {
         else if (a == "--draft-screen") want_draft_screen = true;
         else if (a == "--mtp-window") req_mtp_window = std::atoi(val());
         else if (a == "--leviathan") want_leviathan = true;
+        else if (a == "--stochastic-mtp") {
+            want_stochastic_mtp = true;
+            want_leviathan = true;
+        }
+        else if (a == "--no-stochastic-mtp") want_stochastic_mtp = false;
         else if (a == "--draw-temp") {
             const char* raw = val();
             char* end = nullptr;
@@ -3160,7 +3295,8 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         Session ss(engine, eos, cache, lookup);
-        ss.configure_spec(req_mtp_window, want_leviathan, draw_temp_scale, batch_mtp_cap);
+        ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
+                          want_lookup_aimd, batch_mtp_cap);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
@@ -3169,8 +3305,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: MTP window %d (cumulative confidence threshold %.2f)\n",
                          ss.mtp_window, ss.guesses.mtp_threshold());
         if (want_leviathan)
-            std::fprintf(stderr, "strata-poly: Leviathan exact rejection sampling enabled (draw_temp_scale=%.2f)\n",
-                         ss.draw_temp_scale);
+            std::fprintf(stderr,
+                         "strata-poly: Leviathan exact rejection sampling enabled (draw_temp_scale=%.2f, "
+                         "stochastic_mtp=%s, mtp_draw_temp_scale=%.2f)\n",
+                         ss.draw_temp_scale, ss.stochastic_mtp ? "on" : "off", ss.mtp_draw_temp_scale);
+        if (want_lookup_aimd && ss.look && engine.can_burst_window())
+            std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
+                         std::min(64, engine.max_burst_window()));
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);

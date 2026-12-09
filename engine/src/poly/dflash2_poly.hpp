@@ -109,6 +109,14 @@ public:
     bool bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
                    const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    /// Optional: supply an externally owned 2-bit DraftHeadScreen table before `bind_head()` so Qwen4 avoids
+    /// allocating a duplicate 151.6 MiB table when shared across drafters.
+    void set_shared_screen_table(const void* tbl);
+#else
+    void set_shared_screen_table(const void*) {}
+#endif
+
     /// Reset KV ring (invalidates all prior context slots via epoch increment).
     void reset();
 
@@ -148,6 +156,23 @@ public:
     /// Split async draft API: launch graph on internal stream, then wait and read picks.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    /// Opt-in STRATA_POLY_MEGA_GRAPH=1 API: device metadata already written on GPU by verify-tail kernel;
+    /// waits on `verify_ev` + any in-flight early commit on `stream()` and launches the captured mega draft graph
+    /// with zero host round-trip. Call `draft_finish()` (or `draft_discard_inflight()`) afterwards.
+    bool draft_launch_mega(void* verify_ev, std::string& err);
+    void draft_discard_inflight();
+    int32_t* device_meta() const;
+    int32_t epoch_value() const;
+    bool uses_device_embed() const;
+#else
+    bool draft_launch_mega(void*, std::string&) { return false; }
+    void draft_discard_inflight() {}
+    int32_t* device_meta() const { return nullptr; }
+    int32_t epoch_value() const { return 0; }
+    bool uses_device_embed() const { return false; }
+#endif
 
     /// Limit candidate rows evaluated by the LM head / selector (`1..block_size-1`). Drops captured graphs if changed.
     void set_max_drafts(int n);
