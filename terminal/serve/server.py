@@ -780,7 +780,7 @@ class ConvCacheLog:
         r"conversations?|dropped the live session, \d+ checkpoints?, \d+ parked conversations? and \d+ idle slots? "
         r"\(\d+ running slots? not kept after their reply\); reading this prompt from token 0)$")
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
-                       r"(?: evictions=(\d+))?")
+                       r"(?: evictions=(\d+))?(?: disk_files=(\d+) disk_bytes=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
@@ -798,7 +798,8 @@ class ConvCacheLog:
 
     def reset(self):
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None}
+                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
+                      "disk_files": 0, "disk_bytes": 0, "disk_parks": 0, "disk_restores": 0}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -845,8 +846,13 @@ class ConvCacheLog:
                 st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
                 if m.group(5) is not None:
                     st["evictions"] = int(m.group(5))
+                if m.group(6) is not None:
+                    st["disk_files"], st["disk_bytes"] = int(m.group(6)), int(m.group(7))
+                is_disk = "(disk" in line
                 if m.group(1) != "skipped":
                     st["parks" if m.group(1) == "parked" else "restores"] += 1
+                    if is_disk:
+                        st["disk_parks" if m.group(1) == "parked" else "disk_restores"] += 1
                     st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
                 else:
                     self._refused("put")
@@ -902,6 +908,316 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env["STRATA_BATCH_TELEMETRY"] = "1"
     elif choice is False:
         env.pop("STRATA_BATCH_TELEMETRY", None)
+
+
+# ---- Opt-in conversation disk-tier environment wiring (W1-E) ----
+CONV_DISK_ENV_MAP = (
+    ("conversation_cache_disk_dir", "STRATA_POLY_CONV_DISK_DIR", "str"),
+    ("conversation_cache_disk_mib", "STRATA_POLY_CONV_DISK_MIB", "int"),
+    ("conversation_cache_disk_queue_mib", "STRATA_POLY_CONV_DISK_QUEUE_MIB", "int"),
+    ("conversation_cache_disk_min_tokens", "STRATA_POLY_CONV_DISK_MIN_TOKENS", "int"),
+    ("conversation_cache_prefault_mib", "STRATA_POLY_CONV_PREFAULT_MIB", "int"),
+)
+
+
+def configure_conv_disk_env(env: dict, cfg: dict) -> None:
+    """Pass opt-in conversation disk-tier & prefault settings to the engine via STRATA_POLY_CONV_* env vars.
+    Strictly opt-in: untouched when unset in `cfg`."""
+    if not isinstance(cfg, dict):
+        return
+    for key, env_name, kind in CONV_DISK_ENV_MAP:
+        val = cfg.get(key)
+        if val is None:
+            continue
+        if kind == "str":
+            s = str(val).strip()
+            if s:
+                env[env_name] = s
+        else:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{key}: expected a non-negative integer, not {val!r}")
+            env[env_name] = str(val)
+
+
+# ---- Opt-in Unicode Script Leakage Guard (--script-filter off|auto|ban-cjk, Basalt #1967) ----
+SCRIPT_CJK = 1 << 0
+SCRIPT_HANGUL = 1 << 1
+SCRIPT_KANA = 1 << 2
+SCRIPT_CYRILLIC = 1 << 3
+SCRIPT_THAI = 1 << 4
+SCRIPT_ARABIC = 1 << 5
+SCRIPT_HEBREW = 1 << 6
+SCRIPT_DEVANAGARI = 1 << 7
+SCRIPT_GREEK = 1 << 8
+NUM_GUARDED_SCRIPTS = 9
+# Greek intentionally excluded from default auto-ban to avoid math/formula false positives (#1967).
+ALL_GUARDED_SCRIPTS = (
+    SCRIPT_CJK | SCRIPT_HANGUL | SCRIPT_KANA | SCRIPT_CYRILLIC
+    | SCRIPT_THAI | SCRIPT_ARABIC | SCRIPT_HEBREW | SCRIPT_DEVANAGARI
+)
+SCRIPT_FILTER_MODES = ("off", "auto", "ban-cjk")
+SCRIPT_AUTO_PENALTY = -10.0
+SCRIPT_HARD_BAN = -100.0
+SCRIPT_UNLOCK_WINDOW = 16
+
+_SCRIPT_RANGES = (
+    (0x0370, 0x03FF, SCRIPT_GREEK),       # Greek and Coptic
+    (0x1F00, 0x1FFF, SCRIPT_GREEK),       # Greek Extended
+    (0x0400, 0x052F, SCRIPT_CYRILLIC),    # Cyrillic + Supplement
+    (0x0590, 0x05FF, SCRIPT_HEBREW),      # Hebrew
+    (0xFB1D, 0xFB4F, SCRIPT_HEBREW),      # Hebrew Presentation Forms
+    (0x0600, 0x06FF, SCRIPT_ARABIC),      # Arabic
+    (0x0750, 0x077F, SCRIPT_ARABIC),      # Arabic Supplement
+    (0x08A0, 0x08FF, SCRIPT_ARABIC),      # Arabic Extended-A
+    (0x0900, 0x097F, SCRIPT_DEVANAGARI),  # Devanagari
+    (0xA8E0, 0xA8FF, SCRIPT_DEVANAGARI),  # Devanagari Extended
+    (0x0E00, 0x0E7F, SCRIPT_THAI),        # Thai
+    (0x1100, 0x11FF, SCRIPT_HANGUL),      # Hangul Jamo
+    (0x3130, 0x318F, SCRIPT_HANGUL),      # Hangul Compatibility Jamo
+    (0xAC00, 0xD7AF, SCRIPT_HANGUL),      # Hangul Syllables
+    (0x3040, 0x30FF, SCRIPT_KANA),        # Hiragana + Katakana
+    (0xFF65, 0xFF9F, SCRIPT_KANA),        # Halfwidth Katakana
+    (0x3000, 0x303F, SCRIPT_CJK),         # CJK Symbols and Punctuation
+    (0x3400, 0x4DBF, SCRIPT_CJK),         # CJK Extension A
+    (0x4E00, 0x9FFF, SCRIPT_CJK),         # CJK Unified Ideographs
+    (0xF900, 0xFAFF, SCRIPT_CJK),         # CJK Compatibility Ideographs
+    (0xFF01, 0xFF60, SCRIPT_CJK),         # Fullwidth ASCII / Punctuation
+    (0x20000, 0x2EBEF, SCRIPT_CJK),       # CJK Extensions B-F
+)
+
+
+def _codepoint_script(cp: int) -> int:
+    if cp < 0x0370:
+        return 0
+    for lo, hi, mask in _SCRIPT_RANGES:
+        if lo <= cp <= hi:
+            return mask
+    return 0
+
+
+def classify_utf8_scripts(raw: bytes | bytearray | memoryview | str) -> int:
+    """Return ScriptMask bits present in UTF-8 bytes or str, including incomplete BPE UTF-8 lead bytes (#1967)."""
+    if isinstance(raw, str):
+        mask = 0
+        for ch in raw:
+            mask |= _codepoint_script(ord(ch))
+        return mask
+    b = bytes(raw)
+    n = len(b)
+    i = 0
+    mask = 0
+    while i < n:
+        lead = b[i]
+        if lead < 0x80:
+            i += 1
+            continue
+        if (lead & 0xE0) == 0xC0:
+            if i + 1 < n and (b[i + 1] & 0xC0) == 0x80:
+                cp = ((lead & 0x1F) << 6) | (b[i + 1] & 0x3F)
+                mask |= _codepoint_script(cp)
+                i += 2
+            else:
+                i += 1
+        elif (lead & 0xF0) == 0xE0:
+            if i + 2 < n and (b[i + 1] & 0xC0) == 0x80 and (b[i + 2] & 0xC0) == 0x80:
+                cp = ((lead & 0x0F) << 12) | ((b[i + 1] & 0x3F) << 6) | (b[i + 2] & 0x3F)
+                mask |= _codepoint_script(cp)
+                i += 3
+            else:
+                # Incomplete 3-byte lead byte split across BPE tokens (#1967):
+                # 0xE4..0xE9 strictly covers U+4000..U+9FFF (CJK); 0xEA (>=0xB0) & 0xEB..0xEC cover Hangul.
+                if 0xE4 <= lead <= 0xE9:
+                    mask |= SCRIPT_CJK
+                elif lead == 0xEA and i + 1 < n and b[i + 1] >= 0xB0:
+                    mask |= SCRIPT_HANGUL
+                elif 0xEB <= lead <= 0xEC:
+                    mask |= SCRIPT_HANGUL
+                i += 2 if (i + 1 < n and (b[i + 1] & 0xC0) == 0x80) else 1
+        elif (lead & 0xF8) == 0xF0:
+            if (i + 3 < n and (b[i + 1] & 0xC0) == 0x80
+                    and (b[i + 2] & 0xC0) == 0x80 and (b[i + 3] & 0xC0) == 0x80):
+                cp = (((lead & 0x07) << 18) | ((b[i + 1] & 0x3F) << 12)
+                      | ((b[i + 2] & 0x3F) << 6) | (b[i + 3] & 0x3F))
+                mask |= _codepoint_script(cp)
+                i += 4
+            else:
+                i += 1
+        else:
+            i += 1
+    return mask
+
+
+def validate_script_filter(value, key: str = "script_filter") -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in SCRIPT_FILTER_MODES:
+        raise ValueError(f"{key}: expected 'off', 'auto', or 'ban-cjk', not {value!r}")
+    return value
+
+
+def validate_thinking_max_codeblocks(value, key: str = "thinking_max_codeblocks") -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{key}: expected a whole number >= 0, not {value!r}")
+    return value
+
+
+def _extract_prompt_scripts(req: dict | None) -> int:
+    """Scan all request prompt messages (including system turn per #1967) for present Unicode scripts."""
+    if not isinstance(req, dict):
+        return 0
+    mask = 0
+
+    def scan_obj(obj) -> None:
+        nonlocal mask
+        if isinstance(obj, str):
+            mask |= classify_utf8_scripts(obj)
+        elif isinstance(obj, list):
+            for item in obj:
+                scan_obj(item)
+        elif isinstance(obj, dict):
+            for k in ("content", "text", "prompt", "instructions"):
+                if k in obj:
+                    scan_obj(obj[k])
+
+    for field in ("system", "instructions", "messages", "input", "prompt"):
+        if field in req:
+            scan_obj(req[field])
+    return mask
+
+
+class ScriptVocab:
+    """Per-vocabulary script bitmask & bounded thread-safe logit_bias dict cache."""
+    MAX_CACHED_BIASES = 64
+
+    def __init__(self, tok, exclude_ids: set[int] | frozenset[int] = frozenset()):
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[int, bool], dict[int, float]] = {}
+        self.scripts: list[int] = []
+        self._build(tok, exclude_ids)
+
+    def _build(self, tok, exclude_ids) -> None:
+        special = set(exclude_ids or ())
+        if hasattr(tok, "special_tokens") and isinstance(tok.special_tokens, dict):
+            special.update(tok.special_tokens.values())
+        if hasattr(tok, "tokens") and isinstance(tok.tokens, (list, tuple)):
+            n = len(tok.tokens)
+            scripts = [0] * n
+            token_bytes = getattr(tok, "token_bytes", None)
+            ttypes = getattr(tok, "token_types", None)
+            for i in range(n):
+                if i in special or (ttypes and i < len(ttypes) and ttypes[i] in (3, 4)):
+                    continue
+                try:
+                    raw = token_bytes(i) if callable(token_bytes) else str(tok.tokens[i]).encode("utf-8", "ignore")
+                except Exception:
+                    continue
+                if raw:
+                    scripts[i] = classify_utf8_scripts(raw)
+            self.scripts = scripts
+        elif isinstance(tok, ByteTokenizer):
+            scripts = [0] * 256
+            for b in range(256):
+                if b not in special:
+                    scripts[b] = classify_utf8_scripts(bytes([b]))
+            self.scripts = scripts
+
+    def token_script(self, token_id: int) -> int:
+        if 0 <= token_id < len(self.scripts):
+            return self.scripts[token_id]
+        return 0
+
+    def prompt_scripts(self, ids: list[int]) -> int:
+        mask = 0
+        s = self.scripts
+        n = len(s)
+        for tid in ids:
+            if 0 <= tid < n:
+                mask |= s[tid]
+        return mask
+
+    def bias_dict(self, banned_mask: int, hard_ban: bool) -> dict[int, float]:
+        if not banned_mask or not self.scripts:
+            return {}
+        key = (banned_mask, bool(hard_ban))
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
+            if len(self._cache) >= self.MAX_CACHED_BIASES:
+                self._cache.clear()
+            val = SCRIPT_HARD_BAN if hard_ban else SCRIPT_AUTO_PENALTY
+            out = {i: val for i, m in enumerate(self.scripts) if (m & banned_mask) != 0}
+            self._cache[key] = out
+            return out
+
+
+class ScriptGuard:
+    """Per-request script leakage state with adaptive unlock in 'auto' mode (Basalt #1967)."""
+
+    def __init__(self):
+        self.on = False
+        self.hard_ban = False
+        self.banned_mask = 0
+        self.emitted_pos = 0
+        self.last_hit_pos = [-1] * NUM_GUARDED_SCRIPTS
+
+    def begin(self, mode: str, sv: ScriptVocab | None, prompt_ids: list[int], extra_allowed: int = 0) -> None:
+        self.on = False
+        self.hard_ban = False
+        self.banned_mask = 0
+        self.emitted_pos = 0
+        self.last_hit_pos = [-1] * NUM_GUARDED_SCRIPTS
+        if mode == "off":
+            return
+        if mode == "ban-cjk":
+            self.on = True
+            self.hard_ban = True
+            self.banned_mask = SCRIPT_CJK | SCRIPT_HANGUL
+            return
+        pmask = (sv.prompt_scripts(prompt_ids) if sv is not None else 0) | extra_allowed
+        allowed = pmask & ALL_GUARDED_SCRIPTS
+        if (pmask & SCRIPT_KANA) != 0:
+            allowed |= SCRIPT_CJK  # Japanese uses Kanji alongside Kana
+        self.banned_mask = ALL_GUARDED_SCRIPTS & ~allowed
+        self.on = self.banned_mask != 0
+
+    def observe_token(self, sv: ScriptVocab | None, token_id: int, piece: str = "") -> bool:
+        """Record an emitted token; in soft 'auto' mode returns True if a suppressed script just unlocked."""
+        if not self.on or not self.banned_mask:
+            self.emitted_pos += 1
+            return False
+        bits = ((sv.token_script(token_id) if sv is not None else 0) | classify_utf8_scripts(piece)) & self.banned_mask
+        hit_pos = self.emitted_pos
+        self.emitted_pos += 1
+        if not bits or self.hard_ban:
+            return False
+        unlocked = False
+        for b in range(NUM_GUARDED_SCRIPTS):
+            bit = 1 << b
+            if (bits & bit) == 0:
+                continue
+            prev = self.last_hit_pos[b]
+            if prev >= 0 and (hit_pos - prev) <= SCRIPT_UNLOCK_WINDOW:
+                self.banned_mask &= ~bit
+                self.last_hit_pos[b] = -1
+                unlocked = True
+            else:
+                self.last_hit_pos[b] = hit_pos
+        if self.banned_mask == 0:
+            self.on = False
+        return unlocked
+
+    def strip_hard_banned(self, piece: str) -> str:
+        """Fallback text filter when an engine does not accept logit_bias in ban-cjk mode."""
+        if not self.on or not self.hard_ban or not piece:
+            return piece
+        if (classify_utf8_scripts(piece) & self.banned_mask) == 0:
+            return piece
+        return "".join(ch for ch in piece if (_codepoint_script(ord(ch)) & self.banned_mask) == 0)
 
 
 class StrataEngine:
@@ -4948,6 +5264,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    configure_conv_disk_env(env, cfg)                # opt-in async conversation disk-tier env vars (W1-E)
     if is_qwen4_cfg(cfg):                            # #8413: Windows Qwen4 keeps host RAM free (STRATA_RAM_KEEP_GIB)
         qwen4_with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
@@ -5226,6 +5543,10 @@ class Service:
         self.reasoning_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
+        self.thinking_max_codeblocks = 0                 # opt-in: close thinking after N completed ``` code blocks (0: off)
+        self.script_filter = "off"                       # opt-in: off | auto | ban-cjk (#1967)
+        self._script_vocab_lock = threading.Lock()
+        self._script_vocab_cache: tuple[int, ScriptVocab] | None = None
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
@@ -6073,6 +6394,19 @@ class Service:
             if value is None:                            # a null does not hide the other names
                 value = req.get(alias)
         return budget_tokens(self.reasoning_budget_tokens if value is None else value)
+
+    def _script_vocab(self) -> ScriptVocab:
+        tid = id(self.tok)
+        cached = self._script_vocab_cache
+        if cached is not None and cached[0] == tid:
+            return cached[1]
+        with self._script_vocab_lock:
+            cached = self._script_vocab_cache
+            if cached is not None and cached[0] == tid:
+                return cached[1]
+            sv = ScriptVocab(self.tok, exclude_ids=getattr(self, "stop_ids", frozenset()))
+            self._script_vocab_cache = (tid, sv)
+            return sv
 
     def _release_orphan_encoder(self) -> bool:
         """The engine is not running but its picture encoder still is (the engine died under a request; the encoder is a process of its own): stop it,
@@ -7846,6 +8180,19 @@ class Service:
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
+        req_sf = validate_script_filter((sampling or {}).get("script_filter"))
+        sf_mode = self.script_filter if req_sf is None else req_sf
+        req_cb = validate_thinking_max_codeblocks((sampling or {}).get("thinking_max_codeblocks"))
+        max_codeblocks = self.thinking_max_codeblocks if req_cb is None else req_cb
+        script_guard = ScriptGuard()
+        script_vocab = None
+        engine_bias_ok = (getattr(self.engine, "info", {}).get("logit_bias") == 1
+                          and getattr(self.engine, "split_engine", False) is not True)
+        if sf_mode != "off":
+            script_vocab = self._script_vocab()
+            extra_scripts = _extract_prompt_scripts(sampling)
+            script_guard.begin(sf_mode, script_vocab, ids, extra_allowed=extra_scripts)
+        think_fences, think_fence_carry, wrap_reason = 0, "", ""
         # Issue 16: a reply as long as the context has left (no max_tokens, or fit_max_tokens) was cut by the context,
         # not by a small cap the client chose, so it gets the answer room however short it is.  Flint in an agent
         # had 416 tokens left in a full 32K context, thought through all of them and gave no answer.
@@ -8069,10 +8416,23 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                        if script_guard.on and engine_bias_ok and script_vocab is not None:
+                            sb = script_vocab.bias_dict(script_guard.banned_mask, script_guard.hard_ban)
+                            if sb:
+                                user_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"),
+                                                               len(getattr(self.tok, "tokens", ())) or None)
+                                if user_bias:
+                                    merged_bias = dict(sb)
+                                    for tok_id, bval in user_bias.items():
+                                        merged_bias[tok_id] = max(-100.0, min(100.0, merged_bias.get(tok_id, 0.0) + bval))
+                                else:
+                                    merged_bias = sb
+                                pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -8121,6 +8481,12 @@ class Service:
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
                                 piece = detok.push(t)
+                                if script_guard.on:
+                                    if script_guard.hard_ban and not engine_bias_ok:
+                                        piece = script_guard.strip_hard_banned(piece)
+                                    elif script_guard.observe_token(script_vocab, t, piece):
+                                        if engine_bias_ok:
+                                            script_unlocked = True
                                 tail = (tail + piece)[-2:]
                                 evs = cut(parser.feed(piece))
                                 if evs:
@@ -8147,6 +8513,28 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
+                                if script_unlocked and parser.clean and not detok.pending():
+                                    break
+                                if parser.state != "reasoning":
+                                    if think_fences or think_fence_carry:
+                                        think_fences, think_fence_carry = 0, ""
+                                elif max_codeblocks > 0 and piece:
+                                    scan = think_fence_carry + piece
+                                    pos_f = 0
+                                    while True:
+                                        idx_f = scan.find("```", pos_f)
+                                        if idx_f < 0:
+                                            break
+                                        think_fences += 1
+                                        pos_f = idx_f + 3
+                                    rem_f = scan[pos_f:]
+                                    think_fence_carry = rem_f[-2:] if rem_f.endswith("`") else ""
+                                    if ((think_fences // 2) >= max_codeblocks and (think_fences % 2) == 0
+                                            and parser.clean and not detok.pending()):
+                                        wrap = True
+                                        wrap_reason = f"completed {think_fences // 2} code blocks"
+                                        think_fences, think_fence_carry = 0, ""
+                                        break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
@@ -8324,6 +8712,10 @@ class Service:
                                     finish = "length"
                                     continue
                             break
+                        if (script_unlocked and not (wrap or opens) and not cancel.is_set() and finish != "stop"
+                                and not repeated and not looped and n < max_new):
+                            prompt = prompt + seg
+                            continue
                         if not (wrap or opens) or cancel.is_set():
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
@@ -8351,8 +8743,12 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
-                                  flush=True)
+                            if wrap_reason:
+                                print(f"[strata] thinking {wrap_reason}: wrapping up the thinking", flush=True)
+                                wrap_reason = ""
+                            else:
+                                print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                                      flush=True)
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -10372,6 +10768,8 @@ def make_handler(svc: Service):
             if force and use_mcp:
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+            validate_script_filter(req.get("script_filter"))
+            validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
@@ -10682,8 +11080,10 @@ def make_handler(svc: Service):
                 req = {**req, "max_output_tokens": svc.shared["max_tokens"]}
             try:
                 svc.reasoning_budget(req)                    # a bad value is a 400 before anything is sent
+                validate_script_filter(req.get("script_filter"))
+                validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
             except ValueError as e:
-                raise ResponsesError(str(e), "reasoning_budget_tokens") from None
+                raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             try:
                 stop_strings(req)
             except ValueError as e:
@@ -10749,6 +11149,8 @@ def make_handler(svc: Service):
             force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+            validate_script_filter(req.get("script_filter"))
+            validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
@@ -11166,6 +11568,14 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     budget = cfg.get("reasoning_budget_tokens")        # #123: a default thinking budget for every request
     if budget is not None:
         budget_tokens(budget)
+    sf_mode = validate_script_filter(over["script_filter"] if "script_filter" in over else cfg.get("script_filter"))
+    if sf_mode is None:
+        sf_mode = "off"
+    max_cb = validate_thinking_max_codeblocks(
+        over["thinking_max_codeblocks"] if "thinking_max_codeblocks" in over else cfg.get("thinking_max_codeblocks")
+    )
+    if max_cb is None:
+        max_cb = 0
     loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true)
     if loops is True:
         loops = "recover"
@@ -11195,6 +11605,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "repeat_stop_tokens": rs,
         "reasoning_budget_tokens": budget if budget is not None else 0,
+        "thinking_max_codeblocks": max_cb,
+        "script_filter": sf_mode,
         "reasoning_loop_recovery": loops,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
         number("idle_unload_s", float, "a number of seconds"),
@@ -11562,6 +11974,23 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in cache directory (<dir>/pins holds persisted prefix pins; also \"cache_dir\" in the config)")
     ap.add_argument("--pin-cache-mib", type=int, default=None, metavar="MIB",
                     help="RAM budget in MiB for named pinned prefixes (default 0 = unlimited)")
+    ap.add_argument("--conversation-cache-disk-dir", default=None, metavar="DIR",
+                    help="opt-in directory for non-blocking async conversation disk-tier parking (also "
+                         "\"conversation_cache_disk_dir\" in the config; empty = off)")
+    ap.add_argument("--conversation-cache-disk-mib", type=int, default=None, metavar="MIB",
+                    help="on-disk budget in MiB for parked conversations (default 16384 when disk dir is set)")
+    ap.add_argument("--conversation-cache-disk-queue-mib", type=int, default=None, metavar="MIB",
+                    help="max RAM in MiB held by in-flight async conversation disk writes (default 4096)")
+    ap.add_argument("--conversation-cache-disk-min-tokens", type=int, default=None, metavar="N",
+                    help="minimum tokens before parking a conversation to disk (default 1024)")
+    ap.add_argument("--conversation-cache-prefault-mib", type=int, default=None, metavar="MIB",
+                    help="opt-in prefaulted host buffer pool in MiB for async conversation parking (default 0 = off)")
+    ap.add_argument("--script-filter", choices=SCRIPT_FILTER_MODES, default=None,
+                    help="opt-in Unicode script leakage guard: off (default), auto, or ban-cjk "
+                         "(also \"script_filter\" in the config)")
+    ap.add_argument("--thinking-max-codeblocks", type=int, default=None, metavar="N",
+                    help="opt-in: end thinking and let the model answer once it completes N fenced code blocks "
+                         "inside thinking (default 0 = off; also \"thinking_max_codeblocks\" in the config)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
@@ -11669,6 +12098,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.pin_cache_mib < 0:
             ap.error("--pin-cache-mib must be 0 or more")
         cfg_overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.conversation_cache_disk_dir is not None:
+        cfg_overrides["conversation_cache_disk_dir"] = a.conversation_cache_disk_dir
+    for flag_name, attr_name in (
+        ("--conversation-cache-disk-mib", "conversation_cache_disk_mib"),
+        ("--conversation-cache-disk-queue-mib", "conversation_cache_disk_queue_mib"),
+        ("--conversation-cache-disk-min-tokens", "conversation_cache_disk_min_tokens"),
+        ("--conversation-cache-prefault-mib", "conversation_cache_prefault_mib"),
+    ):
+        val = getattr(a, attr_name)
+        if val is not None:
+            if val < 0:
+                ap.error(f"{flag_name} must be 0 or more")
+            cfg_overrides[attr_name] = val
+    if a.thinking_max_codeblocks is not None and a.thinking_max_codeblocks < 0:
+        ap.error("--thinking-max-codeblocks must be 0 or more")
     # (the file was read above, its saved tuning, --parallel, --batch-groups and --split-serve put on it: read again,
     # it lost them, and a server started with --parallel 16 answered one request at a time)
     cfg = {**cfg, **cfg_overrides} if a.config else dict(cfg_overrides)
@@ -11740,6 +12184,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["cache_dir"] = a.cache_dir
     if a.pin_cache_mib is not None:
         overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.script_filter is not None:
+        overrides["script_filter"] = a.script_filter
+    if a.thinking_max_codeblocks is not None:
+        overrides["thinking_max_codeblocks"] = a.thinking_max_codeblocks
     try:
         settings = model_settings(cfg, overrides)       # #37: the model's own settings, read again at every switch
     except ValueError as e:
