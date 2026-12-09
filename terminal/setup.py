@@ -13300,6 +13300,10 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(shards[0]), "--out", str(pack)],
             env=dict(os.environ, **gguf_py_env()))
     profile = pack / "expert-profile.txt"
+    builtin_profile = ROOT / "data" / "profiles" / "qwen4exp-40x256.prof"
+    if not profile.exists() and builtin_profile.exists():
+        pack.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(builtin_profile, profile)
     ok(f"model prepared: {pack}")
 
     step(7, "writing the start script")
