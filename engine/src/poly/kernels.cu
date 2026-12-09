@@ -828,7 +828,39 @@ __global__ void store_f16_at_kernel(const float* __restrict__ x, half* __restric
     cache[size_t(row) * n + i % n] = __float2half(x[i]);
 }
 
-// Q8_0: d = amax/127 a 32-value block; codes = clamp(rint(x/d), -127, 127); scale stored fp16.
+// INT8 KV finite-scale guard (#1999):
+// Largest FP16 scale d where 127 * d <= 65504 (FP16 max) is 515.5f (127 * 515.5 = 65468.5 <= 65504).
+// Exact no-op for all normal finite FP16-range activations; caps extreme/inf outliers so stored FP16 scales
+// never become inf/NaN and code*scale stays finite in FP16, while non-finite stored scales read as 0.0f so
+// 0 * inf = NaN can never poison a KV block.
+__device__ __forceinline__ float kv_q8_clamp_scale(float amax) {
+    constexpr float kMaxScale = 515.5f;  // floor_fp16(65504.0f / 127.0f)
+    if (!(amax > 0.0f)) return 0.0f;
+    return fminf(amax / 127.0f, kMaxScale);
+}
+__device__ __forceinline__ uint16_t kv_q8_finite_hbits(uint16_t h) {
+    return (h & 0x7c00u) == 0x7c00u ? 0u : h;
+}
+__device__ __forceinline__ __half kv_q8_finite_half(uint16_t h) {
+    return __ushort_as_half(kv_q8_finite_hbits(h));
+}
+__device__ __forceinline__ float kv_q8_finite_f32(uint16_t h) {
+    return __half2float(kv_q8_finite_half(h));
+}
+__device__ __forceinline__ int8_t kv_q8_quant_rint(float v, float id) {
+    if (isnan(v)) return 0;
+    float q = rintf(v * id);
+    q = fminf(fmaxf(q, -127.0f), 127.0f);
+    return (int8_t) q;
+}
+__device__ __forceinline__ int8_t kv_q8_quant_round(float v, float id) {
+    if (isnan(v)) return 0;
+    float q = roundf(v * id);
+    q = fminf(fmaxf(q, -127.0f), 127.0f);
+    return (int8_t) q;
+}
+
+// Q8_0: d = min(amax/127, 515.5) a 32-value block; codes = clamp(rint(x/d), -127, 127); scale stored fp16.
 // rs: the codes from a row of the cache to the next (Kvq8::rs, never 0 here), and rs / 32 the scales.
 __global__ void store_q8_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
                                 half* __restrict__ scales, int n, int rows, int nb, size_t rs) {
@@ -839,16 +871,12 @@ __global__ void store_q8_kernel(const float* __restrict__ x, int8_t* __restrict_
     float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
-    const float d = amax / 127.0f;
+    const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     scales[(size_t) row * (rs / 32) + blk] = __float2half(d);
     int8_t* cr = codes + (size_t) row * rs + blk * 32;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        float q = rintf(xr[j] * id);
-        q = fminf(fmaxf(q, -127.0f), 127.0f);
-        cr[j] = (int8_t) q;
-    }
+    for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
 }
 
 // Q4_0: d = (max value of |x|) / -8; q = clamp(trunc(x/d + 8.5), 0, 15).
@@ -951,16 +979,12 @@ __global__ void store_q8_at_kernel(const float* __restrict__ x, int8_t* __restri
     float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
-    const float d = amax / 127.0f;
+    const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     scales[(size_t) row * (rs / 32) + blk] = __float2half(d);
     int8_t* cr = codes + (size_t) row * rs + blk * 32;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        float q = rintf(xr[j] * id);
-        q = fminf(fmaxf(q, -127.0f), 127.0f);
-        cr[j] = (int8_t) q;
-    }
+    for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
 }
 
 // How many cache rows token `tok` of a call from position pos attends to: every row up to its own while it is
@@ -1606,7 +1630,7 @@ __device__ __forceinline__ void attn_scores(const float* __restrict__ q, const h
         if constexpr (Q8) {
             // kcodes/kscales point at the row's (group's) first code and scale: a 32-value block holds one scale,
             // so the step's block is (SCORE_VALUES * lane) / 32, one scale per 8 lanes of the warp.
-            const float sc = __half2float(__ushort_as_half(kscales[d / 32]));
+            const float sc = kv_q8_finite_f32(kscales[d / 32]);
 #pragma unroll
             for (int j = 0; j < SCORE_VALUES; ++j) x[j] = (float) kcodes[d + j] * sc;
         } else {
@@ -1742,7 +1766,7 @@ attn_score_reg_body(const float* __restrict__ q, const half* __restrict__ kcache
                 float x[SCORE_VALUES];
                 if constexpr (Q8) {
                     const int off = SCORE_VALUES * lane + 128 * s;
-                    const float d = __half2float(__ushort_as_half(kscales[(qbase + off) / 32]));
+                    const float d = kv_q8_finite_f32(kscales[(qbase + off) / 32]);
 #pragma unroll
                     for (int j = 0; j < SCORE_VALUES; ++j) x[j] = (float) kcodes[qbase + off + j] * d;
                 } else {
@@ -1849,7 +1873,7 @@ __device__ __forceinline__ void attn_values(const float* __restrict__ w, const h
     }
     for (int j = threadIdx.x / VALUE_DIMS; j < span; j += VALUE_SHARES) {
         float x;
-        if constexpr (Q8) x = (float) (*codes) * __half2float(__ushort_as_half(*scales));
+        if constexpr (Q8) x = (float) (*codes) * kv_q8_finite_f32(*scales);
         else x = __half2float(*v);
         const float weight = w[j];
 #pragma unroll
@@ -2180,7 +2204,7 @@ attn_value_t_body(const float* __restrict__ wt, const half* __restrict__ vcache,
     for (int j = s; j < span; j += VALUE_SHARES) {
         float x;
         if constexpr (Q8)
-            x = (float) vc[size_t(row) * cw] * __half2float(__ushort_as_half(vs[size_t(row) * (cw / 32)]));
+            x = (float) vc[size_t(row) * cw] * kv_q8_finite_f32(vs[size_t(row) * (cw / 32)]);
         else
             x = __half2float(v[size_t(row) * width]);
 #pragma unroll
@@ -2409,7 +2433,7 @@ __global__ void dequant_q8_f32_kernel(const int8_t* __restrict__ codes, const ui
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
     const size_t r = (size_t) (row + blockIdx.y), at = r * width;
-    const float d = __half2float(__ushort_as_half(scales[r * (width >> 5) + (i >> 5)]));
+    const float d = kv_q8_finite_f32(scales[r * (width >> 5) + (i >> 5)]);
     out[(size_t) blockIdx.y * width + i] = (float) codes[at + i] * d;
 }
 
@@ -3851,11 +3875,11 @@ __device__ __forceinline__ void quantize_q8_0_block(const float* __restrict__ v,
     float amax = 0.0f;
 #pragma unroll
     for (int j = 0; j < kQ8_0Values; ++j) amax = fmaxf(amax, fabsf(v[j]));
-    const float d = amax / 127.0f;
+    const float d = kv_q8_clamp_scale(amax);
     const float id = d != 0.0f ? 1.0f / d : 0.0f;
     *delta = __half_as_ushort(__float2half(d));
 #pragma unroll
-    for (int j = 0; j < kQ8_0Values; ++j) code[j] = (int8_t) roundf(v[j] * id);
+    for (int j = 0; j < kQ8_0Values; ++j) code[j] = kv_q8_quant_round(v[j], id);
 }
 
 // One thread, one block.  per_row is the blocks a cache row has (n_kv * head_dim / kQ8_0Values).
@@ -3887,7 +3911,7 @@ __global__ void dequant_int8_f16_kernel(const int8_t* __restrict__ code, const u
                                       half* __restrict__ out, int64_t n_blocks) {
     const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
-    const half2 d2 = __half2half2(__ushort_as_half(delta[b]));
+    const half2 d2 = __half2half2(kv_q8_finite_half(delta[b]));
     const int8_t* c = code + b * kQ8_0Values;
     half2* o = reinterpret_cast<half2*>(out + b * kQ8_0Values);
 #pragma unroll
@@ -3941,17 +3965,13 @@ __global__ void store_q8_rows_kernel(const float* __restrict__ x, const RowCache
     float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
-    const float d = amax / 127.0f;
+    const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     const size_t rs = caches.rs ? caches.rs : (size_t) n;
     ((half*) caches.scales[trow])[(size_t) row * (rs / 32) + blk] = __float2half(d);
     int8_t* cr = caches.codes[trow] + (size_t) row * rs + blk * 32;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        float q = rintf(xr[j] * id);
-        q = fminf(fmaxf(q, -127.0f), 127.0f);
-        cr[j] = (int8_t) q;
-    }
+    for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
 }
 
 void store_q8_rows(const float* x, const RowCaches& caches, int n, const long long* at, int rows, void* stream) {
@@ -4718,7 +4738,7 @@ __global__ void dequant_q8_kernel(const int8_t* __restrict__ codes, const uint16
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
     const size_t r = (size_t) (row + blockIdx.y), at = r * rs;
-    const float d = __half2float(__ushort_as_half(scales[r * ss + (i >> 5)]));
+    const float d = kv_q8_finite_f32(scales[r * ss + (i >> 5)]);
     out[(size_t) blockIdx.y * width + i] = __float2half((float) codes[at + i] * d);
 }
 
@@ -4734,7 +4754,7 @@ namespace {
 // 34 bytes - not a power of two - so a value's place in the cache is an arithmetic offset and not a pointer step,
 // which is why every reader below computes its block instead of advancing a typed pointer.
 __device__ __forceinline__ float q8_delta(const uint8_t* __restrict__ blk) {
-    return __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+    return kv_q8_finite_f32(*reinterpret_cast<const uint16_t*>(blk));
 }
 __device__ __forceinline__ const int8_t* q8_codes(const uint8_t* __restrict__ blk, int within) {
     return reinterpret_cast<const int8_t*>(blk + 2 + within);
@@ -4743,7 +4763,7 @@ __device__ __forceinline__ const int8_t* q8_codes(const uint8_t* __restrict__ bl
 // A block's delta, and the four codes at `at` of a row as an int for __dp4a.  One load: the codes of a row are
 // back to back, so every four of them is 4-aligned (kQ8_0Values is a multiple of four and a row is n_kv *
 // head_dim codes).
-__device__ __forceinline__ float q8_half(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+__device__ __forceinline__ float q8_half(uint16_t h) { return kv_q8_finite_f32(h); }
 __device__ __forceinline__ int q8_pack4(const int8_t* __restrict__ code, int at) {
     return *reinterpret_cast<const int*>(code + at);
 }

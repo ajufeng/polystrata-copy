@@ -1,15 +1,20 @@
-// src/poly/dense_tc.cu - Opt-in BF16 Tensor Core GEMM for large dense prefill projections.
+// src/poly/dense_tc.cu - Tensor Core dense prefill GEMM dispatcher:
+//  - W8A8 Q8_0 INT8 Tensor Core GEMM (STRATA_POLY_Q8_TC, prefill_q8_gemm.cu)
+//  - 64x64 Thin Prefill Kernel (STRATA_POLY_THIN_PREFILL, Basalt 81c623d4)
+//  - BF16 Tensor Core cuBLAS GEMM for large dense prefill projections (STRATA_POLY_DENSE_TC)
 #include "dense_tc.hpp"
+#include "prefill_q8_gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 #include <cuda_bf16.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -18,12 +23,15 @@
 namespace strata::poly {
 namespace {
 
+constexpr int kTypeQ8_0_Id = 8;
 constexpr int kTypeBF16_Id = 30;
 constexpr size_t kVramHeadroomBytes = size_t(96) << 20;   // keep >= 96 MiB free on 8 GB cards
 constexpr size_t kWTileTightBytes   = size_t(16) << 20;   // 16 MiB tile when free VRAM < 4 GiB
 constexpr size_t kWTileWideBytes    = size_t(32) << 20;   // 32 MiB tile when free VRAM >= 4 GiB
 
 inline cudaStream_t cs(void* s) { return static_cast<cudaStream_t>(s); }
+
+std::atomic<int> g_thin_override{-1};
 
 int type_block_vals(int t) noexcept {
     switch (t) {
@@ -106,6 +114,193 @@ void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t count, void* str
         throw std::runtime_error(std::string("dense_tc f32_to_bf16: ") + cudaGetErrorString(e));
 }
 
+// ----------------------------------------------------------------------------
+// 64x64 Thin Prefill Kernel (Basalt 81c623d4):
+//   Y[T, N] = scale * (X[T, K] * W[N, K]^T) (+ beta * Y)
+//   64x64 block tile, 32x32/warp (4 warps = 128 threads), 3-stage cp.async.cg,
+//   ldmatrix.x4, mma.sync.aligned.m16n8k16 (FP32 accumulate), up to 3 matrices
+//   sharing X in one launch. Works identically on SM80/86/89/90/120.
+// ----------------------------------------------------------------------------
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+constexpr int TH_BM = 64;
+constexpr int TH_BN = 64;
+constexpr int TH_BK = 64;
+constexpr int TH_ST = 3;
+constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;  // 49,152 B (48 KiB)
+
+struct ThinSegs {
+    const uint16_t* W[3];
+    float* Y[3];
+    float scale[3];
+    int N[3];
+    int tile0[4];
+    int64_t ldy[3];
+    int n;
+};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
+
+__device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
+    const unsigned sa = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0)
+                 : "memory");
+}
+
+__device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
+    const unsigned sa = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(sa));
+}
+
+template <bool F16>
+__device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    if constexpr (F16) {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                     "{%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    } else {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                     "{%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    }
+}
+#endif
+
+template <bool F16>
+__global__ void __launch_bounds__(128)
+thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg, int T, int K, float beta) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int seg = 0;
+    while (seg + 1 < sg.n && static_cast<int>(blockIdx.x) >= sg.tile0[seg + 1]) ++seg;
+    const uint16_t* __restrict__ W = sg.W[seg];
+    float* __restrict__ Y = sg.Y[seg];
+    const float sc = sg.scale[seg];
+    const int N = sg.N[seg];
+    const int64_t ldy = sg.ldy[seg];
+
+    extern __shared__ __align__(16) uint16_t th_smem[];
+    uint16_t* As = th_smem;
+    uint16_t* Bs = th_smem + TH_ST * TH_BM * TH_BK;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int64_t t0 = static_cast<int64_t>(blockIdx.y) * TH_BM;
+    const int n0 = (static_cast<int>(blockIdx.x) - sg.tile0[seg]) * TH_BN;
+    const int KT = K / TH_BK;
+
+    auto load = [&](int st, int kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128;
+            const int row = id >> 3;
+            const int ch = id & 7;
+            const bool ok = (t0 + row < T);
+            th_cp16(As + st * TH_BM * TH_BK + th_at(row, ch),
+                    X + (ok ? (t0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128;
+            const int row = id >> 3;
+            const int ch = id & 7;
+            const bool ok = (n0 + row < N);
+            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch),
+                    W + (ok ? static_cast<int64_t>(n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    const int wm = warp >> 1;
+    const int wn = warp & 1;
+    float acc[2][4][4] = {};
+
+#pragma unroll
+    for (int s = 0; s < TH_ST - 1; ++s) {
+        if (s < KT) load(s, s);
+        else asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2) : "memory");
+        __syncthreads();
+        if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
+        else asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        const uint16_t* a_s = As + (kt % TH_ST) * TH_BM * TH_BK;
+        const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
+#pragma unroll
+        for (int kk = 0; kk < TH_BK / 16; ++kk) {
+            uint32_t a[2][4], b[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                th_ldsm4(a[mt], a_s + th_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb)
+                th_ldsm4(b[nb],
+                         b_s + th_at(wn * 32 + nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    th_mma<F16>(acc[mt][nt], a[mt], b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+
+    const int g = lane >> 2;
+    const int q = lane & 3;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int rh = 0; rh < 2; ++rh) {
+            const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
+            if (t >= T) continue;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int n = n0 + wn * 32 + nt * 8 + 2 * q + e;
+                    if (n >= N) continue;
+                    const float val = (sc == 1.0f) ? acc[mt][nt][rh * 2 + e] : acc[mt][nt][rh * 2 + e] * sc;
+                    float* y = Y + t * ldy + n;
+                    *y = (beta != 0.0f) ? (*y + val) : val;
+                }
+            }
+        }
+    }
+#endif
+}
+
+bool thin_device_sm80() noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> sm_cache[64];
+    int maj = sm_cache[dev].load(std::memory_order_relaxed);
+    if (maj == 0) {
+        int attr = 0;
+        if (cudaDeviceGetAttribute(&attr, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && attr > 0) {
+            maj = attr;
+        } else {
+            (void) cudaGetLastError();
+            maj = -1;
+        }
+        sm_cache[dev].store(maj, std::memory_order_relaxed);
+    }
+    return maj >= 8;
+}
+#endif  // CUDA SM80+ thin_kernel
+
 bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, float* y_f32,
                    int m, int n, int k, int ldc, float alpha) {
     const float beta = 0.0f;
@@ -165,6 +360,20 @@ bool DenseTc::enabled() noexcept {
     return on;
 }
 
+bool DenseTc::thin_enabled() noexcept {
+    const int ov = g_thin_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov > 0;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_THIN_PREFILL");
+        // Opt-in (=1 enables 64x64 thin prefill kernel for narrow BF16/FP16 projections; default 0 on SM89
+        // because Ada cuBLAS BF16 edges out 64x64 on N=256 routers by ~0.3%).
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+void DenseTc::thin_override(int mode) noexcept { g_thin_override.store(mode, std::memory_order_relaxed); }
+
 int DenseTc::min_rows() noexcept {
     static const int v = [] {
         const char* s = std::getenv("STRATA_POLY_DENSE_TC_MIN_N");
@@ -175,9 +384,61 @@ int DenseTc::min_rows() noexcept {
     return v;
 }
 
+bool DenseTc::thin_gemm(bool f16, const uint16_t* x, const ThinSeg* segs, int nseg,
+                        int t, int k, float beta, void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!x || !segs || nseg < 1 || nseg > 3 || t <= 0 || k <= 0) return false;
+    if ((k % TH_BK) != 0 || ((reinterpret_cast<uintptr_t>(x) & 15u) != 0u)) return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (!thin_device_sm80()) return false;
+
+    ThinSegs sg{};
+    sg.n = nseg;
+    int tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const ThinSeg& s = segs[i];
+        if (!s.w || !s.y || s.n_out <= 0 || s.n_out > kThinMaxN) return false;
+        if ((reinterpret_cast<uintptr_t>(s.w) & 15u) != 0u) return false;
+        const int64_t ldy = s.ldy > 0 ? s.ldy : static_cast<int64_t>(s.n_out);
+        if (ldy < s.n_out) return false;
+        sg.W[i] = s.w;
+        sg.Y[i] = s.y;
+        sg.scale[i] = s.scale;
+        sg.N[i] = s.n_out;
+        sg.ldy[i] = ldy;
+        sg.tile0[i] = tiles;
+        tiles += (s.n_out + TH_BN - 1) / TH_BN;
+    }
+    sg.tile0[nseg] = tiles;
+
+    const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>((t + TH_BM - 1) / TH_BM));
+    if (f16) {
+        thin_kernel<true><<<grid, 128, TH_SMEM, cs(stream)>>>(x, sg, t, k, beta);
+    } else {
+        thin_kernel<false><<<grid, 128, TH_SMEM, cs(stream)>>>(x, sg, t, k, beta);
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("dense_tc thin_kernel: ") + cudaGetErrorString(e));
+    return true;
+#else
+    (void) f16;
+    (void) x;
+    (void) segs;
+    (void) nseg;
+    (void) t;
+    (void) k;
+    (void) beta;
+    (void) stream;
+    return false;
+#endif
+}
+
 bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcept {
     if (!sm80_ || !enabled()) return false;
     if (n < min_rows()) return false;
+    if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
+        return n_in >= 64 && n_out >= 32 && (n_in % 32) == 0;
+    }
     if (ggml_type == kTypeBF16_Id) {
         return n_in >= 256 && n_out >= 32 && (n_in % 8) == 0;
     }
@@ -236,6 +497,29 @@ bool DenseTc::ensure_w(size_t bytes, void* stream) noexcept {
     return true;
 }
 
+bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
+    if (bytes <= q8_act_bytes_ && q8_act_) return true;
+    if (q8_act_) {
+        if (stream) cudaStreamSynchronize(cs(stream));
+        cudaFree(q8_act_);
+        q8_act_ = nullptr;
+        q8_act_bytes_ = 0;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    q8_act_ = p;
+    q8_act_bytes_ = bytes;
+    return true;
+}
+
 void DenseTc::release() noexcept {
     if (x_bf16_) {
         cudaFree(x_bf16_);
@@ -247,12 +531,21 @@ void DenseTc::release() noexcept {
         w_bf16_ = nullptr;
         w_bytes_ = 0;
     }
+    if (q8_act_) {
+        cudaFree(q8_act_);
+        q8_act_ = nullptr;
+        q8_act_bytes_ = 0;
+    }
 }
 
 bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale,
                            int n_in, int n_out, float* y, int n, void* stream) {
     if (!blas || !w || !y || !x_bf16_) return false;
     if (ggml_type == kTypeBF16_Id) {
+        if (thin_enabled() && n_out <= kThinMaxN) {
+            const ThinSeg s{static_cast<const uint16_t*>(w), y, n_out, n_out, scale};
+            if (thin_gemm(false, x_bf16_, &s, 1, n, n_in, 0.0f, stream)) return true;
+        }
         return gemm_bf16_f32(blas, static_cast<const uint16_t*>(w), x_bf16_, y, n_out, n, n_in, n_out, scale);
     }
 
@@ -275,6 +568,10 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
     for (int row0 = 0; row0 < n_out; row0 += tile_rows) {
         const int m = std::min(tile_rows, n_out - row0);
         strata::kernels::dequant_bf16(ggml_type, w, row0, m, n_in, w_bf16_, stream);
+        if (thin_enabled() && m <= kThinMaxN) {
+            const ThinSeg s{w_bf16_, y + row0, m, n_out, scale};
+            if (thin_gemm(false, x_bf16_, &s, 1, n, n_in, 0.0f, stream)) continue;
+        }
         if (!gemm_bf16_f32(blas, w_bf16_, x_bf16_, y + row0, m, n, n_in, n_out, scale)) return false;
     }
     return true;
@@ -283,6 +580,13 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
 bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
                   const float* x, float* y, int n, void* stream) {
     if (!supported(ggml_type, n_in, n_out, n) || !blas || !w || !x || !y) return false;
+    if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
+        const size_t need_act = prefill_q8::act_bytes(n, n_in);
+        if (!ensure_q8_act(need_act, stream)) return false;
+        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        return prefill_q8::gemm_q8_0(w, n_out, n_in, q8_act_, n, y, n_out,
+                                     prefill_q8::Epilogue::Store, stream, 1.0f);
+    }
     const size_t need_x = static_cast<size_t>(n) * static_cast<size_t>(n_in) * sizeof(uint16_t);
     if (!ensure_x(need_x, stream)) return false;
     launch_f32_to_bf16(x, x_bf16_, static_cast<size_t>(n) * static_cast<size_t>(n_in), stream);
@@ -295,9 +599,40 @@ bool DenseTc::mul_pair(void* blas,
                        int n_in, const float* x, float* y1, float* y2, int n, void* stream) {
     if (!supported(type1, n_in, n_out1, n) || !supported(type2, n_in, n_out2, n)) return false;
     if (!blas || !w1 || !w2 || !x || !y1 || !y2) return false;
+
+    // Fused W8A8 Q8_0 pair: quantize X once, run both matrices in a single segmented INT8 TC GEMM launch.
+    if (type1 == kTypeQ8_0_Id && type2 == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
+        const size_t need_act = prefill_q8::act_bytes(n, n_in);
+        if (!ensure_q8_act(need_act, stream)) return false;
+        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        const prefill_q8::Q80Segment segs[2] = {
+            {w1, n_out1, y1, n_out1, scale1},
+            {w2, n_out2, y2, n_out2, scale2},
+        };
+        return prefill_q8::gemm_q8_0_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+    }
+
+    // Mixed Q8_0 + non-Q8_0 pair: run each via its optimal path (fallback cleanly if scaled).
+    if (type1 == kTypeQ8_0_Id || type2 == kTypeQ8_0_Id) {
+        if (scale1 != 1.0f || scale2 != 1.0f) return false;
+        if (!mul(blas, type1, w1, n_in, n_out1, x, y1, n, stream)) return false;
+        return mul(blas, type2, w2, n_in, n_out2, x, y2, n, stream);
+    }
+
     const size_t need_x = static_cast<size_t>(n) * static_cast<size_t>(n_in) * sizeof(uint16_t);
     if (!ensure_x(need_x, stream)) return false;
     launch_f32_to_bf16(x, x_bf16_, static_cast<size_t>(n) * static_cast<size_t>(n_in), stream);
+
+    // Fused 64x64 Thin Prefill pair when both are narrow BF16 matrices: single launch!
+    if (thin_enabled() && type1 == kTypeBF16_Id && type2 == kTypeBF16_Id &&
+        n_out1 <= kThinMaxN && n_out2 <= kThinMaxN) {
+        const ThinSeg segs[2] = {
+            {static_cast<const uint16_t*>(w1), y1, n_out1, n_out1, scale1},
+            {static_cast<const uint16_t*>(w2), y2, n_out2, n_out2, scale2},
+        };
+        if (thin_gemm(false, x_bf16_, segs, 2, n, n_in, 0.0f, stream)) return true;
+    }
+
     if (!mul_prepared(blas, type1, w1, scale1, n_in, n_out1, y1, n, stream)) return false;
     return mul_prepared(blas, type2, w2, scale2, n_in, n_out2, y2, n, stream);
 }

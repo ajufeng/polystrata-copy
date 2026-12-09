@@ -758,5 +758,18 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                   ggml-cpu ggml-base Threads::Threads)
     add_test(NAME poly_kv_int8_test COMMAND poly_kv_int8_test)
   endif()
+
+  # W1-C PREFILL_Q8
+  target_sources(strata_poly_kernels PRIVATE src/poly/prefill_q8_gemm.cu)
+  if(STRATA_ENABLE_CUDA AND (STRATA_BUILD_TESTS OR TARGET poly_dflash2_test))
+    add_executable(prefill_q8_gemm_test src/poly/prefill_q8_gemm_test.cu)
+    target_include_directories(prefill_q8_gemm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                            ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                            ${_strata_gpu_include_directories})
+    target_link_libraries(prefill_q8_gemm_test PRIVATE strata_poly_kernels strata_kernels
+                                                       ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME prefill_q8_gemm_test COMMAND prefill_q8_gemm_test)
+    set_tests_properties(prefill_q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
 endif()
 endmacro()
