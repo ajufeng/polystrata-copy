@@ -4,6 +4,7 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_kernels.hpp"
+#include "draft_head_q4.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::poly {
 namespace {
@@ -1717,21 +1719,12 @@ __device__ __forceinline__ void gr_down_epilogue(float (&acc)[MAX_T], int r, int
     }
 }
 
-template <int MAX_T, bool QUANT>
-__global__ void __launch_bounds__(128)
-q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
-                     float* lo, QB* lo_xq,
-                     float* inject, unsigned* q8_cnt,
-                     int hc_dim, int hc_lr, int hc, int rows) {
-    pdl_trigger();
-    pdl_wait();
-    const int r = blockIdx.x;
+template <int MAX_T>
+__device__ __forceinline__ void row_dot(const Q80B* w, int r, const QB* xn_xq,
+                                        int hc_dim, int rows, float (&acc)[MAX_T]) {
     const int tid = threadIdx.x;
     const int nb = hc_dim >> 5;
     const Q80B* wrow = w + (size_t) r * nb;
-    float acc[MAX_T];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
     const int n_pairs = nb << 2;  // 4 VDR=2 pairs per Q8_0 block (exact small_q8_dot layout)
     for (int p = tid; p < n_pairs; p += 128) {
@@ -1752,18 +1745,25 @@ q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
             }
         }
     }
-    gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
 }
 
 template <int MAX_T, bool QUANT>
 __global__ void __launch_bounds__(128)
-q4_gr_down_q6k_kernel(const Q6KB* __restrict__ w, const QB* xn_xq,
-                      float* lo, QB* lo_xq,
-                      float* inject, unsigned* q8_cnt,
-                      int hc_dim, int hc_lr, int hc, int rows) {
+q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
+                     float* lo, QB* lo_xq,
+                     float* inject, unsigned* q8_cnt,
+                     int hc_dim, int hc_lr, int hc, int rows) {
     pdl_trigger();
     pdl_wait();
     const int r = blockIdx.x;
+    float acc[MAX_T] = {};
+    row_dot(w, r, xn_xq, hc_dim, rows, acc);
+    gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
+}
+
+template <int MAX_T>
+__device__ __forceinline__ void row_dot(const Q6KB* w, int r, const QB* xn_xq,
+                                        int hc_dim, int rows, float (&acc)[MAX_T]) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1775,10 +1775,6 @@ q4_gr_down_q6k_kernel(const Q6KB* __restrict__ w, const QB* xn_xq,
     const int vh_shift = 2 * ((lane & 15) >> 3);
     const int q_lane = lane & 7;
     const int qh_i = 8 * (lane >> 4) + q_lane;
-
-    float acc[MAX_T];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
     for (int kbx = warp; kbx < nb256; kbx += 4) {
         const Q6KB* wb = wrow + kbx;
@@ -1804,6 +1800,19 @@ q4_gr_down_q6k_kernel(const Q6KB* __restrict__ w, const QB* xn_xq,
             }
         }
     }
+}
+
+template <int MAX_T, bool QUANT>
+__global__ void __launch_bounds__(128)
+q4_gr_down_q6k_kernel(const Q6KB* __restrict__ w, const QB* xn_xq,
+                      float* lo, QB* lo_xq,
+                      float* inject, unsigned* q8_cnt,
+                      int hc_dim, int hc_lr, int hc, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    const int r = blockIdx.x;
+    float acc[MAX_T] = {};
+    row_dot(w, r, xn_xq, hc_dim, rows, acc);
     gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
 }
 
@@ -1846,29 +1855,15 @@ q4_gr_down_bf16_kernel(const uint16_t* __restrict__ w, const float* xn_f32,
 }
 
 // Q4_K / Q5_K GR down specializations (matching native_mmvq Q4KTraits/Q5KTraits thread mapping bit-for-bit).
-template <int MAX_T, bool QUANT>
-__global__ void __launch_bounds__(128)
-q4_gr_down_q4k_kernel(const Q4KB* __restrict__ w, const QB* xn_xq_,
-                      float* lo_, QB* lo_xq_,
-                      float* inject_, unsigned* q8_cnt_,
-                      int hc_dim, int hc_lr, int hc, int rows) {
-    pdl_trigger();
-    pdl_wait();
-    const QB* STRATA_PDL_RESTRICT xn_xq = xn_xq_;
-    float* __restrict__ lo = lo_;
-    QB* __restrict__ lo_xq = lo_xq_;
-    float* __restrict__ inject = inject_;
-    unsigned* __restrict__ q8_cnt = q8_cnt_;
-    const int r = blockIdx.x;
+template <int MAX_T>
+__device__ __forceinline__ void row_dot(const Q4KB* w, int r, const QB* xn_xq,
+                                        int hc_dim, int rows, float (&acc)[MAX_T]) {
     const int tid = threadIdx.x;
     const int nb256 = hc_dim >> 8;
     const int nb_q8 = hc_dim >> 5;
     const Q4KB* wrow = w + (size_t) r * nb256;
     const int bq8_offset = 2 * ((tid & 15) >> 2);
     const int q_lane = tid & 3;
-    float acc[MAX_T];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
     for (int kbx = (tid >> 4); kbx < nb256; kbx += 8) {
         const Q4KB* wb = wrow + kbx;
@@ -1897,12 +1892,11 @@ q4_gr_down_q4k_kernel(const Q4KB* __restrict__ w, const QB* xn_xq_,
             }
         }
     }
-    gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
 }
 
 template <int MAX_T, bool QUANT>
 __global__ void __launch_bounds__(128)
-q4_gr_down_q5k_kernel(const Q5KB* __restrict__ w, const QB* xn_xq_,
+q4_gr_down_q4k_kernel(const Q4KB* __restrict__ w, const QB* xn_xq_,
                       float* lo_, QB* lo_xq_,
                       float* inject_, unsigned* q8_cnt_,
                       int hc_dim, int hc_lr, int hc, int rows) {
@@ -1914,15 +1908,20 @@ q4_gr_down_q5k_kernel(const Q5KB* __restrict__ w, const QB* xn_xq_,
     float* __restrict__ inject = inject_;
     unsigned* __restrict__ q8_cnt = q8_cnt_;
     const int r = blockIdx.x;
+    float acc[MAX_T] = {};
+    row_dot(w, r, xn_xq, hc_dim, rows, acc);
+    gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
+}
+
+template <int MAX_T>
+__device__ __forceinline__ void row_dot(const Q5KB* w, int r, const QB* xn_xq,
+                                        int hc_dim, int rows, float (&acc)[MAX_T]) {
     const int tid = threadIdx.x;
     const int nb256 = hc_dim >> 8;
     const int nb_q8 = hc_dim >> 5;
     const Q5KB* wrow = w + (size_t) r * nb256;
     const int bq8_offset = 2 * ((tid & 15) >> 2);
     const int q_lane = tid & 3;
-    float acc[MAX_T];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
     for (int kbx = (tid >> 4); kbx < nb256; kbx += 8) {
         const Q5KB* wb = wrow + kbx;
@@ -1953,8 +1952,70 @@ q4_gr_down_q5k_kernel(const Q5KB* __restrict__ w, const QB* xn_xq_,
             }
         }
     }
+}
+
+template <int MAX_T, bool QUANT>
+__global__ void __launch_bounds__(128)
+q4_gr_down_q5k_kernel(const Q5KB* __restrict__ w, const QB* xn_xq_,
+                      float* lo_, QB* lo_xq_,
+                      float* inject_, unsigned* q8_cnt_,
+                      int hc_dim, int hc_lr, int hc, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    const QB* STRATA_PDL_RESTRICT xn_xq = xn_xq_;
+    float* __restrict__ lo = lo_;
+    QB* __restrict__ lo_xq = lo_xq_;
+    float* __restrict__ inject = inject_;
+    unsigned* __restrict__ q8_cnt = q8_cnt_;
+    const int r = blockIdx.x;
+    float acc[MAX_T] = {};
+    row_dot(w, r, xn_xq, hc_dim, rows, acc);
     gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
 }
+
+#if !defined(STRATA_USE_HIP)
+// Each block owns a compact vocabulary row. Only the source row changes. Keep the
+// four-warp MMVQ partial sums and reduction order for every activation column.
+template <typename W, int COLS>
+__global__ void indexed_quant_head(const W* w, const int32_t* ids, const QB* xq, float* y,
+                                   int width, int count, int cols) {
+    const int row = blockIdx.x;
+    float acc[COLS] = {};
+    if constexpr (std::is_same_v<W, Q6KB>) {
+        if (width == 2048 && cols == COLS) row_dot(w, ids[row], xq, 2048, COLS, acc);
+        else row_dot(w, ids[row], xq, width, cols, acc);
+    } else {
+        row_dot(w, ids[row], xq, width, cols, acc);
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ float partial[3][COLS][32];
+    if (warp) {
+#pragma unroll
+        for (int t = 0; t < COLS; ++t) partial[warp - 1][t][lane] = acc[t];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int t = 0; t < COLS; ++t) {
+            if (t < cols) {
+#pragma unroll
+                for (int k = 0; k < 3; ++k) acc[t] += partial[k][t][lane];
+                const float dot = warp_sum(acc[t]);
+                if (lane == 0) y[(size_t)t * count + row] = dot;
+            }
+        }
+    }
+}
+
+template <typename W>
+void indexed_quant(const W* w, const int32_t* ids, const QB* xq, float* y, int width, int count,
+                   int cols, cudaStream_t stream) {
+    if (cols == 1) indexed_quant_head<W, 1><<<count, 128, 0, stream>>>(w, ids, xq, y, width, count, cols);
+    else if (cols == 2) indexed_quant_head<W, 2><<<count, 128, 0, stream>>>(w, ids, xq, y, width, count, cols);
+    else if (cols <= 4) indexed_quant_head<W, 4><<<count, 128, 0, stream>>>(w, ids, xq, y, width, count, cols);
+    else indexed_quant_head<W, 8><<<count, 128, 0, stream>>>(w, ids, xq, y, width, count, cols);
+}
+#endif
 
 // Fence-free PDL Q8_1 quantizer for GR down's small L2-resident lo [rows, hc_lr] (eliminates double __threadfence() + atomicAdd).
 __global__ void __launch_bounds__(256)
@@ -2856,6 +2917,24 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
 }
 
 }  // namespace
+
+#if !defined(STRATA_USE_HIP)
+void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                const void* xq, float* y, int width, int count, int cols, void* stream) {
+    if (cols < 1 || cols > 8) throw std::invalid_argument("indexed draft head expects 1..8 columns");
+    const QB* q = static_cast<const QB*>(xq);
+    switch (type) {
+    case 0: case 1: case 30:
+        return q4_draft_head_indexed_float(w, type, ids, x, y, width, count, cols, stream);
+    case 8:  indexed_quant(static_cast<const Q80B*>(w), ids, q, y, width, count, cols, cs(stream)); break;
+    case 12: indexed_quant(static_cast<const Q4KB*>(w), ids, q, y, width, count, cols, cs(stream)); break;
+    case 13: indexed_quant(static_cast<const Q5KB*>(w), ids, q, y, width, count, cols, cs(stream)); break;
+    case 14: indexed_quant(static_cast<const Q6KB*>(w), ids, q, y, width, count, cols, cs(stream)); break;
+    default: throw std::invalid_argument("unsupported indexed draft head type");
+    }
+    launched("indexed draft head");
+}
+#endif
 
 // ---- Host Launch Wrappers ----
 

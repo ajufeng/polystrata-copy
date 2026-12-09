@@ -691,6 +691,35 @@ __global__ void dhq4_likeliest_remap_kernel(const float* __restrict__ x, int n, 
 
 }  // namespace
 
+#if !defined(STRATA_USE_HIP)
+namespace {
+__device__ inline float ldw(const half* w, size_t i) { return __half2float(w[i]); }
+
+template <typename W>
+__global__ void indexed_float_head(const W* w, const int32_t* ids, const float* x, float* y,
+                                   int width, int count) {
+    __shared__ float part[32];
+    const int row = blockIdx.x, t = blockIdx.y;
+    w += (size_t)ids[row] * width;
+    x += (size_t)t * width;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) acc += ldw(w, i) * x[i];
+    acc = block_sum(acc, part);
+    if (threadIdx.x == 0) y[(size_t)t * count + row] = acc;
+}
+}  // namespace
+
+void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                 float* y, int width, int count, int cols, void* stream) {
+    const int threads = width >= 128 ? sum_threads(width) : 32;
+    const dim3 grid(count, cols);
+    if (type == 0) indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const float*>(w), ids, x, y, width, count);
+    else if (type == 1) indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const half*>(w), ids, x, y, width, count);
+    else indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const uint16_t*>(w), ids, x, y, width, count);
+    dhq4_launched("indexed float draft head");
+}
+#endif
+
 size_t q4_draft_head_bytes(int n_in, int64_t n_rows) {
     if (n_in <= 0 || (n_in % 32) != 0 || n_rows <= 0)
         throw std::invalid_argument("q4_draft_head_bytes: n_in must be a positive multiple of 32 and n_rows > 0");

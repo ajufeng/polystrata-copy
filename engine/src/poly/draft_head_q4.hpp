@@ -120,6 +120,18 @@ inline bool load_draft_vocab_file(const std::string& path, int64_t n_vocab, std:
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
+#if !defined(STRATA_USE_HIP)
+inline bool q4_draft_head_indexed_supported(uint32_t type) {
+    return type == 0 || type == 1 || type == 30 || type == 8 || type == 12 || type == 13 || type == 14;
+}
+
+// xq is the Q8_1 activation from the MTP mixer. Float formats use x directly.
+void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                const void* xq, float* y, int width, int count, int cols, void* stream);
+void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                 float* y, int width, int count, int cols, void* stream);
+#endif
+
 /// Bytes required for planar Q4_0 draft head of `n_rows` rows of `n_in` elements (`n_in % 32 == 0`).
 size_t q4_draft_head_bytes(int n_in, int64_t n_rows);
 

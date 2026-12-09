@@ -768,6 +768,13 @@ void Qwen4::load_drafter() {
                          "target output.weight untouched)\n",
                          mtp_head_rows_, n_vocab_, mtp_dvocab_ ? ", curated vocab" : "",
                          (double) q4_bytes / 1048576.0, (double) ((size_t) n_rows * orig_row_bytes) / 1048576.0);
+#if !defined(STRATA_USE_HIP)
+        } else if (q4_draft_head_indexed_supported(output_.type)) {
+            mtp_head_rows_ = (int)n_rows;
+            std::fprintf(stderr, "strata-poly: qwen4: MTP curated draft vocab (%d/%d rows, zero-copy indexed, "
+                                 "%.2f MiB index; target output.weight untouched)\n",
+                         mtp_head_rows_, n_vocab_, n_rows * sizeof(int32_t) / 1048576.0);
+#endif
         } else {
             if (output_.type != kTypeF32 && output_.type != kTypeBF16 &&
                 !kernels::native_mmvq_supported((int) output_.type))
@@ -4518,6 +4525,23 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     ahead_pos_ = -1;
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+void Qwen4::curated_head(float* logits, int rows) {
+#if !defined(STRATA_USE_HIP)
+    if (!mtp_head_sub_) {
+        q4_draft_head_indexed_gemv(output_.p, output_.type, mtp_dvocab_, xn_, xq_, logits, n_embd_,
+                                   mtp_head_rows_, rows, st_);
+        if (output_.scale != 1.0f) axpy(logits, output_.scale, logits, rows * mtp_head_rows_, false, st_);
+        return;
+    }
+#endif
+    Dev head = output_;
+    head.p = mtp_head_sub_;
+    head.n_out = mtp_head_rows_;
+    lin(head, xn_, logits, rows, xq_);
+}
+#endif
+
 void Qwen4::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
@@ -4586,11 +4610,8 @@ void Qwen4::draft_step(int32_t token, int i) {
         finish_logits(logits_, 1);
         return;
     }
-    if (mtp_head_sub_) {
-        Dev head = output_;
-        head.p = mtp_head_sub_;
-        head.n_out = mtp_head_rows_;
-        lin(head, xn_, logits_, 1, xq_);
+    if (mtp_dvocab_) {
+        curated_head(logits_, 1);
         finish_logits(logits_, 1);
         return;
     }
@@ -4711,11 +4732,8 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
             }
             continue;
         }
-        if (mtp_head_sub_) {
-            Dev head = output_;
-            head.p = mtp_head_sub_;
-            head.n_out = mtp_head_rows_;
-            lin(head, xn_, wlogits_, m, xq_);
+        if (mtp_dvocab_) {
+            curated_head(wlogits_, m);
             finish_logits(wlogits_, m);
             for (int r = 0; r < m; ++r) {
                 float* lg = wlogits_ + (size_t) r * (size_t) mtp_head_rows_;

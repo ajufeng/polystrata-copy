@@ -31,6 +31,7 @@
 namespace strata::poly {
 
 class Qwen4 final : public Engine {
+    friend struct DraftHeadTestAccess;
 public:
     ~Qwen4() override;
     size_t card_row_bytes() const override;
@@ -50,6 +51,9 @@ protected:
     void begin_pass() override;
     void check_draft_block() override;
     void load_drafter() override;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    void curated_head(float* logits, int rows);
+#endif
     void load_block_drafter() override;
     bool own_blocks() const override { return df2_ != nullptr; }
     int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
@@ -431,8 +435,8 @@ private:
     int32_t* mtp_dvocab_ = nullptr;  ///< device token-id remap table for curated MTP draft vocab
     void* mtp_head_q4_ = nullptr;    ///< planar Q4_0 copy of MTP draft head
     void* mtp_head_q4_act_ = nullptr;///< planar Q8_0 activation scratch for MTP Q4_0 draft head
-    void* mtp_head_sub_ = nullptr;   ///< gathered subset rows of output_ for curated MTP draft vocab (non-Q4)
-    int mtp_head_rows_ = 0;          ///< active row count of mtp_head_q4_ / mtp_head_sub_
+    void* mtp_head_sub_ = nullptr;   ///< gathered fallback for formats/backends without indexed row reads
+    int mtp_head_rows_ = 0;          ///< active row count for the optional draft head
     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
     std::vector<int64_t> ple_idx_;
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]

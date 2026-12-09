@@ -12,6 +12,7 @@
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "fattn.hpp"
+#include "qwen4.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "sampler.hpp"
@@ -34,6 +35,14 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace strata::poly {
+struct DraftHeadTestAccess {
+    static bool indexed(const Qwen4& engine) {
+        return engine.mtp_dvocab_ && !engine.mtp_head_sub_ && !engine.mtp_head_q4_;
+    }
+};
+}
 
 namespace {
 
@@ -1969,6 +1978,10 @@ int main() {
             Options o = base_q4_opts();
             o.draft_vocab_file = vocab_cur.string();
             auto eng = Engine::open(o);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            expect(DraftHeadTestAccess::indexed(static_cast<const Qwen4&>(*eng)),
+                   "CUDA curated MTP allocates only the vocabulary index");
+#endif
             const int32_t toks[2] = {1, 2};
             eng->eval(toks, 2, true);
             const bool exact = std::memcmp(eng->logits(), base_logits.data(), base_logits.size() * sizeof(float)) == 0;
