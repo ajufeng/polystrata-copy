@@ -38,6 +38,13 @@ GPU_NV = {"index": 0, "name": "RTX 4090", "vram_gb": 24.0, "arch": 89, "driver":
 GPU_AMD = {"index": 0, "name": "Radeon RX 9070 XT", "vram_gb": 16.0, "arch": "gfx1201", "archs": ["gfx1201"], "count": 1}
 
 
+def stage_shipped_profile(root: Path):
+    data = root / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    name = setup.QWEN4_FAMILIES["qwen4"]["profile"]
+    (data / name).write_bytes((ROOT / "data" / name).read_bytes())
+
+
 def quiet(fn, *args, **kw):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -295,6 +302,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
 
     def _run_install(self, t: Path, a: argparse.Namespace | None, *, gpu=None, hip: bool = False, verify=None):
         gpu = gpu or GPU_NV
+        stage_shipped_profile(t)
         eng = t / setup.ENGINE_POLY_DIR
         eng.mkdir(parents=True, exist_ok=True)
         (eng / setup.POLY_EXE).write_text("strata-poly", encoding="utf-8")
@@ -393,6 +401,19 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["vision"]["mmproj"], str(projector))
             self.assertFalse(any(dst.name == projector.name for _, dst in downloads))
+
+    def test_new_pack_gets_shipped_profile_and_rerun_keeps_learned_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = self._base_args(root)
+            self._run_install(root, args)
+            config = json.loads((root / "strata-qwen4-ud-q4_k_xl.json").read_text())
+            profile = Path(config["args"][config["args"].index("--expert-profile") + 1])
+            shipped = ROOT / "data" / "expert-profile-qwen4.txt"
+            self.assertEqual(profile.read_bytes(), shipped.read_bytes())
+            profile.write_text("0 1 42\n")
+            self._run_install(root, args)
+            self.assertEqual(profile.read_text(), "0 1 42\n")
 
     def test_install_qwen4_uses_strata_poly_tokenizer_and_no_iq_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -713,7 +734,9 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
 
         # Install on Metal with embedded MTP on by default, --mtp off -> --no-draft, and shard-2 PLE hardlink reuse
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "engine"
+            root.mkdir()
+            stage_shipped_profile(root.parent / "terminal")
             models_dir = root / "models"
             other_dir = models_dir / "qwen4-UD-IQ2_XS"
             other_dir.mkdir(parents=True)
@@ -896,6 +919,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
     def test_qwen4_multi_gpu_warns_when_any_card_is_below_sm80(self):
         with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
+            stage_shipped_profile(t)
             c0 = dict(self.GPU_SM86, index=0, count=2)
             c1 = dict(self.GPU_SM75, index=1, count=2)
             a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv="nvfp4")

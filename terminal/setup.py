@@ -946,8 +946,7 @@ FAMILIES = {
                 "hf": hf("unsloth/Inkling-2-Mini-GGUF") + "Mainline_Support/", "file": "Inkling-2-Mini-{q}.gguf",
                 "remote_suffix": "_file", "shards": 1,
                 "tag": "inkling-", "name": "inkling-2-mini", "engine": "poly", "vision": True, "experimental": True,
-                # the expert counts a new install starts from (docs/models/inkling.md): 31,900 tokens of this repository's
-                # prose, code, other languages and data read, 96 more written after each, on the Q4_K_XL file
+                # Initial expert counts blend Linger and generic traffic (docs/models/inkling.md).
                 "profile": "expert-profile-inkling-mini.txt",
                 # --custom-gguf takes a file of another quantization (IQ4_NL, Q4_K_M, ...) as a size of its own
                 "custom_sizes": True,
@@ -1474,6 +1473,7 @@ QWEN4_FAMILIES = {
         "arch": "qwen4exp",
         "tag": "qwen4-",
         "name": "qwen4-35b-a3b",
+        "profile": "expert-profile-qwen4.txt",
         "about": "35B mixture-of-experts (3B active, 256 experts top-8, 40 layers + PLE n-gram table) on the "
                  "strata-poly engine; fits 16-48 GB PCs with compact thinking and tool calling",
         "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen4-35B-A3B",
@@ -8919,6 +8919,15 @@ def calibration_targets(have: list, model: str | None, family: str | None) -> li
     return out
 
 
+def prepare_expert_profile(pack: Path, shipped: str | None) -> Path:
+    """Seed a new pack once. The engine updates its own copy as it routes."""
+    profile = pack / "expert-profile.txt"
+    if shipped and not profile.exists():
+        pack.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "data" / shipped, profile)
+    return profile
+
+
 def find_in(roots: list, rel: str):
     """The first of roots/rel that exists."""
     for r in roots:
@@ -11614,11 +11623,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         verify_sha256(tpl, size, sha)
     # The engine counts which experts are used and writes the counts back when it stops, so its profile is a file of
     # this install's own: it starts as the counts the repository ships, or with none where it ships none.
-    profile = pack / "expert-profile.txt"
-    shipped = d.get("profile", fam.get("profile"))
-    if shipped and not profile.exists():
-        pack.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / "data" / shipped, profile)
+    profile = prepare_expert_profile(pack, d.get("profile", fam.get("profile")))
     # GLM's draft block is the model's, one for every size.  A size whose file leaves it out gets it here: the block
     # alone is downloaded, not the file it comes from.
     draft = None
@@ -13299,7 +13304,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     if not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(shards[0]), "--out", str(pack)],
             env=dict(os.environ, **gguf_py_env()))
-    profile = pack / "expert-profile.txt"
+    profile = prepare_expert_profile(pack, fam.get("profile"))
     ok(f"model prepared: {pack}")
 
     step(7, "writing the start script")

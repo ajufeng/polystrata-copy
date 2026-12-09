@@ -441,10 +441,10 @@ On a card that holds only part of the experts, the engine fills the expert cache
 used most (`--expert-profile`, a file of `layer expert count` lines that the engine adds to as it routes). Setup copies a
 profile into the pack the first time it prepares one, and for Inkling 2 Mini there was none, so a new install began
 with a cache chosen by no counts and learned its profile from the first answers. `terminal/data/expert-profile-inkling-mini.txt`
-is now that first profile.
+now supplies that first profile. Its counts blend 65% Linger training traffic and 35% generic traffic.
 
-It was made on the Q4_K_XL file: 29 windows of 1,100 tokens, each read as a prompt with 96 tokens then written, from this
-repository's own files, of different kinds: its English documentation (8 windows), CUDA and C++ sources (8), Python (4), the
+The measurements below used the original generic profile. The Q4_K_XL model read 29 windows of 1,100 tokens and wrote
+96 tokens after each. The windows covered English documentation (8 windows), CUDA and C++ sources (8), Python (4), the
 README in seven other languages (6) and JSON data (3), 13.3 million picks in all. The files the measurements below read
 are not among them: `docs/models/inkling.md`, `terminal/strata_control/`, the web pages of `terminal/` and the C++ of the
 engine's `poly` directory.
