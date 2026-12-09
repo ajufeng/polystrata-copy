@@ -322,7 +322,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_CLUSTER` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_QUANT_IQ4XS_X4_V2` | on / off | NVIDIA and AMD | [TEST_REQUESTS.md](TEST_REQUESTS.md) |
-| `STRATA_QWEN4_DRAFT_HEAD2` | on / off | NVIDIA and AMD | [README.md](bench-results/2026-12-07-community-qwen4-iq2-s-gfx1102/README.md), [qwen4.md](models/qwen4.md) |
+| `STRATA_QWEN4_DRAFT_HEAD2` | on / off | NVIDIA and AMD | [README.md](bench-results/2026-12-07-community-qwen4-iq2-s-gfx1102/README.md), [README.md](bench-results/2026-12-08-community-qwen4-iq2-s-censorbench-qa/README.md), [qwen4.md](models/qwen4.md) |
 | `STRATA_QWEN4_DRAFT_HEAD_Q4` | on / off | NVIDIA and AMD | [qwen4.md](models/qwen4.md) |
 | `STRATA_QWEN4_DRAFT_VOCAB_FILE` | on / off | NVIDIA and AMD | [qwen4.md](models/qwen4.md) |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
@@ -391,7 +391,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_VHEAD_BITPLANE` | number | NVIDIA and AMD | - |
 | `STRATA_VOLTA_FOREVER` | text | NVIDIA and AMD | - |
 | `STRATA_VRAM_FREE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
-| `STRATA_VRAM_POOL_PHYSICAL` | on / off | NVIDIA and AMD | - |
+| `STRATA_VRAM_PHYSICAL` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_VRAM_POOL_PHYSICAL` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_WATCHDOG_S` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | number | AMD | [AMD_HIP.md](AMD_HIP.md) |

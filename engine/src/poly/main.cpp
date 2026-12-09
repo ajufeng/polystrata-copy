@@ -2802,10 +2802,11 @@ void usage() {
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
                  "                         and shrinks, in 2 MiB pieces; nothing is given back to the card (needs VMM)\n"
-                 "  --vram-pool-physical   opt-in, with --vram-pool: size the pool and runtime pressure guard from\n"
-                 "                         physical free VRAM (cudaMemGetInfo) rather than the Windows DXGI budget\n"
-                 "                         (also STRATA_VRAM_POOL_PHYSICAL=1); meant for dedicated GPUs that drive no\n"
-                 "                         display (default off)\n"
+                 "  --vram-physical        opt-in: size the expert cache (and --vram-pool) and the runtime pressure\n"
+                 "                         guard from the card's physical free VRAM (NVML on Windows NVIDIA) rather\n"
+                 "                         than the Windows DXGI budget, which keeps about 1 GB of an 8 GB card unused\n"
+                 "                         (also STRATA_VRAM_PHYSICAL=1; --vram-pool-physical is the same); only for a\n"
+                 "                         GPU that drives no display (default off)\n"
                  "  --layer-split S        the model's layers across the CUDA devices this process sees, in their\n"
                  "                         order: S is auto (by each card's free VRAM) or the first layer of each\n"
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
@@ -3145,7 +3146,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--vram-pool") o.vram_pool = true;
-        else if (a == "--vram-pool-physical") o.vram_pool_physical = true;
+        else if (a == "--vram-physical" || a == "--vram-pool-physical") o.vram_physical = true;
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--pinned-session") pinned = val();
         else if (a == "--pin-dir") pin_dir = val();

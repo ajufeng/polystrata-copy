@@ -16,6 +16,7 @@
 #include "qwen4_gr_fused.hpp"
 #endif
 #include "runtime.hpp"
+#include "vram_physical.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
@@ -1070,6 +1071,7 @@ void Qwen4::prepare_lm_head() {
         (void) cudaGetLastError();
         return;
     }
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     constexpr size_t kGuardBytes = size_t(512) << 20;
     if (free_b < est + kGuardBytes) {
         std::fprintf(stderr,
@@ -1451,6 +1453,7 @@ void Qwen4::load_block_drafter() {
     if (opt_.window > kSnapPlaces + 1) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
             if (free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
         } else {

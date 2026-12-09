@@ -4,6 +4,7 @@
 //  - BF16 Tensor Core cuBLAS GEMM for large dense prefill projections (STRATA_POLY_DENSE_TC)
 #include "dense_tc.hpp"
 #include "prefill_q8_gemm.hpp"
+#include "vram_physical.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -487,7 +488,8 @@ bool DenseTc::ensure_x(size_t bytes, void* stream) noexcept {
         x_bytes_ = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {   // --vram-physical: the card's own
         (void) cudaGetLastError();
         return false;
     }
@@ -510,7 +512,8 @@ bool DenseTc::ensure_w(size_t bytes, void* stream) noexcept {
         w_bytes_ = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {   // --vram-physical: the card's own
         (void) cudaGetLastError();
         return false;
     }

@@ -260,6 +260,53 @@ Every object has `"schema_version": 1` and an `"event"`:
 
 New fields may be added to an event; a reader should ignore fields it does not know.
 
+### All of the card's VRAM on a card without a display (`--vram-physical`)
+
+On Windows the system gives each program a budget of graphics memory, and the free figure CUDA reports is what is left
+of that budget, not what the card has. On a laptop whose screen runs on the processor's graphics, the NVIDIA card
+drives no display, yet the budget still leaves part of it unused: on an RTX 4060 Laptop 8 GB the budget was 7,188 of
+8,188 MiB, and the engine filled the card to about 7.1 GB where llama.cpp reached about 7.7 GB
+([#579](https://github.com/simplexai-labs/PolyStrata/issues/579)). A 6 GB RTX 4050 Laptop showed that the memory past
+the budget is real VRAM: written at full speed (160 to 190 GB/s) for two minutes, and none of it moved to system RAM.
+
+`--vram-physical` (strata-poly, Windows, NVIDIA; `STRATA_VRAM_PHYSICAL=1`) reads the card's own free VRAM from the
+NVIDIA driver (NVML, the figure `nvidia-smi` shows) and sizes the expert cache from it, with `--kv-whole` or with
+`--vram-pool`. The runtime check that gives experts back when VRAM runs short reads the same figure, so the cache is
+not shrunk back to the budget later. `--vram-reserve-mib` (256 MiB at least) stays free on the card, as without the
+switch. `--vram-pool-physical` and `STRATA_VRAM_POOL_PHYSICAL=1`, the earlier names, do the same.
+
+Measured on that RTX 4060 Laptop 8 GB (display on the processor's graphics) with Qwen4-35B-A3B UD-IQ4_XS, 128K context,
+q8_0 attention cache, `--vram-reserve-mib 256`, a 3,618-token prompt and 150 tokens written:
+
+| | Without | With `--vram-physical` |
+|---|---|---|
+| `--kv-whole`: experts in VRAM | 1,278 (2.0 GiB) | 1,612 (2.6 GiB) |
+| `--kv-whole`: most VRAM used (`nvidia-smi`) | 7,127 MiB | 7,773 MiB |
+| `--vram-pool`: experts in VRAM | 2,262 (3.6 GiB) | 2,733 (4.3 GiB) |
+| `--vram-pool`: most VRAM used (`nvidia-smi`) | 6,989 MiB | 7,755 to 7,763 MiB |
+| `--vram-pool`: prompt read, three runs | 613, 641, 674 tokens/s | 658, 672, 670 tokens/s |
+| `--vram-pool`: writing, three runs | 47.8, 48.3, 46.1 tokens/s | 48.1, 50.3, 49.8 tokens/s |
+
+Writing speed moves from run to run with how many guessed tokens come out right, so read it as no slower, not as a
+fixed gain.
+
+With `--vram-pool`, Windows would not map the last 186 MiB of the VRAM the engine had set aside at the start, once
+the engine was past its budget. The card had that memory: the same amount set aside again at that moment was
+written at full speed (241 GB/s). So the engine sets those pieces aside again, once, and says so in the log:
+
+```
+strata-poly: --vram-physical: Windows would not map 186 MiB of the pool's handles for the expert cache; 186 MiB made again
+```
+
+Use it only on a card that drives no display. A card with a screen on it needs the budget: past it, Windows moves
+memory to system RAM and the answers slow down. If NVML does not answer, the engine says so and keeps CUDA's figure.
+On an AMD card under Windows the switch ignores the budget as before, but the free figure stays the driver's own.
+The start log says which figures it read:
+
+```
+strata-poly: --vram-physical: the card's free VRAM is read from NVML: ... of 8188 MiB free now (CUDA's figure, capped by the Windows budget: ... MiB)
+```
+
 ## Memory modes
 
 ### KV cache

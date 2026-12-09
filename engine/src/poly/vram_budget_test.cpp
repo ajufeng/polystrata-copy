@@ -1,4 +1,5 @@
 #include "strata/poly/vram_budget.hpp"
+#include "vram_physical.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -442,6 +443,72 @@ void test_wddm_vpool_kv_growth_no_dxgi_double_count() {
     CHECK(d_short.shrink_target_bytes == 1 * MiB);   // 6620 + 256 + 256 - 7131 = 1 MiB
 }
 
+// Issue #579: --vram-pool-physical changed nothing because, under WDDM, cudaMemGetInfo's free figure is capped by the
+// DXGI budget too (dxgi_used + cuda_free == 7188 MiB in every log line).  On that RTX 4060 Laptop 8 GB with 3260 MiB
+// used, CUDA reads 7188 - 3260 = 3928 MiB free while the card (NVML) has 8188 - 3260 = 4928 MiB.
+void test_vram_physical_sizing_free_579() {
+    // the switch off (default): sizing_free_bytes() returns CUDA's figure untouched, whatever a reader would say
+    CHECK(!vram_physical_on());
+    CHECK(sizing_free_bytes(3928 * MiB) == 3928 * MiB);
+    CHECK(pick_sizing_free(false, true, 4928 * MiB, 3928 * MiB) == 3928 * MiB);
+    // on, and the card answered: its figure; on, but it did not answer: CUDA's
+    CHECK(pick_sizing_free(true, true, 4928 * MiB, 3928 * MiB) == 4928 * MiB);
+    CHECK(pick_sizing_free(true, false, 0, 3928 * MiB) == 3928 * MiB);
+
+    static bool answer = true;
+    vram_physical_reader().store(+[](size_t& f) {
+        f = (size_t) (4928 * MiB);
+        return answer;
+    });
+    CHECK(vram_physical_on());
+    CHECK(sizing_free_bytes(3928 * MiB) == 4928 * MiB);
+    answer = false;
+    CHECK(sizing_free_bytes(3928 * MiB) == 3928 * MiB);
+    vram_physical_reader().store(nullptr);
+    CHECK(!vram_physical_on());
+
+    // The pool's claim with DXGI ignored, fed CUDA's capped figure (the #579 bug) and the card's (the fix).
+    auto claim = [](uint64_t free_now) {
+        uint64_t pool = 0;
+        for (int i = 0; i < 128; ++i) {
+            VpoolClaimStepInput in{};
+            in.ignore_dxgi_budget = true;
+            in.dxgi_valid = true;
+            in.dxgi_budget_bytes = 7188 * MiB;
+            in.dxgi_usage_bytes = 3260 * MiB + pool;
+            in.cuda_free_bytes = free_now - pool;
+            in.margin_bytes = 256 * MiB;
+            in.page_bytes = 2 * MiB;
+            in.step_bytes = 256 * MiB;
+            in.current_pool_bytes = pool;
+            in.limit_bytes = 19374 * MiB;
+            const uint64_t room = compute_vpool_claim_step(in) / (2 * MiB) * (2 * MiB);
+            if (room == 0) break;
+            pool += room;
+        }
+        return pool;
+    };
+    CHECK(claim(3928 * MiB) == 3672 * MiB);   // the #579 log: the same 3672 MiB as under the budget
+    CHECK(claim(4928 * MiB) == 4672 * MiB);   // the card's figure: +1000 MiB, 256 MiB still kept free
+
+    // The runtime guard once the cache sits past the budget: CUDA's figure reads ~0 there and would shrink it back;
+    // the card's figure (300 MiB really free) holds.
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 128 * MiB;
+    cfg.grow_reserve_bytes = 256 * MiB;
+    cfg.wddm_floor_bytes = 128 * MiB;
+    cfg.ignore_dxgi_budget = true;
+    VramBudgetSnapshot past{};
+    past.dxgi_valid = true;
+    past.dxgi_budget_bytes = 7188 * MiB;
+    past.dxgi_usage_bytes = 7888 * MiB;
+    past.cuda_free_bytes = 0;   // CUDA's figure past the budget
+    CHECK(evaluate_vram_budget(cfg, past).action == VramPressureAction::ShrinkAndFree);
+    past.cuda_free_bytes = 300 * MiB;   // the card's
+    CHECK(evaluate_vram_budget(cfg, past).action == VramPressureAction::Hold);
+}
+
 }  // namespace
 
 int main() {
@@ -455,6 +522,7 @@ int main() {
     test_vpool_claim_step_dxgi_vs_physical();
     test_evaluate_vram_budget_ignore_dxgi_physical_mode();
     test_wddm_vpool_kv_growth_no_dxgi_double_count();
+    test_vram_physical_sizing_free_579();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

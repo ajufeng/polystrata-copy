@@ -2,6 +2,7 @@
 #include "gemma4.hpp"
 
 #include "runtime.hpp"
+#include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -396,6 +397,7 @@ void Gemma4::twin_cover(size_t halves) {
     const size_t more = (halves - twin_mapped_) * sizeof(uint16_t);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (pool_on_) {   // --vram-pool: the pool is the VRAM there is to give, and both twins' maps come out of it
         free_b = vpool_bytes();

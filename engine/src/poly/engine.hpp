@@ -95,9 +95,10 @@ struct Options {
     bool vram_pool = false;       ///< one pool of VRAM claimed at load, kept for the whole run: the expert cache and the
                                   ///< attention caches trade pieces of it and nothing is given back to the card; the
                                   ///< reserve above is then the margin left outside it (needs VMM)
-    bool vram_pool_physical = false; ///< opt-in (--vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1): size --vram-pool
-                                     ///< and its runtime guard from physical free VRAM (cudaMemGetInfo) rather than
-                                     ///< the Windows OS DXGI budget; meant for dedicated GPUs that drive no display
+    bool vram_physical = false;   ///< opt-in (--vram-physical / STRATA_VRAM_PHYSICAL=1, also the older
+                                  ///< --vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1): size the expert cache, the
+                                  ///< pool and the runtime guard from the card's physical free VRAM (NVML on Windows
+                                  ///< NVIDIA) and ignore the Windows OS DXGI budget; for GPUs that drive no display
     std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
     bool gpu_experts = true;
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
@@ -1515,7 +1516,8 @@ protected:
     bool vmm_ = false;           ///< it does; without that every cache is as large as it can get from the start
     bool pool_on_ = false;       ///< Options::vram_pool, with VMM
     bool pool_claimed_ = false;  ///< fill_expert_cache() has claimed the pool
-    bool pool_physical_ = false; ///< pool_on_ with opt-in physical VRAM sizing (ignores Windows DXGI budget)
+    bool vpool_renewed_ = false; ///< --vram-physical: the pool's unmappable handles were made again once (vmm_map())
+    bool vram_physical_ = false; ///< --vram-physical: ignore the Windows DXGI budget; sizing reads NVML where it answers
     size_t pg_ = 0;              ///< the pool's handle size
     size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
     std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped

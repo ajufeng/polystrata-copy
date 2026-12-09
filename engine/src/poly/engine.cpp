@@ -5,6 +5,7 @@
 #include "device_pick.hpp"
 #include "stage_copy.hpp"
 #include "win_direct_io.hpp"
+#include "vram_physical.hpp"
 
 #include "deepseek4.hpp"
 #include "gemma4.hpp"
@@ -107,6 +108,62 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 
 namespace strata::poly {
 namespace {
+
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#define STRATA_POLY_VRAM_NVML 1
+// --vram-physical (vram_physical.hpp): the whole card's free and total VRAM for CUDA device `device`, from NVML
+// (nvml.dll, installed with every NVIDIA driver, loaded from the system directory only, at first use).  nvidia-smi
+// reads the same figures.  False when NVML cannot answer.  The same calls as the Strata project's
+// STRATA_VRAM_FREE=device (src/core/expert_cache.cpp), which is not shared with this engine.
+bool nvml_card_memory(int device, size_t& free_b, size_t& total_b) {
+    struct Memory { unsigned long long total, free, used; };   // nvmlMemory_t
+    typedef int (*InitFn)(void);
+    typedef int (*ByBusFn)(const char*, void**);
+    typedef int (*MemFn)(void*, Memory*);
+    struct Lib {
+        ByBusFn by_bus = nullptr;
+        MemFn mem = nullptr;
+        Lib() {
+            HMODULE h = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (h == nullptr) return;
+            const auto init = (InitFn) (void*) GetProcAddress(h, "nvmlInit_v2");
+            const auto bus = (ByBusFn) (void*) GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2");
+            const auto m = (MemFn) (void*) GetProcAddress(h, "nvmlDeviceGetMemoryInfo");
+            if (init == nullptr || bus == nullptr || m == nullptr || init() != 0) return;
+            by_bus = bus;
+            mem = m;
+        }
+    };
+    static const Lib lib;
+    if (lib.mem == nullptr) return false;
+    int domain = 0, bus_id = 0, dev_id = 0;
+    if (cudaDeviceGetAttribute(&domain, cudaDevAttrPciDomainId, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bus_id, cudaDevAttrPciBusId, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&dev_id, cudaDevAttrPciDeviceId, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    char bus[32];
+    std::snprintf(bus, sizeof bus, "%08X:%02X:%02X.0", (unsigned) domain, (unsigned) bus_id, (unsigned) dev_id);
+    void* handle = nullptr;
+    Memory m{};
+    if (lib.by_bus(bus, &handle) != 0 || lib.mem(handle, &m) != 0) return false;
+    free_b = (size_t) m.free;
+    total_b = (size_t) m.total;
+    return true;
+}
+
+// The reader --vram-physical installs (vram_physical.hpp): the current device's free VRAM from NVML.
+bool nvml_current_free(size_t& free_b) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    size_t total_b = 0;
+    return nvml_card_memory(dev, free_b, total_b);
+}
+#endif
 
 // pdl_scope() for a whole pass's recording: CUDA's and HIP's (verify_kernels.cu); the Metal build has no PDL launches
 // and does not build that file, so there it is a flag nothing reads
@@ -1059,6 +1116,7 @@ std::vector<int> layer_starts(const std::string& split, const Shards& file, int 
         size_t free_b = 0, total_b = 0;
         ck(cudaSetDevice(device_at(d, devices)), "cudaSetDevice");
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
         room[(size_t) d] = std::max((double) free_b - kBeside - (d == cards - 1 ? head : 0.0), double(1ull << 28));
         all_room += room[(size_t) d];
         if (d < 2) two[d] = SplitCard{std::max((double) free_b - kBeside, 0.0), card_gbs(d)};
@@ -1662,7 +1720,7 @@ void Engine::vpool_claim(size_t bytes) {
 // sizes the pool from the card's free VRAM.
 bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed) {
     claimed = 0;
-    const bool use_dxgi = !pool_physical_;
+    const bool use_dxgi = !vram_physical_;
     uint8_t local_luid[8] = {};
     const void* luid_ptr = nullptr;
     if (use_dxgi) {
@@ -1695,8 +1753,9 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
             (void) cudaGetLastError();
             break;
         }
+        cuda_free_b = sizing_free_bytes(cuda_free_b);   // --vram-physical: the card's own free VRAM (NVML)
         VpoolClaimStepInput in{};
-        in.ignore_dxgi_budget = pool_physical_;
+        in.ignore_dxgi_budget = vram_physical_;
         in.dxgi_valid = dxgi_ok;
         in.dxgi_budget_bytes = budget;
         in.dxgi_usage_bytes = usage;
@@ -1824,7 +1883,7 @@ VramBudgetConfig Engine::vram_budget_config() const {
     cfg.grow_reserve_bytes = (uint64_t) std::max(keep_mib, 0) << 20;
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
-    cfg.ignore_dxgi_budget = pool_physical_;
+    cfg.ignore_dxgi_budget = vram_physical_;
 #ifdef _WIN32
     cfg.wddm_active = true;
     // DXGI CurrentBudget already accounts for WDDM OS/DWM overhead; scale the WDDM shrink floor to
@@ -1851,6 +1910,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
     VramBudgetSnapshot snap{};
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     snap.cuda_free_bytes = free_b;
     snap.vpool_bytes = vpool_bytes();
     snap.kv_step_bytes = cur_kv_step;
@@ -2145,6 +2205,31 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
             m.pieces.pop_back();
             m.mapped -= n;
             (void) cudaGetLastError();   // HIP's failed SetAccess leaves a sticky error: do not let it escape with the throw
+            if (pool_on_ && pool_claimed_ && vram_physical_ && !vpool_.empty()) {
+                // --vram-physical (#579): Windows would not put this handle's VRAM in reach.  On the RTX 4060 Laptop the
+                // claim created 4,448 MiB of handles while the process was under its DXGI budget (usage 3,250 of
+                // 7,188 MiB), and once the expert cache had mapped 4,264 MiB (usage 7,512) every handle left failed
+                // so (out of memory, 2), again after 500 ms.  The card had the VRAM: handles created then, as many as
+                // were left (184 MiB), mapped and were written at 241 GB/s, and NVML's free figure fell from 443 to
+                // 259 MiB; 600 MiB more were written at 27 GB/s (past the card, in system RAM).  So the handles left
+                // are made again, once: as many as the claim sized under the card's free VRAM, no more.  Kept unmapped,
+                // vpool_bytes() counted them, and a read's staging buffer cut too few experts for its map and read
+                // long prompts through the narrow buffer, 18% slower.
+                const size_t dead = vpool_bytes();
+                size_t gave = 0;
+                vpool_release(dead, &gave);
+                if (!vpool_renewed_) {
+                    vpool_renewed_ = true;
+                    vpool_claim(gave);
+                    std::fprintf(stderr, "strata-poly: --vram-physical: Windows would not map %zu MiB of the pool's "
+                                         "handles for %s; %zu MiB made again\n",
+                                 gave >> 20, what, vpool_bytes() >> 20);
+                    continue;   // this piece again, from a handle made now
+                }
+                std::fprintf(stderr, "strata-poly: --vram-physical: Windows gave no more VRAM for %s; %zu MiB of the "
+                                     "pool's unmapped handles given back\n",
+                             what, gave >> 20);
+            }
             throw std::runtime_error("no VRAM for " + std::string(what) + " (" + std::to_string(n >> 20) +
                                      " MiB more)");
         }
@@ -4080,6 +4165,7 @@ int64_t Engine::vram_free_mib() const {
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     const int64_t mib = (int64_t) (free_b >> 20);
     return next_ ? std::min(mib, next_->vram_free_mib()) : mib;
 }
@@ -4175,8 +4261,8 @@ void Engine::fill_expert_cache() {
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // On Windows WDDM, clamp free_b to DXGI CurrentBudget - CurrentUsage even without --vram-pool so 8 GB cards
-    // never overshoot the WDDM budget into shared system RAM (unless --vram-pool-physical or STRATA_GPU_EXPERTS).
-    if (post_cache_budget_ && !pool_physical_ && expert_cap_ < 0 && luid_valid_) {
+    // never overshoot the WDDM budget into shared system RAM (unless --vram-physical or STRATA_GPU_EXPERTS).
+    if (post_cache_budget_ && !vram_physical_ && expert_cap_ < 0 && luid_valid_) {
         uint64_t dxgi_b = 0, dxgi_u = 0;
         std::string why;
         if (strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why) && dxgi_b > 0) {
@@ -4192,6 +4278,7 @@ void Engine::fill_expert_cache() {
         }
     }
 #endif
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     // (not what the architecture reads from its file with no page cache, direct_file_bytes(): it takes no RAM)
     const size_t all_files = gg_->bytes() + (dg_ ? dg_->bytes() : 0) + extra_file_bytes();
     const size_t ram = ram_available(), files = all_files - std::min(all_files, direct_file_bytes());
@@ -4387,32 +4474,18 @@ void Engine::fill_expert_cache() {
         // budget's usage did not grow while the handles were created, and the pool took 13,204 MiB with 4,760 free:
         // the expert cache filled all of it, and every prompt past a few dozen words then failed with "no VRAM for
         // the prompt products' work memory".
+        // (--vram-physical: free_b is the card's own figure, and its warning was printed at load)
         const size_t cap = std::min(free_b > reserve ? free_b - reserve : (size_t) 0, limit);
-#ifdef _WIN32
-        if (pool_physical_) {
-            uint64_t dxgi_b = 0, dxgi_u = 0;
-            std::string why;
-            std::string dxgi_note;
-            if (luid_valid_ && strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why)) {
-                dxgi_note = " (" + std::to_string(dxgi_b >> 20) + " MiB)";
-            }
-            std::fprintf(stderr,
-                         "strata-poly: WARNING: --vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1 ignores the Windows "
-                         "DXGI budget%s; use only on a dedicated GPU with no display attached (exceeding DXGI budget "
-                         "on a display-driving GPU can cause WDDM spillover to system RAM)\n",
-                         dxgi_note.c_str());
-        }
-#endif
         size_t by_budget = 0;
         const bool handled = vpool_claim_to_budget(reserve, cap, by_budget);
         if (!handled) vpool_claim(cap);
-        const bool under_os_budget = handled && !pool_physical_;
+        const bool under_os_budget = handled && !vram_physical_;
         pool_claimed_ = vpool_bytes() > 0;   // a card with nothing to spare keeps the maps that create their handles
         std::fprintf(stderr, "strata-poly: VRAM pool: %zu MiB claimed for the run (the card had %zu MiB free; margin left "
                              "outside it %d MiB, %s; the most the model can use: %zu MiB)\n",
                      vpool_bytes() >> 20, free_b >> 20, reserve_mib_,
                      under_os_budget ? "under the OS's budget for this process"
-                                     : (pool_physical_ ? "of the card's physical free VRAM (OS DXGI budget ignored)"
+                                     : (vram_physical_ ? "of the card's physical free VRAM (OS DXGI budget ignored)"
                                                        : "of the card's free VRAM"),
                      limit >> 20);
         free_b = vpool_bytes();
@@ -5207,10 +5280,11 @@ bool Engine::mind_card_vram(bool allow_grow) {
     if (!vmm_) {   // a cache in one allocation is filled again
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
         const int64_t free = (int64_t) (free_b >> 20);   // this card's
         bool pressure = free < reserve_mib_ / 4;
 #ifdef _WIN32
-        if (!pressure && luid_valid_) {
+        if (!pressure && luid_valid_ && !vram_physical_) {   // --vram-physical: the budget is not the card's limit
             uint64_t budget = 0, usage = 0;
             std::string why;
             if (strata::platform::gpu_local_memory_budget(luid_, budget, usage, why)) {
@@ -5255,10 +5329,11 @@ bool Engine::mind_card_vram(bool allow_grow) {
         held_is_budget();
         if (released > 0 || need_arena > 0) {
             std::fprintf(stderr,
-                         "strata-poly: VRAM pressure guard: dxgi=%llu/%llu MiB cuda_free=%llu MiB -> "
+                         "strata-poly: VRAM pressure guard: dxgi=%llu/%llu MiB %s=%llu MiB -> "
                          "arena=%zu MiB vpool=%zu MiB released=%zu MiB\n",
                          (unsigned long long) (snap.dxgi_usage_bytes >> 20),
                          (unsigned long long) (snap.dxgi_budget_bytes >> 20),
+                         vram_physical_on() ? "card_free(nvml)" : "cuda_free",
                          (unsigned long long) (snap.cuda_free_bytes >> 20),
                          arena_.mapped >> 20, vpool_bytes() >> 20, released >> 20);
         }
@@ -5401,7 +5476,7 @@ void Engine::take_prompt(int need_rows) {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
 #ifdef _WIN32
-    if (!pool_on_ && !pool_physical_ && luid_valid_) {
+    if (!pool_on_ && !vram_physical_ && luid_valid_) {
         uint64_t dxgi_budget = 0, dxgi_usage = 0;
         std::string why;
         if (strata::platform::gpu_local_memory_budget(luid_, dxgi_budget, dxgi_usage, why)) {
@@ -5411,6 +5486,7 @@ void Engine::take_prompt(int need_rows) {
         }
     }
 #endif
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
@@ -5482,6 +5558,7 @@ void Engine::widen_stage(bool two_layers) {
     const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
@@ -6741,11 +6818,15 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
     else if (prefill_fast_enabled()) opt_.stage_next = true;
-    // STRATA_VRAM_POOL_PHYSICAL=1: --vram-pool-physical (opt-in; default off)
-    if (const char* v = std::getenv("STRATA_VRAM_POOL_PHYSICAL"); v && *v) {
-        opt_.vram_pool_physical = (v && v[0] == '1') || v[0] == 't' || v[0] == 'T' ||
-                                  v[0] == 'y' || v[0] == 'Y' ||
-                                  std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0;
+    // STRATA_VRAM_PHYSICAL=1: --vram-physical (opt-in; default off).  STRATA_VRAM_POOL_PHYSICAL=1, the older name, is
+    // the same; when both are set the new name decides.
+    {
+        const auto on_word = [](const char* v) {
+            return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y' ||
+                   std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0;
+        };
+        if (const char* v = std::getenv("STRATA_VRAM_POOL_PHYSICAL"); v && *v) opt_.vram_physical = on_word(v);
+        if (const char* v = std::getenv("STRATA_VRAM_PHYSICAL"); v && *v) opt_.vram_physical = on_word(v);
     }
 #if !defined(STRATA_GPU_METAL)
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
@@ -6988,10 +7069,37 @@ void Engine::load(const Options& o) {
     pool_on_ = opt_.vram_pool && vmm_ && opt_.kv_grow;
     if (opt_.vram_pool && !pool_on_)
         std::fprintf(stderr, "strata-poly: --vram-pool needs VMM and growing attention caches: off\n");
-    pool_physical_ = pool_on_ && opt_.vram_pool_physical;
-    if (opt_.vram_pool_physical && !pool_on_)
-        std::fprintf(stderr, "strata-poly: --vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL applies only with "
-                             "--vram-pool: ignored\n");
+    // --vram-physical (#579): the Windows DXGI budget is ignored (the pool's claim, the runtime guard, mind_vram()) and,
+    // on an NVIDIA card, every free figure that sizes VRAM is the card's own from NVML (sizing_free_bytes()): under
+    // WDDM cudaMemGetInfo's free is capped by the same budget.  With the pool or without it (--kv-whole).
+    vram_physical_ = opt_.vram_physical;
+    if (vram_physical_) {
+#if defined(_WIN32)
+        uint64_t dxgi_b = 0, dxgi_u = 0;
+        std::string why, dxgi_note;
+        if (luid_valid_ && strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why))
+            dxgi_note = " (" + std::to_string(dxgi_b >> 20) + " MiB)";
+        std::fprintf(stderr,
+                     "strata-poly: WARNING: --vram-physical / STRATA_VRAM_PHYSICAL=1 ignores the Windows DXGI budget%s; "
+                     "use only on a dedicated GPU with no display attached (exceeding the DXGI budget on a "
+                     "display-driving GPU can cause WDDM spillover to system RAM)\n",
+                     dxgi_note.c_str());
+#endif
+#if defined(STRATA_POLY_VRAM_NVML)
+        size_t nvml_free = 0, nvml_total = 0, cuda_free = 0, cuda_total = 0;
+        if (nvml_card_memory(device_, nvml_free, nvml_total)) {
+            vram_physical_reader().store(&nvml_current_free, std::memory_order_relaxed);
+            OnCard here(device_, split_);
+            if (cudaMemGetInfo(&cuda_free, &cuda_total) != cudaSuccess) (void) cudaGetLastError();
+            std::fprintf(stderr, "strata-poly: --vram-physical: the card's free VRAM is read from NVML: %zu of %zu MiB "
+                                 "free now (CUDA's figure, capped by the Windows budget: %zu MiB)\n",
+                         nvml_free >> 20, nvml_total >> 20, cuda_free >> 20);
+        } else {
+            std::fprintf(stderr, "strata-poly: --vram-physical: NVML did not answer (nvml.dll); free VRAM stays CUDA's "
+                                 "figure, which the Windows budget caps\n");
+        }
+#endif
+    }
     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
@@ -7178,6 +7286,7 @@ void Engine::load(const Options& o) {
     if (split_ && !exp_) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
         const int need = default_reserve_mib(total_b, ram_tight_);
         if (free_b <= (size_t(need) << 20))
             throw std::runtime_error("layers " + std::to_string(lo_) + " to " + std::to_string(hi_ - 1) + " leave " +
@@ -15895,6 +16004,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     const int64_t pos0 = pos_;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     const size_t room = (free_b > quarter ? free_b - quarter : 0) +
@@ -15990,6 +16100,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
