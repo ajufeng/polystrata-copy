@@ -24,7 +24,10 @@
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "dense_tc.hpp"
+#include "hc_fp8.hpp"
+#include "moe_mxfp8.hpp"
 #include "prefill_q8_gemm.hpp"
+#include "wide_mmvq.hpp"
 #endif
 #include "mmq.hpp"
 #include "qwen35.hpp"
@@ -3088,7 +3091,12 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
                    float (*fix)(float)) {
     Dev d = upload_as(t, name, n_in, n_out, want, fix);
     d.scale = global_scale(*t);
-    if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16) mats_.push_back(d);   // (the second pass's)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const bool is_custom_mat = (d.type == hc_fp8::kTypeHcFp8);
+#else
+    const bool is_custom_mat = false;
+#endif
+    if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16 && !is_custom_mat) mats_.push_back(d);   // (the second pass's)
     return d;
 }
 
@@ -3166,6 +3174,51 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
 #endif
         return d;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (want == kHcFp8) {
+        if (hc_fp8_on_ && !fix && (n_in % 32) == 0 && hc_fp8::source_type_eligible(t->type) &&
+            (t->type == kTypeF32 || type_converts(t->type))) {
+            const size_t out = hc_fp8::packed_bytes(n_out, n_in);
+            const Dev d{dense_ ? dense_ + dense_at_ : nullptr, hc_fp8::kTypeHcFp8, (int) n_in, (int) n_out};
+            dense_at_ += pad(out) + kTail;
+            if (!dense_) return d;
+            if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+            const size_t in_row = bytes / (size_t) n_out;
+            const size_t chunk_rows = 2048;
+            std::vector<uint8_t> packed(out, 0);
+            uint8_t* dst_codes = packed.data();
+            float* dst_scales = hc_fp8::weight_scales_mut(packed.data(), n_out, n_in);
+            std::vector<float> f(std::min<size_t>(chunk_rows, (size_t) n_out) * (size_t) n_in);
+            const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+            Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
+            for (size_t r0 = 0; r0 < (size_t) n_out; r0 += chunk_rows) {
+                const size_t m = std::min(chunk_rows, (size_t) n_out - r0);
+                pool.run((int) ((m + 63) / 64), [&](int k) {
+                    const size_t a = (size_t) k * 64;
+                    const size_t b = std::min(m, a + 64);
+                    const size_t nr = b - a;
+                    float* fdst = f.data() + a * (size_t) n_in;
+                    if (t->type == kTypeF32) {
+                        std::memcpy(fdst, src + (r0 + a) * in_row, nr * in_row);
+                    } else {
+                        type_to_floats(t->type, src + (r0 + a) * in_row, fdst, (int64_t) (nr * (size_t) n_in));
+                    }
+                    hc_fp8::quantize_rows_host(fdst, (int64_t) nr, n_in,
+                                               dst_codes + (r0 + a) * (size_t) n_in,
+                                               dst_scales + (r0 + a));
+                });
+            }
+            h2d(d.p, packed.data(), out);
+            ++hc_fp8_count_;
+            hc_fp8_orig_bytes_ += bytes;
+            hc_fp8_packed_bytes_ += out;
+            return d;
+        }
+        want = kAnyMat;
+    }
+#else
+    if (want == kHcFp8) want = kAnyMat;
+#endif
     const bool as_is = !fix && ((t->type == kTypeF32 && want != kExactBF16) ||
                                 (want != kF32 && t->type == kTypeBF16) ||
                                 (want == kAnyMat && kernels::native_mmvq_supported((int) t->type)));
@@ -3645,6 +3698,7 @@ void Engine::fill_expert_cache() {
         expert_runs(L, n_expert_, [&](int e) { return L.slot[(size_t) e] != nullptr; }, drop_pages);
     };
 #endif
+    std::vector<uint8_t> mx_tmp;
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
 #if !defined(STRATA_GPU_METAL)
@@ -3659,9 +3713,21 @@ void Engine::fill_expert_cache() {
         const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
         const uint8_t* u_src = L.exp_up + e * L.u_stride;
         const uint8_t* d_src = L.exp_down + e * L.d_bytes;
-        h2d(s, g_src, L.gu_bytes);
-        h2d(s + L.gu_bytes, u_src, L.u_bytes);
-        h2d(s + L.gu2(), d_src, L.d_bytes);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (L.mxfp8_slots) {
+            const size_t total_mx = 2 * L.mxfp8_gu_bytes + L.mxfp8_d_bytes;
+            if (mx_tmp.size() < total_mx) mx_tmp.resize(total_mx);
+            moe_mxfp8::convert_q8_0_host(g_src, mx_tmp.data(), n_ff_exp_, n_embd_);
+            moe_mxfp8::convert_q8_0_host(u_src, mx_tmp.data() + L.mxfp8_gu_bytes, n_ff_exp_, n_embd_);
+            moe_mxfp8::convert_q8_0_host(d_src, mx_tmp.data() + 2 * L.mxfp8_gu_bytes, n_embd_, n_ff_exp_);
+            h2d(s, mx_tmp.data(), total_mx);
+        } else
+#endif
+        {
+            h2d(s, g_src, L.gu_bytes);
+            h2d(s + L.gu_bytes, u_src, L.u_bytes);
+            h2d(s + L.gu2(), d_src, L.d_bytes);
+        }
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced) {
             const size_t used = L.gu2() + L.d_bytes;
@@ -4183,6 +4249,46 @@ void Engine::resize_card_cache(int mib) {
         vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
         stage_bytes_ = stage_narrow_ = stage_wide_ = stage_full_;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    mxfp8_experts_on_ = false;
+    if (moe_mxfp8::enabled()) {
+        if (!moe_mxfp8::device_supported()) {
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_POLY_MXFP8_EXPERTS=1 requires Blackwell sm_120a+; keeping native experts\n");
+        } else if (card_route_supported() && (n_embd_ % 128) == 0 && (n_ff_exp_ % 128) == 0 && !opt_.dump && !split_ && n_moe_ > 0) {
+            moe_mxfp8::warm();
+            int n_mx_layers = 0;
+            for (Layer& L : layers_) {
+                if (L.moe && L.gu_type == 8u && L.u_type == 8u && L.d_type == 8u &&
+                    L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty()) {
+                    L.mxfp8_slots = true;
+                    L.mxfp8_gu_bytes = moe_mxfp8::matrix_bytes(n_ff_exp_, n_embd_);
+                    L.mxfp8_d_bytes = moe_mxfp8::matrix_bytes(n_embd_, n_ff_exp_);
+                    ++n_mx_layers;
+                }
+            }
+            if (n_mx_layers > 0) {
+                mxfp8_experts_on_ = true;
+                opt_.expert_swaps = 0;
+                const int cap_exp = std::max(n_expert_, moe_mxfp8::kMaxExperts);
+                mxfp8_blk_off_ = (int32_t*) dmalloc((size_t) (cap_exp + 1) * sizeof(int32_t), "MXFP8 prefill blk_off");
+                mxfp8_blobs_ = (unsigned long long*) dmalloc((size_t) cap_exp * sizeof(unsigned long long), "MXFP8 blobs");
+                h_mxfp8_blobs_ = (unsigned long long*) hmalloc((size_t) cap_exp * sizeof(unsigned long long), "MXFP8 host blobs");
+                mxfp8_dec_x_ = dmalloc(moe_mxfp8::act_bytes(16, n_embd_), "MXFP8 decode x act");
+                mxfp8_dec_h_ = dmalloc(moe_mxfp8::act_bytes((int64_t) std::max(16 * n_used_, card_rows()), n_ff_exp_),
+                                       "MXFP8 decode h act");
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_POLY_MXFP8_EXPERTS=1: converting cached Q8_0 routed experts in %d layers "
+                             "to Blackwell sm_120a MXFP8 (mxf8f6f4 TC, 0 extra weight VRAM)\n",
+                             n_mx_layers);
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_POLY_MXFP8_EXPERTS=1: no Q8_0 routed expert layers in this model; "
+                             "keeping native experts\n");
+            }
+        }
+    }
+#endif
     fill_expert_cache();
     trim_stage();
     ensure_stage();
@@ -4738,6 +4844,16 @@ int Engine::grow_cache(size_t bytes, bool later) {
             continue;
         }
         const size_t e = (size_t) c.e;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (L.mxfp8_slots) {
+            const size_t total_mx = 2 * L.mxfp8_gu_bytes + L.mxfp8_d_bytes;
+            std::vector<uint8_t> mx_tmp(total_mx);
+            moe_mxfp8::convert_q8_0_host(L.exp_gate + e * L.gu_stride, mx_tmp.data(), n_ff_exp_, n_embd_);
+            moe_mxfp8::convert_q8_0_host(L.exp_up + e * L.u_stride, mx_tmp.data() + L.mxfp8_gu_bytes, n_ff_exp_, n_embd_);
+            moe_mxfp8::convert_q8_0_host(L.exp_down + e * L.d_bytes, mx_tmp.data() + 2 * L.mxfp8_gu_bytes, n_embd_, n_ff_exp_);
+            h2d(s, mx_tmp.data(), total_mx);
+        } else
+#endif
         if (const uint8_t* m = mirror(c.il, c.e)) {
             h2d(s, m, L.gu2() + L.d_bytes);
             if (!refills_mirror()) to_give.emplace_back(c.il, c.e);
@@ -5884,12 +6000,43 @@ void Engine::load(const Options& o) {
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (wide_mmvq::enabled()) {
+        wide_mmvq::warm();
+        std::fprintf(stderr, "strata-poly: STRATA_POLY_WIDE_MMA=1: %s\n",
+                     wide_mmvq::device_supported()
+                         ? "wide masked-MMA MMVQ active (8-blk cp.async Q8_0 + ncols>8 Q8_0/Q6_K/Q5_K/Q4_K)"
+                         : "unsupported GPU (< SM80); falling back to stock native_mmvq");
+    }
+    hc_fp8_on_ = false;
+    hc_fp8_count_ = 0;
+    hc_fp8_orig_bytes_ = 0;
+    hc_fp8_packed_bytes_ = 0;
+    {
+        const bool want_hc_fp8 = opt_.hc_fp8 || hc_fp8::env_enabled();
+        if (want_hc_fp8) {
+            if (hc_fp8::device_supported()) {
+                hc_fp8_on_ = true;
+                hc_fp8::warm();
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: --hc-fp8 / STRATA_POLY_HC_FP8=1 requires CUDA SM89+ (Ada/Blackwell); "
+                             "falling back to native HC weights\n");
+            }
+        }
+    }
+#endif
     // twice: the first pass adds up the arena, the second fills it
     for (int pass = 0; pass < 2; ++pass) {
         const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
         layers_.assign((size_t) n_all, Layer{});
         n_moe_ = 0;
         dense_at_ = 0;
+        if (pass == 1) {
+            hc_fp8_count_ = 0;
+            hc_fp8_orig_bytes_ = 0;
+            hc_fp8_packed_bytes_ = 0;
+        }
         begin_pass();
         for (int il = 0; il < n_all; ++il)
             if (runs(il)) load_layer(il);
@@ -5913,6 +6060,17 @@ void Engine::load(const Options& o) {
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
         }
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (hc_fp8_count_ > 0) {
+        const double orig_mib = (double) hc_fp8_orig_bytes_ / 1048576.0;
+        const double pack_mib = (double) hc_fp8_packed_bytes_ / 1048576.0;
+        const double freed_mib = orig_mib - pack_mib;
+        std::fprintf(stderr,
+                     "strata-poly: --hc-fp8: quantized %d HC tensors -> row-scaled FP8 E4M3 "
+                     "(%.1f MiB vs %.1f MiB native, freed %.1f MiB VRAM before expert cache)\n",
+                     hc_fp8_count_, pack_mib, orig_mib, freed_mib);
+    }
+#endif
     prepare_lm_head();
 
     // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every
@@ -5950,6 +6108,46 @@ void Engine::load(const Options& o) {
             }
         }
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    mxfp8_experts_on_ = false;
+    if (moe_mxfp8::enabled()) {
+        if (!moe_mxfp8::device_supported()) {
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_POLY_MXFP8_EXPERTS=1 requires Blackwell sm_120a+; keeping native experts\n");
+        } else if (card_route_supported() && (n_embd_ % 128) == 0 && (n_ff_exp_ % 128) == 0 && !opt_.dump && !split_ && n_moe_ > 0) {
+            moe_mxfp8::warm();
+            int n_mx_layers = 0;
+            for (Layer& L : layers_) {
+                if (L.moe && L.gu_type == 8u && L.u_type == 8u && L.d_type == 8u &&
+                    L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty()) {
+                    L.mxfp8_slots = true;
+                    L.mxfp8_gu_bytes = moe_mxfp8::matrix_bytes(n_ff_exp_, n_embd_);
+                    L.mxfp8_d_bytes = moe_mxfp8::matrix_bytes(n_embd_, n_ff_exp_);
+                    ++n_mx_layers;
+                }
+            }
+            if (n_mx_layers > 0) {
+                mxfp8_experts_on_ = true;
+                opt_.expert_swaps = 0;
+                const int cap_exp = std::max(n_expert_, moe_mxfp8::kMaxExperts);
+                mxfp8_blk_off_ = (int32_t*) dmalloc((size_t) (cap_exp + 1) * sizeof(int32_t), "MXFP8 prefill blk_off");
+                mxfp8_blobs_ = (unsigned long long*) dmalloc((size_t) cap_exp * sizeof(unsigned long long), "MXFP8 blobs");
+                h_mxfp8_blobs_ = (unsigned long long*) hmalloc((size_t) cap_exp * sizeof(unsigned long long), "MXFP8 host blobs");
+                mxfp8_dec_x_ = dmalloc(moe_mxfp8::act_bytes(16, n_embd_), "MXFP8 decode x act");
+                mxfp8_dec_h_ = dmalloc(moe_mxfp8::act_bytes((int64_t) std::max(16 * n_used_, card_rows()), n_ff_exp_),
+                                       "MXFP8 decode h act");
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_POLY_MXFP8_EXPERTS=1: converting cached Q8_0 routed experts in %d layers "
+                             "to Blackwell sm_120a MXFP8 (mxf8f6f4 TC, 0 extra weight VRAM)\n",
+                             n_mx_layers);
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_POLY_MXFP8_EXPERTS=1: no Q8_0 routed expert layers in this model; "
+                             "keeping native experts\n");
+            }
+        }
+    }
+#endif
     fill_expert_cache();
     started_all_cached_ = all_cached();
 #if !defined(STRATA_GPU_METAL)
@@ -7529,6 +7727,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         prefill_q8::mmvq(w.p, qin, y, w.n_in, w.n_out, n, st_, 1.0f);
         return;
     }
+    if (w.type == hc_fp8::kTypeHcFp8) {
+        hc_fp8::gemm(w.p, x, q8_, y, w.n_in, w.n_out, n, st_);
+        return;
+    }
 #endif
     if (w.type == kTypeF32 || w.type == kTypeBF16) {
         const int per = rows_per_x ? rows_per_x : w.n_out;
@@ -7576,6 +7778,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
         xq = q8_;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (wide_mmvq::enabled() && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_))
+        return;
+#endif
     // a launch takes up to 8 tokens, and each comes out as it would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
     for (int at = 0; at < n; at += 8)
@@ -9476,7 +9682,46 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     bool fused_done = false;
-    if (poly_moe_fused_enabled() && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
+    if (L.mxfp8_slots && !(situ_beta_ > 0) && n >= 1 && n <= 16 && mxfp8_dec_x_ && mxfp8_dec_h_) {
+        moe_mxfp8::quantize_act_f32(xn_, n, n_embd_, n_embd_, mxfp8_dec_x_, st_);
+        moe_mxfp8::DecodeArgs gu{};
+        gu.table = table;
+        gu.ids = d_ids_;
+        gu.w_off = 0;
+        gu.up_off = L.mxfp8_gu_bytes;
+        gu.act = mxfp8_dec_x_;
+        gu.act_rows = n;
+        gu.dst = h_;
+        gu.ld_dst = n_ff_exp_;
+        gu.n_tok = n;
+        gu.n_used = n_used_;
+        gu.w_rows = n_ff_exp_;
+        gu.w_cols = n_embd_;
+        gu.per_tok_act = true;
+        gu.swiglu = true;
+        gu.gelu = gelu_;
+        gu.clamp_limit = clamp_exp_[(size_t) il];
+        if (moe_mxfp8::run_decode(gu, st_)) {
+            moe_mxfp8::quantize_act_f32(h_, rr, n_ff_exp_, n_ff_exp_, mxfp8_dec_h_, st_);
+            moe_mxfp8::DecodeArgs dn{};
+            dn.table = table;
+            dn.ids = d_ids_;
+            dn.w_off = 2 * L.mxfp8_gu_bytes;
+            dn.act = mxfp8_dec_h_;
+            dn.act_rows = rr;
+            dn.dst = d_;
+            dn.ld_dst = n_embd_;
+            dn.n_tok = n;
+            dn.n_used = n_used_;
+            dn.w_rows = n_embd_;
+            dn.w_cols = n_ff_exp_;
+            dn.per_tok_act = false;
+            dn.swiglu = false;
+            fused_done = moe_mxfp8::run_decode(dn, st_);
+            moe_left_scale_ = nullptr;
+        }
+    }
+    if (!fused_done && poly_moe_fused_enabled() && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
         poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_)) {
         const ExpertScales es = expert_scales(L, d_ids_);
         moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
@@ -10919,7 +11164,7 @@ void Engine::mirror_give(int il, int e) {
 
 // Queued on the main stream before what takes the VRAM slot.
 void Engine::mirror_keep(int il, int e, const uint8_t* vram) {
-    if (mirror_of_.empty() || mirror(il, e)) return;
+    if (mirror_of_.empty() || mirror(il, e) || layers_[(size_t) il].mxfp8_slots) return;
     uint8_t* s = mirror_take(il);
     if (!s) return lock_queue(il, e);
     ck(cudaMemcpyAsync(s, vram, layers_[(size_t) il].slot_bytes, cudaMemcpyDeviceToHost, cs(st_)), "the expert cache");
@@ -11475,6 +11720,59 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
         if (n_cpu > 0) ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const bool mxfp8_cached =
+            L.mxfp8_slots && n_cached > 0 && n_cached <= moe_mxfp8::kMaxExperts && !(situ_beta_ > 0) &&
+            mxfp8_blk_off_ != nullptr && mxfp8_blobs_ != nullptr && h_mxfp8_blobs_ != nullptr;
+        if (mxfp8_cached) {
+            for (int g = 0; g < n_cached; ++g)
+                h_mxfp8_blobs_[g] = (unsigned long long) (uintptr_t) L.slot[(size_t) group_[(size_t) g]];
+            copy2(h_mxfp8_blobs_, mxfp8_blobs_, 2 * n_cached, nullptr, nullptr, 0, st_);
+            moe_mxfp8::plan_blocks(d_bounds, n_cached, mxfp8_blk_off_, st_);
+            moe_mxfp8::quantize_act_f32(xn_, n, n_embd_, n_embd_, mq_, st_);
+            const int64_t blocks = moe_mxfp8::max_prefill_blocks(rc, n_cached);
+            moe_mxfp8::PrefillArgs gu{};
+            gu.blobs = mxfp8_blobs_;
+            gu.w_off = 0;
+            gu.w_rows = ff2;
+            gu.w_cols = n_embd_;
+            gu.n = n_cached;
+            gu.act = mq_;
+            gu.act_rows = n;
+            gu.bounds = d_bounds;
+            gu.blk_off = mxfp8_blk_off_;
+            gu.blocks = blocks;
+            gu.ids = d_tok;
+            gu.dst = hx_;
+            gu.ld_dst = ff;
+            gu.swiglu = true;
+            gu.gelu = gelu_;
+            gu.clamp_limit = limit;
+            moe_mxfp8::run_prefill(gu, st_);
+            if (rc > 0) {
+                moe_mxfp8::quantize_act_f32(hx_, rc, ff, ff, mq2_, st_);
+                moe_mxfp8::PrefillArgs dn{};
+                dn.blobs = mxfp8_blobs_;
+                dn.w_off = 2 * L.mxfp8_gu_bytes;
+                dn.w_rows = n_embd_;
+                dn.w_cols = ff;
+                dn.n = n_cached;
+                dn.act = mq2_;
+                dn.act_rows = rc;
+                dn.bounds = d_bounds;
+                dn.blk_off = mxfp8_blk_off_;
+                dn.blocks = blocks;
+                dn.dst_ids = d_place;
+                dn.dst = dx_;
+                dn.ld_dst = n_embd_;
+                dn.swiglu = false;
+                moe_mxfp8::run_prefill(dn, st_);
+            }
+            // If staged Q8_0 experts follow, quantize xn_ into mq_ for MMQ now.
+            if (rg > rc) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
+        } else
+#endif
+        {
         if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
         if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
 
@@ -11549,6 +11847,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                           d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
         }
         if (guard && rc > 0) scale_rows(dx_, n_embd_, n_embd_, rc, d_place, hf_, false, st_);
+        }
 
         // The round the buffer holds goes first and is not copied.  If it holds none of this call's, the experts
         // that go ahead are copied last, so the next call finds them.  The order does not change a round's launches.

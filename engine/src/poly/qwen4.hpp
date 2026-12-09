@@ -317,6 +317,8 @@ private:
                              float* out_mixed, void* out_xq, float* out_inj, int n);
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n);
+    bool try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                       float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
@@ -481,6 +483,9 @@ private:
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
+    float* hc_fp8_part_ = nullptr;
+    unsigned* hc_fp8_cnt_ = nullptr;
+    void* hc_fp8_lo_q8_ = nullptr;
     float *ple_emb_ = nullptr, *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_gated_ = nullptr, *ple_conv_in_ = nullptr;
     float *qkv_gate_ = nullptr, *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr;
     float *beta_alpha_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;

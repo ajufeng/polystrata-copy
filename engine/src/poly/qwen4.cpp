@@ -11,6 +11,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "dense_tc.hpp"
 #include "draft_head_screen.hpp"
+#include "hc_fp8.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_gr_fused.hpp"
 #endif
@@ -591,16 +592,17 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
         return il >= 0 ? blk(il, s.c_str()) : s;
     };
     GrWeights w{};
+    const Want hc_want = hc_fp8_active() ? kHcFp8 : kAnyMat;
     w.norm = load_hc_norm(get_t("_norm.weight"), full_name("_norm.weight"));
     if (need_inject && get_t("_down_inject.weight")) {
         w.down_inject = upload(get_t("_down_inject.weight"), full_name("_down_inject.weight"),
-                               hc_dim_, hc_lr_ + hc_, kAnyMat);
+                               hc_dim_, hc_lr_ + hc_, hc_want);
     } else {
-        w.down = upload(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_, kAnyMat);
+        w.down = upload(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_, hc_want);
         if (need_inject)
-            w.inject = upload(get_t("_inject.weight"), full_name("_inject.weight"), hc_dim_, hc_, kAnyMat);
+            w.inject = upload(get_t("_inject.weight"), full_name("_inject.weight"), hc_dim_, hc_, hc_want);
     }
-    w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, kAnyMat);
+    w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, hc_want);
     return w;
 }
 
@@ -968,6 +970,7 @@ void Qwen4::on_draft_picked(int i) {
 bool Qwen4::mat_uses_q8_1(const Dev& d, int n) const noexcept {
     if (!d.p || d.type == kTypeF32 || d.type == kTypeBF16) return false;
 #if !defined(STRATA_GPU_SYCL)
+    if (d.type == hc_fp8::kTypeHcFp8) return false;
     if (d.type == prefill_q8::kTypeQ8Planes) {
         return !(dense_tc_ && !recording_ && dense_tc_->supported((int) d.type, d.n_in, d.n_out, n));
     }
@@ -1849,6 +1852,17 @@ void Qwen4::alloc_caches() {
             gr_fused_ssg_ = (float*) dmalloc(sc.ssg_floats * sizeof(float), "GR fused ssg");
         }
     }
+    if (hc_fp8_active()) {
+        const size_t pb = hc_fp8::decode_part_bytes(hc_fp8::kMaxDecodeRows, hc_lr_, hc_);
+        const size_t cb = hc_fp8::decode_cnt_bytes(hc_lr_, hc_);
+        hc_fp8_part_ = (float*) dmalloc(pb, "HC FP8 split-K scratch");
+        hc_fp8_cnt_ = (unsigned*) dmalloc(cb, "HC FP8 split-K counters");
+        zero_vram(hc_fp8_cnt_, cb);
+        if (hc_lr_ % 32 == 0) {
+            hc_fp8_lo_q8_ = dmalloc((size_t) hc_fp8::kMaxDecodeRows * kernels::native_q8_1_bytes(hc_lr_),
+                                    "HC FP8 hybrid lo Q8_1");
+        }
+    }
 #endif
 #endif
     upload_loop_adapter();
@@ -2239,8 +2253,74 @@ bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out
 #endif
 }
 
+bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                          float* out_mixed, void* out_xq, float* out_inj, int n) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!hc_fp8_active() || n <= 0 || !w.norm.p || !w.up.p) return false;
+    const bool has_merged = (w.down_inject.p != nullptr);
+    const Dev& wd = has_merged ? w.down_inject : w.down;
+    if (!wd.p || wd.type != hc_fp8::kTypeHcFp8 || wd.scale != 1.0f) return false;
+    if ((hc_dim_ % 32) != 0 || (hc_lr_ % 32) != 0) return false;
+
+    const bool up_fp8 = (w.up.type == hc_fp8::kTypeHcFp8 && w.up.scale == 1.0f);
+    // Decode / verify-window PDL chain (n = 1..16)
+    if (n <= hc_fp8::kMaxDecodeRows && (has_merged || !w.inject.p) && hc_fp8_part_ && hc_fp8_cnt_) {
+        hc_fp8::norm_encode(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q8_, n_embd_, hc_, n, rms_eps_, st_);
+        const bool q_up = !up_fp8 && mat_uses_q8_1(w.up, n) && (hc_lr_ % 32 == 0);
+        void* lo_xq = (q_up && hc_fp8_lo_q8_) ? hc_fp8_lo_q8_ : nullptr;
+        if (!hc_fp8::down_silu_encode_pdl(wd.p, q8_, gr_lo_, lo_xq, out_inj, hc_fp8_part_, hc_fp8_cnt_,
+                                          hc_dim_, hc_lr_, hc_, has_merged, n, st_)) {
+            return false;
+        }
+        if (up_fp8 && hc_fp8::up_gate_mean_pdl(w.up.p, gr_lo_, gr_xn_, out_mixed, out_xq,
+                                               n_embd_, hc_, hc_lr_, n, st_)) {
+            return true;
+        }
+        // Hybrid fallback (e.g. UD-IQ2_XS where down_inject is FP8 and up stays Q6_K)
+        if (n <= 8 && w.up.scale == 1.0f &&
+            q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, lo_xq, gr_lo_, gr_xn_, out_mixed, out_xq, gr_q8_cnt_,
+                                     n_embd_, hc_, hc_lr_, n, st_)) {
+            return true;
+        }
+        lin(w.up, gr_lo_, gr_gate_, n, lo_xq);
+        q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+        return true;
+    }
+
+    // Prefill / wide path (n > 16, or split down+inject): fused norm_encode + 64x128 FP8 TC GEMM (2 CTAs/SM).
+    hc_fp8::norm_encode(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q8_, n_embd_, hc_, n, rms_eps_, st_);
+    const bool q_up = mat_uses_q8_1(w.up, n) && (hc_lr_ % 32 == 0);
+    void* lo_xq = q_up ? q8_ : nullptr;
+    if (has_merged) {
+        hc_fp8::gemm_encoded(wd.p, q8_, gr_lo_inj_, hc_dim_, hc_lr_ + hc_, n, st_);
+        q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq, out_inj, hc_lr_, hc_, n, st_);
+    } else {
+        hc_fp8::gemm_encoded(wd.p, q8_, gr_lo_, hc_dim_, hc_lr_, n, st_);
+        if (w.inject.p && out_inj) {
+            if (w.inject.type == hc_fp8::kTypeHcFp8 && w.inject.scale == 1.0f) {
+                hc_fp8::gemm_encoded(w.inject.p, q8_, out_inj, hc_dim_, hc_, n, st_);
+            } else {
+                lin(w.inject, gr_xn_, out_inj, n, nullptr);
+            }
+        }
+        q4_gr_silu_quant(gr_lo_, lo_xq, hc_lr_, hc_, n, st_);
+    }
+    lin(w.up, gr_lo_, gr_gate_, n, lo_xq);
+    q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+    return true;
+#else
+    (void) w; (void) r_io; (void) block_out; (void) prev_inj;
+    (void) out_mixed; (void) out_xq; (void) out_inj; (void) n;
+    return false;
+#endif
+}
+
 void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (hc_fp8_active() &&
+        try_gr_hc_fp8(w, const_cast<float*>(r_in), nullptr, nullptr, out_mixed, out_xq, out_inj, n)) {
+        return;
+    }
     if (n >= 1 && n <= 8 && q4_gr_fused_enabled() &&
         try_gr_fused(w, const_cast<float*>(r_in), nullptr, nullptr, out_mixed, out_xq, out_inj, n)) {
         return;
@@ -2263,6 +2343,10 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
 void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                                 float* out_mixed, void* out_xq, float* out_inj, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (hc_fp8_active() &&
+        try_gr_hc_fp8(w, r_io, block_out, prev_inj, out_mixed, out_xq, out_inj, n)) {
+        return;
+    }
     if (n >= 1 && n <= 8 && q4_gr_fused_enabled() &&
         try_gr_fused(w, r_io, block_out, prev_inj, out_mixed, out_xq, out_inj, n)) {
         return;

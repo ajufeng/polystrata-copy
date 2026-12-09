@@ -2629,6 +2629,9 @@ void usage() {
                  "                         also STRATA_QWEN4_DRAFT_VOCAB_FILE; target head untouched)\n"
                  "  --draft-head-q4        opt-in 4-bit (Q4_0) draft LM head copy for qwen4exp DFlash2/MTP\n"
                  "                         (CUDA/HIP; also STRATA_QWEN4_DRAFT_HEAD_Q4=1; target head untouched)\n"
+                 "  --hc-fp8               opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows on CUDA SM89+\n"
+                 "                         (quantizes eligible HC weights at load before expert cache; also\n"
+                 "                         STRATA_POLY_HC_FP8=1; default off)\n"
                  "  --draft-screen         opt-in universal 2-bit shortlist + exact rescoring draft head\n"
                  "                         (CUDA/HIP; DFlash2, DMTP & MTP; also STRATA_POLY_DRAFT_SCREEN=1;\n"
                  "                         full 248K vocab, target head untouched)\n"
@@ -3070,6 +3073,8 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
         else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
         else if (a == "--draft-head-q4") o.draft_head_q4 = true;
+        else if (a == "--hc-fp8") o.hc_fp8 = true;
+        else if (a == "--no-hc-fp8") o.hc_fp8 = false;
         else if (a == "--draft-screen") want_draft_screen = true;
         else if (a == "--mtp-window") req_mtp_window = std::atoi(val());
         else if (a == "--leviathan") want_leviathan = true;

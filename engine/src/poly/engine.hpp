@@ -206,6 +206,7 @@ struct Options {
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
+    bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -267,6 +268,9 @@ struct Layer {
     /// the tail of step()'s rows in one call, where it reads them too (Engine::tail_by_rows()): by the rows, their
     /// sequences and the tail key
     std::map<std::vector<int>, void*> rows_tails;
+    bool mxfp8_slots = false;          ///< opt-in STRATA_POLY_MXFP8_EXPERTS=1: cached Q8_0 slots hold MXFP8 on sm_120a
+    size_t mxfp8_gu_bytes = 0;         ///< MXFP8 byte size of one expert's gate (or up) matrix
+    size_t mxfp8_d_bytes = 0;          ///< MXFP8 byte size of one expert's down matrix
 };
 
 /// A routed expert is run from the VRAM cache or on the CPU when tokens come a few at a time, as an answer's do
@@ -290,7 +294,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 16;
+constexpr uint32_t kPolyEngineAbiRev = 17;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -962,7 +966,10 @@ protected:
     /// attention's matrices so with --attn-requant: inkling2.cpp.)
     /// kExactBF16: an F32 tensor all of whose values are BF16 ones (exact_bf16()) goes to VRAM as BF16, the same
     /// values in half the bytes; any other as kAnyMat.
-    enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16 };
+    /// kHcFp8: opt-in row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1) on CUDA SM89+;
+    /// quantizes eligible F32/F16/BF16/Q8_0 HC matrices at load time before fill_expert_cache() to reclaim VRAM.
+    enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16, kHcFp8 };
+    bool hc_fp8_active() const noexcept { return hc_fp8_on_; }
     /// The tensor is F32 and every value of it is a BF16 one (its low 16 bits are zero).
     bool exact_bf16(const TensorInfo* t) const;
     uint32_t guess_type_ = 2;   ///< kTypeQ4_0
@@ -1924,6 +1931,20 @@ protected:
                cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr;
     }
     bool attach_cold_lut(int il, int e, CpuExpert& ce) const;
+
+    // Opt-in row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1, CUDA SM89+).
+    bool hc_fp8_on_ = false;
+    int hc_fp8_count_ = 0;
+    size_t hc_fp8_orig_bytes_ = 0;
+    size_t hc_fp8_packed_bytes_ = 0;
+
+    // Opt-in Blackwell sm_120a MXFP8 routed experts (STRATA_POLY_MXFP8_EXPERTS=1, Q8_0 cached experts only).
+    bool mxfp8_experts_on_ = false;
+    int32_t* mxfp8_blk_off_ = nullptr;
+    unsigned long long* mxfp8_blobs_ = nullptr;
+    unsigned long long* h_mxfp8_blobs_ = nullptr;
+    void* mxfp8_dec_x_ = nullptr;
+    void* mxfp8_dec_h_ = nullptr;
 
 private:
     void activate_cold_pool(size_t slots, size_t alloc_bytes,

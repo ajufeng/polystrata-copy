@@ -260,6 +260,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_target_properties(strata_poly_qsa_tc_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_qsa_archs}")
     target_include_directories(strata_poly_qsa_tc_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                               ${_strata_gpu_include_directories})
+    # W2-B: hc_fp8.cu and moe_mxfp8.cu use 12x -> 12xa so Blackwell sm_120a enables native mxf8f6f4 block-scaled
+    # Tensor Cores while sm_75;89 builds compile cleanly with sm_89 FP8 MMA / graceful skip.
+    add_library(strata_poly_fp8_mxfp8_obj OBJECT src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
+    set_target_properties(strata_poly_fp8_mxfp8_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_qsa_archs}")
+    target_include_directories(strata_poly_fp8_mxfp8_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                 ${_strata_gpu_include_directories})
     add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj> src/poly/qwen4_gdn_prompt.cu
                 src/poly/qwen4_qsa_select.cu)
     target_include_directories(strata_poly_qwen4_opt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -273,7 +280,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
   add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_gr_fused.cu
                                          src/poly/qwen4_lm_head_sm120.cu src/poly/dense_tc.cu src/poly/inkling2.cu
-                                         src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu)
+                                         src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                                         src/poly/wide_mmvq.cu)
+  if(STRATA_ENABLE_CUDA)
+    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>)
+  else()
+    target_sources(strata_poly_kernels PRIVATE src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
+  endif()
   target_include_directories(strata_poly_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
   target_link_libraries(strata_poly_kernels PUBLIC strata_kernels strata_quant
@@ -804,6 +817,34 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME prefill_q8_gemm_test COMMAND prefill_q8_gemm_test)
     set_tests_properties(prefill_q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # W2-B: FP8 HC rows, wide masked-MMA MMVQ, and Blackwell sm_120a MXFP8 routed experts tests
+    add_executable(hc_fp8_test src/poly/hc_fp8_test.cu)
+    target_include_directories(hc_fp8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                   ${_strata_gpu_include_directories})
+    target_link_libraries(hc_fp8_test PRIVATE strata_poly_kernels strata_kernels strata_quant
+                                              ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME hc_fp8_test COMMAND hc_fp8_test)
+    set_tests_properties(hc_fp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(wide_mmvq_test src/poly/wide_mmvq_test.cu)
+    target_include_directories(wide_mmvq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                      ${_strata_gpu_include_directories})
+    target_link_libraries(wide_mmvq_test PRIVATE strata_poly_kernels strata_kernels strata_quant
+                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME wide_mmvq_test COMMAND wide_mmvq_test)
+    set_tests_properties(wide_mmvq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(moe_mxfp8_test src/poly/moe_mxfp8_test.cu)
+    target_include_directories(moe_mxfp8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                      ${_strata_gpu_include_directories})
+    target_link_libraries(moe_mxfp8_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_quant
+                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
+    set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 endif()
 # W1-D WIN_DIRECT
