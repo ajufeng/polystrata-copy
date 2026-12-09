@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <thread>
 
@@ -716,6 +717,176 @@ void spill() {
     check(std::memcmp(s->data(), want.data(), n) == 0, "and reads back the same after its pages left");
 }
 
+#if STRATA_POLY_HAVE_DISK_STORE
+namespace {
+
+std::string disk_test_dir(const char* tag) {
+    namespace fs = std::filesystem;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    fs::path p = fs::temp_directory_path() / ("poly_conv_disk_" + std::string(tag) + "_" + std::to_string(now));
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p, ec);
+    return p.string();
+}
+
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value && value[0]) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+// RAM-refusal straight-to-disk overflow (Basalt ff4268e3) + multi-turn 4096-cell block dedup + shared system prompt!
+void disk_ram_refusal_and_dedup() {
+    const std::string dir = disk_test_dir("refusal");
+    CacheOptions o = options(64, 4);
+    o.admit = [](size_t) { return false; };  // host RAM refuses EVERY park -> must overflow straight to disk!
+    o.disk_dir = dir;
+    o.disk_mib = 128;
+    o.disk_queue_mib = 64;
+    o.disk_min_tokens = 1024;
+    o.disk_space_floor_bytes = 0;
+    o.read_disk_env = false;
+
+    Chat c(o);
+    check(c.kept.disk_enabled(), "disk tier enabled via CacheOptions");
+
+    // Turn 1 of Conv A: 9000 tokens (2 full 4096-cell blocks + 808 tail).
+    const std::vector<int32_t> sys = text(101, 5000);
+    std::vector<int32_t> a = sys + text(102, 4000);
+    check(c.ask(a) == 0, "conv A turn 1 read from start");
+
+    // Unrelated Conv B forces Conv A to park: RAM admit() refuses, so Conv A overflows straight to disk!
+    std::vector<int32_t> b = text(201, 5000);
+    check(c.ask(b) == 0, "conv B forces conv A out");
+    check(c.kept.parked() == 0, "RAM parked stays 0 when admit() denies RAM parking");
+    c.kept.flush_disk();
+    const auto st1 = c.kept.disk_stats();
+    check(st1.files == 1 && st1.blocks_written == 2, "conv A overflowed straight to disk with 2 x 4096-cell blocks");
+
+    // Short request (< disk_min_tokens) is NOT parked to disk.
+    std::vector<int32_t> tiny = text(301, 300);
+    check(c.ask(tiny) == 0, "tiny prompt runs");
+    c.kept.flush_disk();  // Conv B parked (1 block), tiny still in cur_
+
+    // Turn 2 of Conv A: resumes bit-exact from disk at checkpoint 8999!
+    a = a + text(103, 4000);
+    const int64_t read_before = c.e.read;
+    check(c.ask(a) == 8999, "conv A turn 2 resumes bit-exact from disk at 8999");
+    check(c.e.read - read_before == (int64_t) (a.size() - 8999), "only new turn tokens read after disk restore");
+
+    // Switch back to Conv B -> parks Conv A turn 2 (~13000 tokens, 3 blocks): blocks 0 & 1 MUST dedup!
+    b = b + text(202, 200);
+    check(c.ask(b) == 4999, "conv B resumes bit-exact from disk at 4999");
+    c.kept.flush_disk();
+    const auto st2 = c.kept.disk_stats();
+    check(st2.blocks_deduped >= 2, "turn 2 deduplicated unchanged 4096-cell blocks on disk");
+
+    // Shared system prompt branch (Conv C starts with same 5000-token sys):
+    // Conv A retained root (2048) + last 3 turn checkpoints on disk, so Conv C resumes bit-exact from root 2048!
+    std::vector<int32_t> shared_c = sys + text(401, 2500);
+    check(c.ask(shared_c) == 2048, "shared system prompt hits disk root checkpoint at 2048");
+
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(dir), ec);
+}
+
+// RAM eviction spills to disk asynchronously + clean shutdown & reopen persistence across process restart!
+void disk_ram_eviction_and_reopen() {
+    const std::string dir = disk_test_dir("reopen");
+    const std::vector<int32_t> p1 = text(501, 5000);
+    const std::vector<int32_t> p2 = text(502, 5000);
+    const std::vector<int32_t> p3 = text(503, 5000);
+    {
+        CacheOptions o = options(64, 1);  // ONLY 1 RAM park slot!
+        o.disk_dir = dir;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat c(o);
+        std::vector<int32_t> a = p1, b = p2, d = p3;
+        c.ask(a);
+        c.ask(b);  // parks p1 into RAM slot 1
+        check(c.kept.parked() == 1, "p1 parked in RAM slot");
+        c.ask(d);  // parks p2 into RAM slot 1 -> evicts p1 from RAM straight to async disk!
+        c.kept.flush_disk();
+        check(c.kept.disk_stats().files >= 1, "evicted RAM slot spilled asynchronously to disk");
+
+        // p1 still resumes bit-exact from disk!
+        std::vector<int32_t> a2 = p1 + text(504, 100);
+        check(c.ask(a2) == 4999, "evicted RAM conversation resumes bit-exact from disk");
+        // Destructor flushes parked RAM slots to disk cleanly!
+    }
+    // Reopen fresh Chat instance (0 RAM cache, same disk_dir) -> persisted conversations survive restart!
+    {
+        CacheOptions o = options(0, 0);
+        o.disk_dir = dir;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat reopened(o);
+        check(reopened.kept.disk_stats().files >= 1, "reopened Conversations recovered disk index");
+        std::vector<int32_t> b2 = p2 + text(505, 50);
+        check(reopened.ask(b2) == 4999, "persisted conversation restored bit-exact after restart");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(dir), ec);
+}
+
+// STRATA_POLY_CONV_DISK_* + STRATA_POLY_CONV_PREFAULT_MIB environment variable wiring & opt-in default check!
+void disk_env_vars_and_prefault() {
+    // Default path with unset env vars: disk tier MUST be completely disabled!
+    set_env_var("STRATA_POLY_CONV_DISK_DIR", nullptr);
+    set_env_var("STRATA_POLY_CONV_DISK_MIB", nullptr);
+    set_env_var("STRATA_POLY_CONV_DISK_QUEUE_MIB", nullptr);
+    set_env_var("STRATA_POLY_CONV_DISK_MIN_TOKENS", nullptr);
+    set_env_var("STRATA_POLY_CONV_PREFAULT_MIB", nullptr);
+    {
+        Chat def(options(0));
+        check(!def.kept.disk_enabled() && def.kept.prefault_pool() == nullptr,
+              "default path keeps disk tier and prefault disabled");
+    }
+
+    const std::string dir = disk_test_dir("env");
+    set_env_var("STRATA_POLY_CONV_DISK_DIR", dir.c_str());
+    set_env_var("STRATA_POLY_CONV_DISK_MIB", "64");
+    set_env_var("STRATA_POLY_CONV_DISK_QUEUE_MIB", "32");
+    set_env_var("STRATA_POLY_CONV_DISK_MIN_TOKENS", "1024");
+    set_env_var("STRATA_POLY_CONV_PREFAULT_MIB", "2");
+    {
+        CacheOptions o = options(0);
+        o.disk_space_floor_bytes = 0;
+        Chat c(o);
+        check(c.kept.disk_enabled(), "STRATA_POLY_CONV_DISK_DIR enables disk tier automatically");
+        check(c.kept.prefault_pool() != nullptr, "STRATA_POLY_CONV_PREFAULT_MIB enables PrefaultPool");
+        std::vector<int32_t> a = text(601, 5000);
+        std::vector<int32_t> b = text(602, 2000);
+        c.ask(a);
+        c.ask(b);
+        c.kept.flush_disk();
+        check(c.kept.disk_stats().written >= 1, "env-configured disk tier parked conversation");
+        std::vector<int32_t> a2 = a + text(603, 20);
+        check(c.ask(a2) == 4999, "env-configured disk tier restored conversation bit-exact");
+    }
+    set_env_var("STRATA_POLY_CONV_DISK_DIR", nullptr);
+    set_env_var("STRATA_POLY_CONV_DISK_MIB", nullptr);
+    set_env_var("STRATA_POLY_CONV_DISK_QUEUE_MIB", nullptr);
+    set_env_var("STRATA_POLY_CONV_DISK_MIN_TOKENS", nullptr);
+    set_env_var("STRATA_POLY_CONV_PREFAULT_MIB", nullptr);
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(dir), ec);
+}
+
+}  // namespace
+#endif
+
 int main() {
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -740,6 +911,11 @@ int main() {
     }
     quits = 0;
     long_read();
+#if STRATA_POLY_HAVE_DISK_STORE
+    disk_ram_refusal_and_dedup();
+    disk_ram_eviction_and_reopen();
+    disk_env_vars_and_prefault();
+#endif
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

@@ -759,4 +759,26 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_kv_int8_test COMMAND poly_kv_int8_test)
   endif()
 endif()
+
+# W1-E DISK_STORE
+if(TARGET strata-poly)
+  target_sources(strata-poly PRIVATE src/poly/conversation_disk_store.cpp)
+  target_compile_definitions(strata-poly PRIVATE STRATA_POLY_HAVE_DISK_STORE=1)
+endif()
+if(TARGET glm_conversations_test)
+  target_sources(glm_conversations_test PRIVATE src/poly/conversation_disk_store.cpp)
+  target_compile_definitions(glm_conversations_test PRIVATE STRATA_POLY_HAVE_DISK_STORE=1)
+  target_link_libraries(glm_conversations_test PRIVATE Threads::Threads)
+endif()
+if(STRATA_BUILD_TESTS)
+  add_executable(conversation_disk_store_test src/poly/conversation_disk_store_test.cpp
+                                              src/poly/conversation_disk_store.cpp)
+  target_link_libraries(conversation_disk_store_test PRIVATE Threads::Threads)
+  add_test(NAME conversation_disk_store_test COMMAND conversation_disk_store_test)
+  add_executable(poly_conversations_test src/poly/conversations_test.cpp src/poly/spill.cpp
+                                         src/poly/conversation_disk_store.cpp)
+  target_compile_definitions(poly_conversations_test PRIVATE STRATA_POLY_HAVE_DISK_STORE=1)
+  target_link_libraries(poly_conversations_test PRIVATE Threads::Threads)
+  add_test(NAME poly_conversations_test COMMAND poly_conversations_test)
+endif()
 endmacro()
