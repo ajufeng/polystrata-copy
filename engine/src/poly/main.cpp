@@ -6,6 +6,7 @@
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
+#include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "sampler.hpp"
 #include "guesses.hpp"
@@ -530,6 +531,30 @@ struct Session {
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
+    int mtp_window = kBlockWindow;        // --mtp-window / STRATA_POLY_MTP_WINDOW (default 8 on Qwen4 when window>=8, else 4)
+    bool leviathan = false;               // --leviathan / STRATA_POLY_LEVIATHAN=1: exact lossless rejection sampling
+    float draw_temp_scale = 0.4f;         // --draw-temp / STRATA_POLY_DRAW_TEMP: DFlash2 draw temperature scale
+    int batch_mtp_cap = 0;                // --batch-mtp-cap / STRATA_POLY_BATCH_MTP_CAP (0 = auto row budget cap)
+    uint64_t draw_round_ctr = 0;          // monotonic counter for DFlash2 Philox stream
+
+    void configure_spec(int req_mtp_window, bool lev, float draw_scale, int bm_cap) {
+        const bool is_qwen4 = engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
+        if (req_mtp_window > 0) {
+            mtp_window = std::clamp(req_mtp_window, 1, most);
+        } else {
+            mtp_window = std::min(most, (is_qwen4 && most >= 8) ? 8 : kBlockWindow);
+        }
+        leviathan = lev;
+        draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
+        batch_mtp_cap = std::max(0, bm_cap);
+        float cpu_scale = 1.0f;
+        if (engine.total_experts() > 0 && engine.outside_gib() > 0.01) {
+            const float spill = 1.0f - (float) engine.cached_experts() / (float) engine.total_experts();
+            const float frac = std::clamp((spill - 0.15f) / 0.65f, 0.0f, 1.0f);
+            cpu_scale = 1.0f + 0.5f * frac;
+        }
+        guesses.set_mtp_cpu_scale(cpu_scale);
+    }
 
     static uint64_t min_free_mib_to_bytes(int64_t mib) {
         const uint64_t clamped = (uint64_t) std::max<int64_t>(mib, 0);
@@ -765,8 +790,18 @@ struct Session {
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
-            const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
-            const bool use_dcut = engine.guesses_at_once() && Guesses::dcut_enabled();
+            const int block_window = engine.guesses_at_once() ? most : mtp_window;
+            const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
+            const bool use_dcut = engine.guesses_at_once() && !use_leviathan && Guesses::dcut_enabled();
+            const int mtp_cum_env = Guesses::mtp_cum_env();
+            const bool use_mtp_cum =
+                !engine.guesses_at_once() && (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
+            const uint64_t lev_seed = use_leviathan ? (s.seed != 0 ? (uint64_t) s.seed : rng()) : 0ull;
+            struct DrawCtxGuard {
+                ~DrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
+            } draw_ctx_guard;
+            strata::poly::dflash2_draw_context().clear();
+            guesses.reset_mtp_request();
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
@@ -775,7 +810,8 @@ struct Session {
                 maybe_shrink_host_ram(false);
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
-                const bool room = engine.pos() + most <= engine.max_context();
+                const int64_t draft_pos = engine.pos();
+                const bool room = draft_pos + most <= engine.max_context();
                 const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 const int match = repeats.last_match();
                 const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
@@ -791,13 +827,24 @@ struct Session {
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
                 };
                 const bool have_prefetched =
-                    prefetched_draft && prefetched_anchor == t && prefetched_pos == engine.pos() && engine.fused_draft_ready();
+                    prefetched_draft && prefetched_anchor == t && prefetched_pos == draft_pos && engine.fused_draft_ready();
                 prefetched_draft = false;
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 int dcut_sent = 0;
                 if (ask) {
                     const int max_d = std::min(most, block_window) - 1;
                     int n_d = 0;
+                    if (engine.guesses_at_once()) {
+                        auto& dctx = strata::poly::dflash2_draw_context();
+                        if (use_leviathan && draw_temp_scale > 0.f) {
+                            dctx.temperature = s.temperature * draw_temp_scale;
+                            dctx.seed = lev_seed;
+                            dctx.counter = ((uint64_t) draft_pos << 4) + (draw_round_ctr++ << 3);
+                            dctx.valid = false;
+                        } else {
+                            dctx.clear();
+                        }
+                    }
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
@@ -825,6 +872,16 @@ struct Session {
                             d[n_d] = engine.block_token(i);
                             if (!guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
                             ++n_d;
+                        }
+                    } else if (use_mtp_cum) {
+                        // Separate MTP cumulative confidence bins (Basalt c30aefe1) + measured cost-aware rate gate:
+                        // extends up to window 8 on high-confidence chains while trimming tail drafts that fail either
+                        // the adaptive cumulative threshold or marginal verify cost-rate.
+                        for (int32_t from = t; n_d < max_d && guesses.mtp_wants(n_d); from = d[n_d++]) {
+                            float p = 0.f;
+                            const Clock::time_point asked_at = Clock::now();
+                            d[n_d] = engine.draft(from, n_d, &p);
+                            if (!guesses.mtp_takes(n_d, p, ms_since(asked_at))) break;
                         }
                     } else {
                         for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
@@ -889,14 +946,46 @@ struct Session {
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
-                t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
-                    t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                if (use_leviathan) {
+                    const auto& dctx = strata::poly::dflash2_draw_context();
+                    const bool have_df2_q = engine.guesses_at_once() && !use.lookup && dctx.valid &&
+                                            dctx.pos == draft_pos && dctx.anchor == w[0] && dctx.n_drafts >= use.t - 1;
+                    bool accepted_all = true;
+                    for (int j = 0; j < use.t - 1; ++j) {
+                        const int32_t draft_tok = w[j + 1];
+                        const float* lg = engine.logits_of(j);
+                        picked_from = lg;
+                        const int32_t* q_ids = have_df2_q ? (dctx.q_ids + j * dctx.top_k) : nullptr;
+                        const float* q_p = have_df2_q ? (dctx.q_p + j * dctx.top_k) : nullptr;
+                        const int q_n = have_df2_q ? dctx.top_k : 0;
+                        int32_t tok_out = 0;
+                        const bool acc = sampler.verify_leviathan(lg, engine.n_vocab(), s, history, rng, draft_tok,
+                                                                  q_ids, q_p, q_n, tok_out);
+                        t = tok_out;
+                        if (acc) {
+                            more = show(t);
+                            if (!more) {
+                                accepted_all = false;
+                                break;
+                            }
+                            ++right;
+                        } else {
+                            accepted_all = false;
+                            break;
+                        }
+                    }
+                    if (accepted_all) t = pick(engine.logits_of(right));
+                } else {
+                    t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
+                        t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                }
                 engine.keep(right + 1);
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
+                if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
                 if (!more) break;
@@ -1387,9 +1476,10 @@ int serve(Session& ss) {
     // A token for every slot that writes: BT <slot> <token> each, and BDONE <slot> <produced> <finish> <ms> for a
     // slot that ends with it.  False when the engine failed, which leaves it in no known state.
     std::vector<Sampler> samplers(slots.size());
-    std::vector<int> seqs, kept, row_of;
-    std::vector<int32_t> feed, guess, picked;
-    std::vector<size_t> which;
+    std::vector<int> seqs, kept, row_of, draft_seqs;
+    std::vector<int32_t> feed, guess, picked, draft_feed, draft_out;
+    std::vector<size_t> which, draft_idx;
+    size_t batch_mtp_rr = 0;
     const auto step = [&] {
         seqs.clear();
         feed.clear();
@@ -1407,12 +1497,34 @@ int serve(Session& ss) {
         const bool on_card = std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
         try {
             if (guessing) {
-                guess.resize(seqs.size());
-                engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
-                // a step of more rows reads them as a prompt batch, whose kernels round otherwise: the slots past
-                // that many check no guess this step
-                for (size_t i = 0, rows = seqs.size(); i < guess.size(); ++i)
-                    if (guess[i] >= 0 && (int) ++rows > engine.step_rows_alone()) guess[i] = -1;
+                // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
+                // already finishing on feed[i]), rotating fairly across active slots.
+                guess.assign(seqs.size(), -1);
+                const int row_budget = std::max(0, engine.step_rows_alone() - (int) seqs.size());
+                const int cap = ss.batch_mtp_cap > 0 ? std::min(row_budget, ss.batch_mtp_cap) : row_budget;
+                if (cap > 0 && !seqs.empty()) {
+                    draft_seqs.clear();
+                    draft_feed.clear();
+                    draft_idx.clear();
+                    const size_t n_act = seqs.size();
+                    const size_t start = batch_mtp_rr % n_act;
+                    for (size_t k = 0; k < n_act && (int) draft_seqs.size() < cap; ++k) {
+                        const size_t idx = (start + k) % n_act;
+                        const Slot& sl = slots[which[idx]];
+                        if (sl.stop || sl.produced + 1 >= sl.max_new ||
+                            (long long) sl.held.size() + 3 > engine.max_context())
+                            continue;
+                        draft_seqs.push_back(seqs[idx]);
+                        draft_feed.push_back(feed[idx]);
+                        draft_idx.push_back(idx);
+                    }
+                    if (!draft_seqs.empty()) {
+                        draft_out.resize(draft_seqs.size());
+                        engine.draft_many(draft_seqs.data(), draft_feed.data(), (int) draft_seqs.size(), draft_out.data());
+                        for (size_t j = 0; j < draft_idx.size(); ++j) guess[draft_idx[j]] = draft_out[j];
+                        batch_mtp_rr = (start + 1) % n_act;
+                    }
+                }
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
             } else {
@@ -1460,10 +1572,19 @@ int serve(Session& ss) {
                 return on_card ? engine.picked(row)
                                : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng);
             };
-            const int32_t t = pick(row_of[(size_t) i]);
+            const bool lev = ss.leviathan && !on_card && sl.s.temperature > 0.f && guessing && guess[(size_t) i] >= 0;
+            int32_t t = 0;
+            bool accepted = false;
+            if (lev) {
+                accepted = sp.verify_leviathan(engine.logits_of(row_of[(size_t) i]), engine.n_vocab(), sl.s, sl.held,
+                                               sl.rng, guess[(size_t) i], nullptr, nullptr, 0, t);
+            } else {
+                t = pick(row_of[(size_t) i]);
+                accepted = guessing && guess[(size_t) i] == t;
+            }
             picked[2 * (size_t) i] = t;
             picked[2 * (size_t) i + 1] = -1;
-            if (!guessing || guess[(size_t) i] != t || ends(sl, t)) return;
+            if (!accepted || ends(sl, t)) return;
             sl.held.push_back(t);
             picked[2 * (size_t) i + 1] = pick(row_of[(size_t) i] + 1);
             sl.held.pop_back();
@@ -2182,7 +2303,8 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
 // sequences differ in all but the model: sequence j's prompt is the first n >> 3 (K - 1 - j) tokens of --tokens' n
 // (at least 16), it is read once the others have taken j * max_new / (2K) steps, and it writes max_new - j * max_new
 // / K tokens, so that the last steps are the first sequence's alone.  Returns 1 when a token differs.
-int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger) {
+int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger,
+                int batch_mtp_cap = 0) {
     const auto read = [&](const std::vector<int32_t>& p) {
         engine.reset();
         for (size_t i = 0; i < p.size(); i += (size_t) engine.max_rows()) {
@@ -2235,8 +2357,10 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     // that has its max_new tokens leaves the steps
     const bool guessing = engine.steps_guesses();
     long long steps = 0, offered = 0, right = 0;
-    std::vector<int> live, kept;
-    std::vector<int32_t> feed, guess;
+    std::vector<int> live, kept, draft_live;
+    std::vector<int32_t> feed, guess, draft_feed, draft_out;
+    std::vector<size_t> draft_idx;
+    size_t rr = 0;
     long long tokens = 0;
     while (true) {
         if (stagger) join(steps);
@@ -2251,13 +2375,32 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
             }
         if (live.empty()) break;
         if (guessing) {
-            guess.resize(live.size());
-            engine.draft_many(live.data(), feed.data(), (int) live.size(), guess.data());
-            for (size_t i = 0, rows = live.size(); i < live.size(); ++i) {
-                if ((long long) got[(size_t) live[i] - 1].size() >= wants[(size_t) live[i] - 1])
-                    guess[i] = -1;   // no token wanted after
-                if (guess[i] >= 0 && (int) ++rows > engine.step_rows_alone()) guess[i] = -1;   // as the batch loop
-                offered += guess[i] >= 0;
+            // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
+            guess.assign(live.size(), -1);
+            const int row_budget = std::max(0, engine.step_rows_alone() - (int) live.size());
+            const int cap = batch_mtp_cap > 0 ? std::min(row_budget, batch_mtp_cap) : row_budget;
+            if (cap > 0 && !live.empty()) {
+                draft_live.clear();
+                draft_feed.clear();
+                draft_idx.clear();
+                const size_t n_live = live.size();
+                const size_t start = rr % n_live;
+                for (size_t m = 0; m < n_live && (int) draft_live.size() < cap; ++m) {
+                    const size_t idx = (start + m) % n_live;
+                    if ((long long) got[(size_t) live[idx] - 1].size() >= wants[(size_t) live[idx] - 1]) continue;
+                    draft_live.push_back(live[idx]);
+                    draft_feed.push_back(feed[idx]);
+                    draft_idx.push_back(idx);
+                }
+                if (!draft_live.empty()) {
+                    draft_out.resize(draft_live.size());
+                    engine.draft_many(draft_live.data(), draft_feed.data(), (int) draft_live.size(), draft_out.data());
+                    for (size_t m = 0; m < draft_idx.size(); ++m) {
+                        guess[draft_idx[m]] = draft_out[m];
+                        offered += draft_out[m] >= 0;
+                    }
+                    rr = (start + 1) % n_live;
+                }
             }
             engine.step_picks();
             engine.step(live.data(), feed.data(), (int) live.size(), guess.data());
@@ -2363,6 +2506,16 @@ void usage() {
                  "                         also STRATA_QWEN4_DRAFT_VOCAB_FILE; target head untouched)\n"
                  "  --draft-head-q4        opt-in 4-bit (Q4_0) draft LM head copy for qwen4exp DFlash2/MTP\n"
                  "                         (CUDA/HIP; also STRATA_QWEN4_DRAFT_HEAD_Q4=1; target head untouched)\n"
+                 "  --draft-screen         opt-in universal 2-bit shortlist + exact rescoring DFlash2 draft head\n"
+                 "                         (CUDA/HIP; also STRATA_POLY_DRAFT_SCREEN=1; full 248K vocab, target head untouched)\n"
+                 "  --mtp-window N         MTP draft block window size (1..--window; default: 8 on Qwen4 when --window>=8,\n"
+                 "                         else 4; also STRATA_POLY_MTP_WINDOW; 4 = legacy rollback)\n"
+                 "  --leviathan            opt-in exact Leviathan lossless rejection sampling for temperature > 0\n"
+                 "                         speculative decode (DFlash2 & MTP; also STRATA_POLY_LEVIATHAN=1)\n"
+                 "  --draw-temp F          DFlash2 draft draw temperature scale under --leviathan (default 0.4;\n"
+                 "                         also STRATA_POLY_DRAW_TEMP)\n"
+                 "  --batch-mtp-cap N      cap drafted slots per --batch-mtp step (0 = auto row budget; also\n"
+                 "                         STRATA_POLY_BATCH_MTP_CAP)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -2581,6 +2734,17 @@ int main(int argc, char** argv) {
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
+    bool want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
+    bool want_leviathan = env_flag_truthy("STRATA_POLY_LEVIATHAN");
+    int req_mtp_window = -1;   // -1 = auto (8 for Qwen4 when --window>=8, else 4)
+    if (const char* v = std::getenv("STRATA_POLY_MTP_WINDOW"); v && *v) req_mtp_window = std::atoi(v);
+    float draw_temp_scale = 0.4f;
+    if (const char* v = std::getenv("STRATA_POLY_DRAW_TEMP"); v && *v) {
+        const float x = std::strtof(v, nullptr);
+        if (std::isfinite(x) && x >= 0.f) draw_temp_scale = x;
+    }
+    int batch_mtp_cap = 0;
+    if (const char* v = std::getenv("STRATA_POLY_BATCH_MTP_CAP"); v && *v) batch_mtp_cap = std::max(0, std::atoi(v));
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
@@ -2717,6 +2881,20 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
         else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
         else if (a == "--draft-head-q4") o.draft_head_q4 = true;
+        else if (a == "--draft-screen") want_draft_screen = true;
+        else if (a == "--mtp-window") req_mtp_window = std::atoi(val());
+        else if (a == "--leviathan") want_leviathan = true;
+        else if (a == "--draw-temp") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f) {
+                std::fprintf(stderr, "strata-poly: --draw-temp %s: expected a finite number >= 0\n", raw);
+                return 2;
+            }
+            draw_temp_scale = x;
+        }
+        else if (a == "--batch-mtp-cap") batch_mtp_cap = std::max(0, std::atoi(val()));
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
@@ -2783,6 +2961,25 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: --batch takes 0 to 16, and --check-batch at most --batch prompts, each "
                              "with tokens left of --tokens\n");
         return 2;
+    }
+    if (want_draft_screen) {
+#ifdef _WIN32
+        _putenv_s("STRATA_POLY_DRAFT_SCREEN", "1");
+#else
+        setenv("STRATA_POLY_DRAFT_SCREEN", "1", 1);
+#endif
+        // Under the universal 2-bit shortlist head, bind the full target vocab (248K) automatically for DFlash2
+        // unless the user explicitly passed --draft-vocab / --draft-vocab-file / --draft-head-q4.
+        auto ends_gguf = [](const std::string& p) {
+            if (p.size() < 5) return false;
+            std::string tail = p.substr(p.size() - 5);
+            for (char& c : tail) c = (char) std::tolower((unsigned char) c);
+            return tail == ".gguf";
+        };
+        if (!o.draft_model.empty() && !ends_gguf(o.draft_model) && !o.draft_head_q4 && o.draft_vocab < 0 &&
+            o.draft_vocab_file.empty()) {
+            o.draft_vocab = 0;
+        }
     }
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
 #if defined(__linux__) && defined(PR_SET_PTRACER) && defined(PR_SET_PTRACER_ANY)
@@ -2897,10 +3094,17 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         Session ss(engine, eos, cache, lookup);
+        ss.configure_spec(req_mtp_window, want_leviathan, draw_temp_scale, batch_mtp_cap);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
         ss.trace_events = want_trace_events;
+        if (engine.drafts() && !engine.guesses_at_once() && ss.mtp_window != kBlockWindow)
+            std::fprintf(stderr, "strata-poly: MTP window %d (cumulative confidence threshold %.2f)\n",
+                         ss.mtp_window, ss.guesses.mtp_threshold());
+        if (want_leviathan)
+            std::fprintf(stderr, "strata-poly: Leviathan exact rejection sampling enabled (draw_temp_scale=%.2f)\n",
+                         ss.draw_temp_scale);
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);
@@ -2912,7 +3116,7 @@ int main(int argc, char** argv) {
                          engine.sequences() - 1);
             rc = 2;
         } else if (check > 0) {
-            rc = check_batch(engine, ids, check, max_new, stagger);
+            rc = check_batch(engine, ids, check, max_new, stagger, batch_mtp_cap);
         } else {
             Pictures pictures;
             if (!images.empty()) {

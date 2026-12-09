@@ -772,5 +772,24 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_dmtp_test COMMAND poly_dmtp_test)
     set_tests_properties(poly_dmtp_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   endif()
+
+  # W1-B SCREEN
+  target_sources(strata_poly_kernels PRIVATE src/poly/draft_head_screen.cu)
+  if(TARGET poly_dflash2_test)
+    target_sources(poly_dflash2_test PRIVATE src/poly/draft_head_screen.cu)
+  endif()
+  if(STRATA_ENABLE_CUDA)
+    set_source_files_properties(src/poly/draft_head_screen.cu PROPERTIES COMPILE_OPTIONS --use_fast_math)
+  endif()
+  if(STRATA_BUILD_TESTS)
+    add_executable(draft_head_screen_test src/poly/draft_head_screen_test.cu src/poly/draft_head_screen.cu)
+    target_include_directories(draft_head_screen_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                              ${_strata_gpu_include_directories})
+    target_link_libraries(draft_head_screen_test PRIVATE strata_kernels strata_spec ${_strata_gpu_runtime_target}
+                                                         Threads::Threads)
+    add_test(NAME draft_head_screen_test COMMAND draft_head_screen_test)
+    set_tests_properties(draft_head_screen_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
 endif()
 endmacro()
