@@ -1131,12 +1131,13 @@ int main() {
             require(eng.shrink_host_ram(kE) == 0,
                     "latched mild shrink_host_ram unexpectedly dropped pages again");
 
-            // Emergency SIZE_MAX shrink bypasses host_pages_dropped_ and host_dropped_ to drop all 4 eligible experts
-            // (covering OS mmap readahead / re-faulted pages), while still respecting L.slot[4] and locked_[5].
+            // Emergency SIZE_MAX shrink bypasses the latch and re-drops all 4 eligible experts
+            // (covering OS mmap readahead / re-faulted pages), while still respecting L.slot[4] and
+            // locked_[5]. All 4 were already dropped above, so the re-drop counts no new bytes.
             const size_t f_emerg = eng.shrink_host_ram(SIZE_MAX);
-            require(f_emerg == 4 * kE && eng.pages_dropped_latched() &&
+            require(f_emerg == 0 && eng.pages_dropped_latched() &&
                         eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
-                    "emergency shrink_host_ram(SIZE_MAX) did not bypass latch/host_dropped_");
+                    "emergency shrink_host_ram(SIZE_MAX) recounted already-dropped experts");
 
             // clear_host_dropped(il, e) after host_pages_dropped_ == true resets the latch so a subsequent mild
             // shrink can drop the re-faulted expert again.
@@ -1182,7 +1183,7 @@ int main() {
                     "mild shrink_host_ram after SIZE_MAX did not respect host_pages_dropped_ latch");
 
             // Also verify kept_ branch (without pool_) orders coldest-first without re-dropping on mild shrink,
-            // while emergency SIZE_MAX bypasses host_dropped_ and drops all 4 eligible experts.
+            // while emergency SIZE_MAX re-drops all 4 eligible experts but only counts the 2 not yet dropped.
             eng.note_host_ram_ok();
             eng.set_kept_all();
             require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(2) == 1 && eng.dropped_at(1) == 0 &&
@@ -1191,7 +1192,7 @@ int main() {
             require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 &&
                         eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0,
                     "kept_ gradual shrink did not advance to second coldest expert");
-            require(eng.shrink_host_ram(SIZE_MAX) == 4 * kE &&
+            require(eng.shrink_host_ram(SIZE_MAX) == 2 * kE &&
                         eng.dropped_at(0) == 1 && eng.dropped_at(1) == 1 &&
                         eng.dropped_at(2) == 1 && eng.dropped_at(3) == 1 &&
                         eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
