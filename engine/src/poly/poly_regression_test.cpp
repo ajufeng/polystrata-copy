@@ -2099,6 +2099,43 @@ int main() {
                    "poly.12: STRATA_QWEN4_DRAFT_VOCAB_FILE + STRATA_QWEN4_DRAFT_HEAD_Q4=1 match CLI behavior");
         }
 
+        // --batch-mtp + --draft-vocab-file + --draft-head-q4: multi-slot draft_many remaps both slots to high-ID 411
+        // while keeping target step() logits bit-exact with base_logits.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        {
+            Options o = base_q4_opts();
+            o.batch = 2;
+            o.batch_mtp = true;
+            o.draft_vocab_file = vocab_cur.string();
+            o.draft_head_q4 = true;
+            auto eng = Engine::open(o);
+            expect(eng->steps_guesses(),
+                   "qwen4 batch-mtp: steps_guesses() active with --draft-vocab-file + --draft-head-q4");
+            const int32_t p1[1] = {1};
+            const int32_t p2[1] = {3};
+            eng->bind(1);
+            eng->eval(p1, 1, false);
+            eng->bind(2);
+            eng->eval(p2, 1, false);
+            eng->bind(0);
+            const int seqs[2] = {1, 2};
+            const int32_t feed[2] = {2, 2};
+            int32_t guesses[2] = {-1, -1};
+            eng->draft_many(seqs, feed, 2, guesses);
+            eng->step(seqs, feed, 2, guesses);
+            const bool exact1 =
+                std::memcmp(eng->logits_of(0), base_logits.data(), base_logits.size() * sizeof(float)) == 0;
+            const int kept[2] = {2, 1};
+            eng->keep_step(kept);
+            eng->bind(1);
+            const int64_t pos1 = eng->pos();
+            eng->bind(2);
+            const int64_t pos2 = eng->pos();
+            expect(guesses[0] == 411 && guesses[1] == 411 && exact1 && pos1 == 3 && pos2 == 2,
+                   "qwen4 batch-mtp: draft_many remaps to 411 and step/keep_step settle positions cleanly");
+        }
+#endif
+
         // Fast-fail illegal parameter combinations
         auto expect_reject = [&](const Options& o, const char* substr, const char* label) {
             bool rejected = false;
@@ -2505,6 +2542,254 @@ int main() {
                           "#496: reject --ple-gguf on Qwen4 model without PLE");
         expect_ple_reject(gemma_path, ext_f32.string(), "supported only for qwen4exp",
                           "#496: reject --ple-gguf on non-qwen4exp model");
+    }
+
+    // ---- Qwen4 --batch-mtp: full GDN + PLE + QSA + 4-stream MTP multi-slot speculative decoding ----
+    {
+        constexpr uint32_t kTrunk = 2, kNextn = 1, kAll = kTrunk + kNextn;
+        constexpr uint32_t kEmbd = 256, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 256;
+        constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 256, kFfSh = 256;
+        constexpr uint32_t kHead = 4, kKv = 1, kDim = 64, kRot = 64;
+        constexpr uint32_t kSDim = 128, kKHeads = 1, kVHeads = 2, kDInner = 256, kConv = 4;
+        constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner;
+        constexpr uint32_t kIdxHeads = 2, kIdxDim = 128, kIdxTopK = 8;
+        constexpr uint32_t kPleNgram = 3, kPlePerGram = 2, kPleConvK = 4, kPleHeadDim = 64, kPleRows = 64;
+
+        const fs::path q4_bmtp_path = tmp.path / "qwen4_full_batch_mtp.gguf";
+        {
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.block_count", kAll);
+            m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_u32("qwen4exp.rope.dimension_count", kRot);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.state_size", kSDim);
+            m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+            m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+            m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+            m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u, 0u});
+            m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
+            m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
+            m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
+            m.add_u32_arr("qwen4exp.ple.layers", {1u});
+            m.add_u32("qwen4exp.ple.ngram_size", kPleNgram);
+            m.add_u32("qwen4exp.ple.heads_per_ngram", kPlePerGram);
+            m.add_u32("qwen4exp.ple.conv_kernel", kPleConvK);
+            m.add_u32("qwen4exp.embedding_length_per_layer_input", kPleHeadDim);
+            m.add_u32("qwen4exp.ple.eos_token_id", 0u);
+            m.add_u32_arr("qwen4exp.ple.layer_multipliers", {131u, 257u, 521u});
+            m.add_u32_arr("qwen4exp.ple.head_offsets", {0u, 16u, 32u, 48u});
+            m.add_u32_arr("qwen4exp.ple.head_vocab_sizes", {16u, 16u, 16u, 16u});
+
+            uint32_t seed = 9100;
+            m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+            m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+            m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.add_q8_0_tensor("per_layer_token_embd.weight", {kPleHeadDim, kPleRows}, ++seed);
+
+            for (uint32_t il = 0; il < kAll; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+                m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+                if (il == 1) {
+                    m.add_q8_0_tensor(p + "ple_key.weight", {kEmbd, kHcDim}, ++seed);
+                    m.add_q8_0_tensor(p + "ple_value.weight", {kEmbd, kEmbd}, ++seed);
+                    m.add_f32_tensor(p + "ple_norm_key.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_query.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_conv.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_conv1d.weight", {kPleConvK, kHcDim}, 0.2f);
+                    m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+                    m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+                    m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+                    m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+                }
+                if (il == 0) {
+                    m.add_q8_0_tensor(p + "attn_qkv.weight", {kEmbd, kConvDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, kDInner}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_alpha.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_beta.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.15f);
+                    m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                    m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.4f);
+                    m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+                } else {
+                    m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                    m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+                }
+                m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.02f);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.02f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+            }
+            const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+            m.add_q8_0_tensor(mp + "nextn.eh_proj.weight", {2 * kEmbd, kEmbd}, ++seed);
+            m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hc_head_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.write(q4_bmtp_path);
+        }
+
+        // Gating: default OFF, --no-draft OFF, --batch > 0 + --batch-mtp ON
+        {
+            Options o;
+            o.model = q4_bmtp_path.string();
+            o.max_context = 64;
+            o.prompt_batch = 32;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.batch = 2;
+            auto e_off = Engine::open(o);
+            expect(!e_off->steps_guesses(), "qwen4 batch-mtp: steps_guesses() is false when --batch-mtp is off");
+            o.batch_mtp = true;
+            o.draft = false;
+            auto e_nodraft = Engine::open(o);
+            expect(!e_nodraft->steps_guesses(), "qwen4 batch-mtp: steps_guesses() is false with --no-draft");
+        }
+
+        const std::vector<int32_t> prompt_a = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43};         // 11 > idx_top_k=8
+        const std::vector<int32_t> prompt_b = {5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53}; // 13 > idx_top_k=8
+        constexpr int kWant = 8;
+
+        for (KvFmt kv_fmt : {KvFmt::kFp16, KvFmt::kQ8_0}) {
+            auto solo_run = [&](const std::vector<int32_t>& pr, std::vector<int32_t>& out_toks,
+                                std::vector<int32_t>& out_drafts) {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.kv_format = kv_fmt;
+                auto eng = Engine::open(o);
+                eng->eval(pr.data(), (int) pr.size(), true);
+                out_toks.clear();
+                out_drafts.clear();
+                int32_t next = most_likely(eng->logits(), eng->n_vocab());
+                out_toks.push_back(next);
+                for (int i = 1; i < kWant; ++i) {
+                    float prob = 0.f;
+                    out_drafts.push_back(eng->draft(next, 0, &prob));
+                    eng->eval(&next, 1, true);
+                    next = most_likely(eng->logits(), eng->n_vocab());
+                    out_toks.push_back(next);
+                }
+            };
+
+            std::vector<int32_t> ref_a, ref_b, draft_a, draft_b;
+            solo_run(prompt_a, ref_a, draft_a);
+            solo_run(prompt_b, ref_b, draft_b);
+
+            for (bool use_graphs : {false, true}) {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = use_graphs;
+                o.kv_grow = false;
+                o.kv_format = kv_fmt;
+                o.batch = 2;
+                o.batch_mtp = true;
+                auto eng = Engine::open(o);
+                expect(eng->steps_guesses(), "qwen4 batch-mtp: steps_guesses() active");
+
+                std::vector<int32_t> got_a, got_b;
+                eng->bind(0);
+                eng->eval(prompt_a.data(), (int) prompt_a.size(), true);
+                got_a.push_back(most_likely(eng->logits(), eng->n_vocab()));
+                eng->copy_seq(0, 1);
+
+                eng->bind(0);
+                eng->reset();
+                eng->eval(prompt_b.data(), (int) prompt_b.size(), true);
+                got_b.push_back(most_likely(eng->logits(), eng->n_vocab()));
+                eng->copy_seq(0, 2);
+
+                int round = 0;
+                bool first_draft_exact = false;
+                bool post_mixed_draft_exact = false;
+                while ((int) got_a.size() < kWant || (int) got_b.size() < kWant) {
+                    const int seqs[2] = {1, 2};
+                    const int32_t feed[2] = {got_a.back(), got_b.back()};
+                    int32_t g[2] = {-1, -1};
+                    eng->draft_many(seqs, feed, 2, g);
+                    if (round == 0) {
+                        first_draft_exact = (g[0] == draft_a[0] && g[1] == draft_b[0]);
+                    }
+                    // Exercise natural draft_many guesses, forced mixed accept/reject ({2,1}, {1,2}), and {1,1}/{2,2}.
+                    if (round == 1) {
+                        g[0] = ((int) got_a.size() < kWant) ? ref_a[got_a.size()] : g[0];
+                        g[1] = (ref_b[std::min<size_t>(got_b.size(), ref_b.size() - 1)] + 1) % (int32_t) kVocab;
+                    } else if (round == 2) {
+                        g[0] = (ref_a[std::min<size_t>(got_a.size(), ref_a.size() - 1)] + 1) % (int32_t) kVocab;
+                        g[1] = ((int) got_b.size() < kWant) ? ref_b[got_b.size()] : g[1];
+                    } else if (round == 3 && (int) got_a.size() - 1 < (int) draft_a.size() &&
+                               (int) got_b.size() - 1 < (int) draft_b.size()) {
+                        post_mixed_draft_exact =
+                            (g[0] == draft_a[got_a.size() - 1] && g[1] == draft_b[got_b.size() - 1]);
+                    }
+                    if (use_graphs) eng->step_picks();
+                    eng->step(seqs, feed, 2, g);
+                    int kept[2] = {1, 1};
+                    int row = 0;
+                    for (int s = 0; s < 2; ++s) {
+                        std::vector<int32_t>& got = (s == 0) ? got_a : got_b;
+                        const int32_t p0 = eng->picked(row);
+                        if ((int) got.size() < kWant) got.push_back(p0);
+                        if (g[s] >= 0 && p0 == g[s] && (int) got.size() < kWant) {
+                            const int32_t p1 = eng->picked(row + 1);
+                            got.push_back(p1);
+                            kept[s] = 2;
+                        }
+                        row += (g[s] >= 0) ? 2 : 1;
+                    }
+                    eng->keep_step(kept);
+                    ++round;
+                }
+                got_a.resize(kWant);
+                got_b.resize(kWant);
+                const std::string tag = std::string("qwen4 batch-mtp (") +
+                                        (kv_fmt == KvFmt::kQ8_0 ? "q8_0" : "fp16") +
+                                        (use_graphs ? ", graphs" : ", eager") + ")";
+                expect(first_draft_exact, (tag + ": initial draft_many matches solo draft()").c_str());
+                expect(post_mixed_draft_exact,
+                       (tag + ": draft_many after mixed accept/reject rollbacks matches solo draft()").c_str());
+                expect(got_a == ref_a && got_b == ref_b,
+                       (tag + ": both concurrent slots match solo greedy generation bit-for-bit").c_str());
+            }
+        }
     }
 
     // 11. PR #557: opt-in --basinkv-qsa (multi-layer QSA trunk selection, blk.40 MTP draft guard,
