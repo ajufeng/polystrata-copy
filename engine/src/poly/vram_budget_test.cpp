@@ -573,6 +573,56 @@ void test_stale_dxgi_reclaim_stops_shrink_spiral() {
     CHECK(tracker.pending_bytes() == 128 * MiB);
     tracker.note_alloc(128 * MiB);
     CHECK(tracker.pending_bytes() == 0);
+
+    // Reclaim 512 MiB then allocate 256 MiB (e.g. cover()/take_prompt()) -> once DXGI drops 256 MiB, pending == 0.
+    tracker.reset();
+    tracker.note_reclaim(true, 12000 * MiB, 512 * MiB);
+    tracker.note_alloc(256 * MiB);
+    CHECK(tracker.pending_bytes() == 256 * MiB);
+    CHECK(tracker.observe(true, 11744 * MiB) == 0);
+}
+
+void test_wddm_margin_override_changes_vmm_decisions() {
+    // Explicit STRATA_WDDM_MARGIN_MIB=0 must relax DXGI floor below reserve_bytes on VMM, while
+    // explicit STRATA_WDDM_MARGIN_MIB=2048 must enforce a 2048 MiB DXGI floor above reserve_bytes.
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 8000 * MiB;
+    snap.dxgi_usage_bytes = 7850 * MiB;  // dxgi_free = 150 MiB
+    snap.cuda_free_bytes = 2500 * MiB;   // cuda_free plenty
+
+    // Default (unset): reserve = 512 MiB -> DXGI 150 < 512 => ShrinkAndFree.
+    VramBudgetConfig cfg_def{};
+    cfg_def.wddm_active = true;
+    cfg_def.reserve_bytes = 512 * MiB;
+    cfg_def.grow_reserve_bytes = 1024 * MiB;
+    cfg_def.wddm_floor_bytes = 512 * MiB;
+    CHECK(evaluate_vram_budget(cfg_def, snap).action == VramPressureAction::ShrinkAndFree);
+    CHECK(reclaimable_cache_headroom_bytes(cfg_def, snap, 64 * MiB) == 0);
+
+    // Explicit STRATA_WDDM_MARGIN_MIB=0: DXGI floor becomes 0 -> 150 >= 0 => no DXGI ShrinkAndFree,
+    // and reclaimable headroom sees dxgi_free - 64 = 86 MiB (bounded by cuda_free - 1088 = 1412 MiB).
+    VramBudgetConfig cfg_zero = cfg_def;
+    cfg_zero.wddm_floor_override = true;
+    cfg_zero.wddm_floor_bytes = parse_wddm_vram_floor_bytes("0");
+    const VramPressureDecision d_zero = evaluate_vram_budget(cfg_zero, snap);
+    CHECK(d_zero.action == VramPressureAction::GrowCache);
+    CHECK(d_zero.effective_margin_bytes == 0);
+    CHECK(reclaimable_cache_headroom_bytes(cfg_zero, snap, 64 * MiB) == 86 * MiB);
+
+    // Explicit STRATA_WDDM_MARGIN_MIB=2048: DXGI floor becomes 2048 MiB even when reserve_bytes=512 MiB.
+    VramBudgetSnapshot snap_hi{};
+    snap_hi.dxgi_valid = true;
+    snap_hi.dxgi_budget_bytes = 10000 * MiB;
+    snap_hi.dxgi_usage_bytes = 8500 * MiB;  // dxgi_free = 1500 MiB (> 1024 grow_reserve, < 2048 override)
+    snap_hi.cuda_free_bytes = 3000 * MiB;
+    VramBudgetConfig cfg_hi = cfg_def;
+    cfg_hi.wddm_floor_override = true;
+    cfg_hi.wddm_floor_bytes = parse_wddm_vram_floor_bytes("2048");
+    const VramPressureDecision d_hi = evaluate_vram_budget(cfg_hi, snap_hi);
+    CHECK(d_hi.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d_hi.shrink_target_bytes == 548 * MiB);  // 8500 + 2048 - 10000
+    CHECK(reclaimable_cache_headroom_bytes(cfg_hi, snap_hi, 64 * MiB) == 0);
 }
 
 void test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi() {
@@ -615,6 +665,7 @@ int main() {
     test_vram_physical_sizing_free_579();
     test_wddm_margin_env_parsing();
     test_stale_dxgi_reclaim_stops_shrink_spiral();
+    test_wddm_margin_override_changes_vmm_decisions();
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);

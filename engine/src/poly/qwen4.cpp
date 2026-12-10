@@ -4801,6 +4801,11 @@ int Qwen4::next_layer(int il) {
     return il + 1;
 }
 
+bool Qwen4::can_defer_step(int il) const {
+    if (loop_on() && (il == loop_core_start_ - 1 || il == loop_core_end_ - 1)) return false;
+    return Engine::can_defer_step(il);
+}
+
 void Qwen4::apply_loop_entry(int pass, int n) {
 #if !defined(STRATA_GPU_METAL)
     const auto& PG = loop_dev_.passes[(size_t) (pass - 1)];

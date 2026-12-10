@@ -165,6 +165,22 @@ bool nvml_current_free(size_t& free_b) {
 }
 #endif
 
+bool resolve_vram_physical_opt(bool cli_flag) {
+    const auto on_word = [](const char* v) {
+        return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y' ||
+               std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0;
+    };
+    bool v = cli_flag;
+    if (const char* e = std::getenv("STRATA_VRAM_POOL_PHYSICAL"); e && *e) v = on_word(e);
+    if (const char* e = std::getenv("STRATA_VRAM_PHYSICAL"); e && *e) v = on_word(e);
+    return v;
+}
+
+std::atomic<int>& vram_physical_owners() {
+    static std::atomic<int> count{0};
+    return count;
+}
+
 // pdl_scope() for a whole pass's recording: CUDA's and HIP's (verify_kernels.cu); the Metal build has no PDL launches
 // and does not build that file, so there it is a flag nothing reads
 bool& whole_pdl_scope() {
@@ -1458,6 +1474,11 @@ Engine::~Engine() {
     vpool_.clear();
     free_h_res();
     free_next_pin();
+    if (vram_physical_owned_) {
+        vram_physical_owned_ = false;
+        if (vram_physical_owners().fetch_sub(1, std::memory_order_relaxed) == 1)
+            vram_physical_reader().store(nullptr, std::memory_order_relaxed);
+    }
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
                     ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_})
@@ -1753,7 +1774,7 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
             (void) cudaGetLastError();
             break;
         }
-        cuda_free_b = sizing_free_bytes(cuda_free_b);   // --vram-physical: the card's own free VRAM (NVML)
+        if (vram_physical_) cuda_free_b = sizing_free_bytes(cuda_free_b);   // --vram-physical: the card's own free VRAM (NVML)
         VpoolClaimStepInput in{};
         in.ignore_dxgi_budget = vram_physical_;
         in.dxgi_valid = dxgi_ok;
@@ -1886,11 +1907,15 @@ VramBudgetConfig Engine::vram_budget_config() const {
     cfg.ignore_dxgi_budget = vram_physical_;
 #ifdef _WIN32
     cfg.wddm_active = true;
-    // DXGI CurrentBudget already accounts for WDDM OS/DWM overhead; scale the WDDM shrink floor to
-    // the runtime shrink floor (capped by STRATA_WDDM_MARGIN_MIB, default 1 GiB) so 8 GB cards do not
-    // double-count a 1 GiB reserve and explicit STRATA_WDDM_MARGIN_MIB overrides align startup & runtime.
-    const uint64_t wddm_cap = parse_wddm_vram_floor_bytes(std::getenv("STRATA_WDDM_MARGIN_MIB"));
-    cfg.wddm_floor_bytes = std::min<uint64_t>(cfg.reserve_bytes, wddm_cap);
+    const char* wddm_env = std::getenv("STRATA_WDDM_MARGIN_MIB");
+    if (wddm_env && *wddm_env) {
+        cfg.wddm_floor_override = true;
+        cfg.wddm_floor_bytes = parse_wddm_vram_floor_bytes(wddm_env);
+    } else {
+        // DXGI CurrentBudget already accounts for WDDM OS/DWM overhead; scale the default WDDM shrink floor to
+        // the runtime shrink floor (capped at 1 GiB) so 8 GB cards do not double-count a 1 GiB reserve.
+        cfg.wddm_floor_bytes = std::min<uint64_t>(cfg.reserve_bytes, kDefaultWddmVramFloorBytes);
+    }
 #else
     cfg.wddm_active = false;
     cfg.wddm_floor_bytes = kDefaultWddmVramFloorBytes;
@@ -1913,7 +1938,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
     VramBudgetSnapshot snap{};
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     snap.cuda_free_bytes = free_b;
     snap.vpool_bytes = vpool_bytes();
     snap.kv_step_bytes = cur_kv_step;
@@ -2955,6 +2980,13 @@ void Engine::cover(int64_t end) {
     } catch (const std::exception& e) {
         throw KvFull(e.what());
     }
+    if (!pool_on_ || !pool_claimed_) {
+        size_t added = 0;
+        for (size_t i = 0; i < kv_.size(); ++i) {
+            if (kv_[i].mapped > prev_mapped[i]) added += kv_[i].mapped - prev_mapped[i];
+        }
+        dxgi_reclaim_.note_alloc(added);
+    }
     kv_rows_ = rows;
 }
 
@@ -3882,6 +3914,28 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (dev_ids.empty() && !o.layer_split.empty()) ck(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
     devices = std::max(devices, 1);
     if (!dev_ids.empty()) ck(cudaSetDevice(dev_ids[0]), "cudaSetDevice");   // the engine's first device
+    // Configure the process-global NVML reader BEFORE layer_starts() so `--layer-split auto --vram-physical`
+    // sizes splits from physical VRAM on first load and non-physical opens never inherit a stale reader.
+    const bool want_physical = resolve_vram_physical_opt(o.vram_physical);
+    struct OpenPhysicalGuard {
+        bool installed = false;
+        ~OpenPhysicalGuard() {
+            if (installed && vram_physical_owners().load(std::memory_order_relaxed) == 0)
+                vram_physical_reader().store(nullptr, std::memory_order_relaxed);
+        }
+    } open_phys_guard;
+    if (want_physical) {
+#if defined(STRATA_POLY_VRAM_NVML)
+        int dev = 0;
+        size_t f = 0, t = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && nvml_card_memory(dev, f, t)) {
+            vram_physical_reader().store(&nvml_current_free, std::memory_order_relaxed);
+            open_phys_guard.installed = true;
+        }
+#endif
+    } else if (vram_physical_owners().load(std::memory_order_relaxed) == 0) {
+        vram_physical_reader().store(nullptr, std::memory_order_relaxed);
+    }
     cards = o.layer_split.empty() ? 1 : devices;
     // STRATA_POLY_CARDS=N: a split's N parts on the devices there are, in turn, so that a split is tried on one card
     if (const char* v = std::getenv("STRATA_POLY_CARDS"); v && !o.layer_split.empty()) cards = std::max(1, std::atoi(v));
@@ -4187,7 +4241,7 @@ int64_t Engine::vram_free_mib() const {
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     const int64_t mib = (int64_t) (free_b >> 20);
     return next_ ? std::min(mib, next_->vram_free_mib()) : mib;
 }
@@ -4300,7 +4354,7 @@ void Engine::fill_expert_cache() {
         }
     }
 #endif
-    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     // (not what the architecture reads from its file with no page cache, direct_file_bytes(): it takes no RAM)
     const size_t all_files = gg_->bytes() + (dg_ ? dg_->bytes() : 0) + extra_file_bytes();
     const size_t ram = ram_available(), files = all_files - std::min(all_files, direct_file_bytes());
@@ -5188,6 +5242,57 @@ void Engine::resize_card_cache(int mib) {
     metal_cache_bytes_ = 0;
 #endif
     opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
+    if (pool_on_ && vmm_ && pool_claimed_) {
+        // Under --vram-pool, vmm_unmap(arena_, 0) only returns handles to vpool_ without releasing VRAM to the OS.
+        // Physically release excess handles when the requested reserve rises (e.g. elastic strata-vision) and
+        // reclaim back up to the pool cap when the reserve is lowered again.
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        int new_reserve_mib = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256)
+                                                         : default_reserve_mib(total_b, ram_tight_);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (post_cache_budget_ && opt_.vram_reserve_mib < 0 && expert_cap_ < 0 && total_b <= (size_t(10) << 30))
+            new_reserve_mib = std::max(new_reserve_mib, 512);
+#endif
+        reserve_mib_ = new_reserve_mib;
+        const size_t target_reserve = size_t(reserve_mib_) << 20;
+        const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
+        size_t avail_b = (size_t) std::min<uint64_t>(snap.cuda_free_bytes, (uint64_t) SIZE_MAX);
+        if (!vram_physical_ && snap.dxgi_valid) {
+            const uint64_t eff_usage = vram_saturating_sub(snap.dxgi_usage_bytes, snap.pending_dxgi_reclaim_bytes);
+            const size_t dxgi_room =
+                snap.dxgi_budget_bytes > eff_usage
+                    ? (size_t) std::min<uint64_t>(snap.dxgi_budget_bytes - eff_usage, (uint64_t) SIZE_MAX)
+                    : 0;
+            avail_b = std::min(avail_b, dxgi_room);
+        }
+        if (avail_b < target_reserve && !vpool_.empty()) {
+            const size_t shortfall = target_reserve - avail_b;
+            size_t rel = 0;
+            vpool_release(shortfall, &rel);
+            dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
+            if (rel > 0) vram_limiter_.reset();
+        } else if (avail_b > target_reserve + pg_) {
+            const size_t cap_total = stage_pool_bytes_ > 0 ? up_to(stage_pool_bytes_, pg_) : pool_cap_bytes_;
+            const size_t held_total = pool_bytes_total();
+            const size_t room_cap = cap_total > held_total ? cap_total - held_total : 0;
+            if (room_cap >= pg_) {
+                size_t claimed = 0;
+                const size_t limit_pool = vpool_bytes() + room_cap;
+                if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
+                    const size_t cuda_add = avail_b > target_reserve ? avail_b - target_reserve : 0;
+                    const size_t want_claim = std::min(room_cap, cuda_add);
+                    if (want_claim >= pg_) {
+                        const size_t before = vpool_.size();
+                        vpool_claim(want_claim);
+                        claimed = (vpool_.size() - before) * pg_;
+                    }
+                }
+                dxgi_reclaim_.note_alloc(claimed);
+                if (claimed > 0) vram_limiter_.reset();
+            }
+        }
+    }
     if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {   // the whole layer again, cut for the new cache below
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
         vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
@@ -5302,7 +5407,7 @@ bool Engine::mind_card_vram(bool allow_grow) {
     if (!vmm_) {   // a cache in one allocation is filled again
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-        free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+        if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
         const int64_t free = (int64_t) (free_b >> 20);   // this card's
         bool pressure = free < reserve_mib_ / 4;
 #ifdef _WIN32
@@ -5310,9 +5415,12 @@ bool Engine::mind_card_vram(bool allow_grow) {
             uint64_t budget = 0, usage = 0;
             std::string why;
             if (strata::platform::gpu_local_memory_budget(luid_, budget, usage, why)) {
-                const uint64_t wddm_cap = parse_wddm_vram_floor_bytes(std::getenv("STRATA_WDDM_MARGIN_MIB"));
+                const char* wddm_env = std::getenv("STRATA_WDDM_MARGIN_MIB");
                 const uint64_t margin =
-                    std::min<uint64_t>((uint64_t) std::max(reserve_mib_ / 2, 64) << 20, wddm_cap);
+                    (wddm_env && *wddm_env)
+                        ? parse_wddm_vram_floor_bytes(wddm_env)
+                        : std::min<uint64_t>((uint64_t) std::max(reserve_mib_ / 2, 64) << 20,
+                                             kDefaultWddmVramFloorBytes);
                 if (vram_saturating_add(usage, margin) > budget) pressure = true;
             }
         }
@@ -5360,7 +5468,7 @@ bool Engine::mind_card_vram(bool allow_grow) {
                          "arena=%zu MiB vpool=%zu MiB released=%zu MiB\n",
                          (unsigned long long) (snap.dxgi_usage_bytes >> 20),
                          (unsigned long long) (snap.dxgi_budget_bytes >> 20),
-                         vram_physical_on() ? "card_free(nvml)" : "cuda_free",
+                         (vram_physical_ && vram_physical_on()) ? "card_free(nvml)" : "cuda_free",
                          (unsigned long long) (snap.cuda_free_bytes >> 20),
                          arena_.mapped >> 20, vpool_bytes() >> 20, released >> 20);
         }
@@ -5459,13 +5567,15 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
 }
 
 size_t Engine::reclaimable_cache_headroom() {
-    const size_t slack = kArenaPiece;
+    const size_t slack = std::max(kArenaPiece, 2 * kv_step_bytes());
+    const VramBudgetConfig cfg = vram_budget_config();
+    const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
     if (pool_on_) {
+        const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+        if (dec.action == VramPressureAction::ShrinkAndFree) return 0;
         const size_t have = vpool_bytes();
         return have > slack ? have - slack : 0;
     }
-    const VramBudgetConfig cfg = vram_budget_config();
-    const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
     const uint64_t room = reclaimable_cache_headroom_bytes(cfg, snap, slack);
     return (size_t) std::min<uint64_t>(room, (uint64_t) SIZE_MAX);
 }
@@ -5507,7 +5617,7 @@ void Engine::take_prompt(int need_rows) {
         }
     }
 #endif
-    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
@@ -5525,7 +5635,10 @@ void Engine::take_prompt(int need_rows) {
         size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
         if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
         vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
+        dxgi_reclaim_.note_alloc(claimed);
     }
+    const size_t prev_prompt = prompt_map_.mapped;
+    const size_t prev_work = work_map_.mapped;
     if (need_prompt) {
         vmm_map(prompt_map_, want_bytes, SIZE_MAX, "a prompt's buffers");
         prompt_lent_ = false;
@@ -5534,6 +5647,12 @@ void Engine::take_prompt(int need_rows) {
     if (work_lent_) {
         vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
         work_lent_ = false;
+    }
+    if (!pool_on_ || !pool_claimed_) {
+        const size_t added =
+            (prompt_map_.mapped > prev_prompt ? prompt_map_.mapped - prev_prompt : 0) +
+            (work_map_.mapped > prev_work ? work_map_.mapped - prev_work : 0);
+        dxgi_reclaim_.note_alloc(added);
     }
     if (two_scratch_) use_scratch(true);
 }
@@ -5582,7 +5701,7 @@ void Engine::widen_stage(bool two_layers) {
     const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
@@ -5599,7 +5718,9 @@ void Engine::widen_stage(bool two_layers) {
         size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
         if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
         vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
+        dxgi_reclaim_.note_alloc(claimed);
     }
+    const size_t prev_stage = stage_map_.mapped;
     stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
     try {
         vmm_map(stage_map_, wide + 256 + kTail, SIZE_MAX, "the expert staging buffer");
@@ -5619,6 +5740,8 @@ void Engine::widen_stage(bool two_layers) {
             return;
         }
     }
+    if ((!pool_on_ || !pool_claimed_) && stage_map_.mapped > prev_stage)
+        dxgi_reclaim_.note_alloc(stage_map_.mapped - prev_stage);
     stage_bytes_ = wide;
     stage_two_ = wide > stage_wide1_ && stage_wide1_ > 0;
     staged_il_ = -1;
@@ -6850,14 +6973,7 @@ void Engine::load(const Options& o) {
     else if (prefill_fast_enabled()) opt_.stage_next = true;
     // STRATA_VRAM_PHYSICAL=1: --vram-physical (opt-in; default off).  STRATA_VRAM_POOL_PHYSICAL=1, the older name, is
     // the same; when both are set the new name decides.
-    {
-        const auto on_word = [](const char* v) {
-            return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y' ||
-                   std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0;
-        };
-        if (const char* v = std::getenv("STRATA_VRAM_POOL_PHYSICAL"); v && *v) opt_.vram_physical = on_word(v);
-        if (const char* v = std::getenv("STRATA_VRAM_PHYSICAL"); v && *v) opt_.vram_physical = on_word(v);
-    }
+    opt_.vram_physical = resolve_vram_physical_opt(opt_.vram_physical);
 #if !defined(STRATA_GPU_METAL)
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -7119,16 +7235,29 @@ void Engine::load(const Options& o) {
         size_t nvml_free = 0, nvml_total = 0, cuda_free = 0, cuda_total = 0;
         if (nvml_card_memory(device_, nvml_free, nvml_total)) {
             vram_physical_reader().store(&nvml_current_free, std::memory_order_relaxed);
+            if (!vram_physical_owned_) {
+                vram_physical_owned_ = true;
+                vram_physical_owners().fetch_add(1, std::memory_order_relaxed);
+            }
             OnCard here(device_, split_);
             if (cudaMemGetInfo(&cuda_free, &cuda_total) != cudaSuccess) (void) cudaGetLastError();
             std::fprintf(stderr, "strata-poly: --vram-physical: the card's free VRAM is read from NVML: %zu of %zu MiB "
                                  "free now (CUDA's figure, capped by the Windows budget: %zu MiB)\n",
                          nvml_free >> 20, nvml_total >> 20, cuda_free >> 20);
         } else {
+            if (!vram_physical_owned_ && vram_physical_owners().load(std::memory_order_relaxed) == 0)
+                vram_physical_reader().store(nullptr, std::memory_order_relaxed);
             std::fprintf(stderr, "strata-poly: --vram-physical: NVML did not answer (nvml.dll); free VRAM stays CUDA's "
                                  "figure, which the Windows budget caps\n");
         }
 #endif
+    } else {
+        if (vram_physical_owned_) {
+            vram_physical_owned_ = false;
+            vram_physical_owners().fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (vram_physical_owners().load(std::memory_order_relaxed) == 0)
+            vram_physical_reader().store(nullptr, std::memory_order_relaxed);
     }
     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
 
@@ -7316,7 +7445,7 @@ void Engine::load(const Options& o) {
     if (split_ && !exp_) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-        free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+        if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
         const int need = default_reserve_mib(total_b, ram_tight_);
         if (free_b <= (size_t(need) << 20))
             throw std::runtime_error("layers " + std::to_string(lo_) + " to " + std::to_string(hi_ - 1) + " leave " +
@@ -16034,7 +16163,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     const int64_t pos0 = pos_;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     const size_t room = (free_b > quarter ? free_b - quarter : 0) +
@@ -16130,7 +16259,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
@@ -16139,6 +16268,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
         held_is_budget();
         carry_cut_ += had - arena_.mapped;
     }
+    const size_t prev_carry = carry_map_.mapped;
     carry_lent_ = true;   // carry_give() gives back what was cut even if the map below fails
     try {
         vmm_map(carry_map_, bytes, SIZE_MAX, "a read's rows");
@@ -16146,6 +16276,8 @@ float* Engine::carry_take(size_t bytes, size_t most) {
         carry_give();
         return nullptr;
     }
+    if ((!pool_on_ || !pool_claimed_) && carry_map_.mapped > prev_carry)
+        dxgi_reclaim_.note_alloc(carry_map_.mapped - prev_carry);
     return (float*) carry_map_.base;
 }
 

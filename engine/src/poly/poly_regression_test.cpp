@@ -16,6 +16,7 @@
 #include "qwen4_kv_nvfp4.hpp"
 #include "sampler.hpp"
 #include "inkling2_kernels.hpp"
+#include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -4202,6 +4203,99 @@ int main() {
                 std::fprintf(stderr, "  Inkling2 right-sized prompt lending test threw: %s\n", e.what());
             }
             expect(ok, "Inkling 2 right-sized prompt_map_ bucket lending (256 -> 512 rows + lend_prompt) succeeds");
+        }
+
+        // 13e. PR #611 / --vram-pool resize_cache(): raising reserve physically releases pool handles and lowering
+        //      reserve back to -1 reclaims them; and #614 vram_physical_reader() does not leak across engines.
+        {
+            bool pool_resize_ok = false;
+            bool phys_no_leak_ok = false;
+            try {
+                // Part A: --vram-pool physical release + reclaim via resize_cache().
+                {
+                    Options o;
+                    o.model = ink_iq3s_path.string();
+                    o.max_context = 256;
+                    o.prompt_batch = 256;
+                    o.graphs = false;
+                    o.kv_grow = true;
+                    o.vram_pool = true;
+                    o.vram_reserve_mib = 256;
+                    o.threads = 2;
+                    o.kv_format = default_kv;
+
+                    auto eng = Engine::open(o);
+                    const size_t pool_init = eng->stage_vpool_bytes(0) + eng->stage_arena_bytes(0);
+                    const int64_t free_init = eng->vram_free_mib();
+                    if (pool_init >= (size_t(256) << 20)) {
+                        // Ask for 256 MiB more free VRAM than currently free -> must physically release handles.
+                        eng->resize_cache((int) (free_init + 256));
+                        const size_t pool_shrunk = eng->stage_vpool_bytes(0) + eng->stage_arena_bytes(0);
+                        // Restore startup reserve -> must reclaim handles back into the pool.
+                        eng->resize_cache(-1);
+                        const size_t pool_restored = eng->stage_vpool_bytes(0) + eng->stage_arena_bytes(0);
+                        pool_resize_ok = (pool_shrunk + (size_t(128) << 20) <= pool_init) &&
+                                         (pool_restored >= pool_shrunk + (size_t(128) << 20)) &&
+                                         cudaGetLastError() == cudaSuccess;
+                        if (!pool_resize_ok)
+                            std::fprintf(stderr, "  pool resize failed: init=%zu MiB shrunk=%zu MiB restored=%zu MiB\n",
+                                         pool_init >> 20, pool_shrunk >> 20, pool_restored >> 20);
+                    } else {
+                        // VMM unavailable or tiny free VRAM: skip shrinking assertion cleanly if no pool claimed.
+                        pool_resize_ok = (cudaGetLastError() == cudaSuccess);
+                    }
+                }
+                // Part B: vram_physical=true followed by vram_physical=false (and a pre-populated stale reader)
+                // must never leak vram_physical_reader() into a non-physical engine.
+                {
+                    auto dummy_reader = +[](size_t& f) -> bool {
+                        f = size_t(1234) << 20;
+                        return true;
+                    };
+                    vram_physical_reader().store(dummy_reader, std::memory_order_relaxed);
+                    {
+                        Options o;
+                        o.model = ink_iq3s_path.string();
+                        o.max_context = 128;
+                        o.prompt_batch = 128;
+                        o.graphs = false;
+                        o.vram_physical = false;
+                        o.threads = 2;
+                        o.kv_format = default_kv;
+                        auto eng_non_phys = Engine::open(o);
+                        phys_no_leak_ok = !vram_physical_on();
+                    }
+                    {
+                        Options o;
+                        o.model = ink_iq3s_path.string();
+                        o.max_context = 128;
+                        o.prompt_batch = 128;
+                        o.graphs = false;
+                        o.vram_physical = true;
+                        o.threads = 2;
+                        o.kv_format = default_kv;
+                        auto eng_phys = Engine::open(o);
+                    }
+                    // After eng_phys is destroyed, process-global reader must be cleared.
+                    phys_no_leak_ok = phys_no_leak_ok && !vram_physical_on();
+                    {
+                        Options o;
+                        o.model = ink_iq3s_path.string();
+                        o.max_context = 128;
+                        o.prompt_batch = 128;
+                        o.graphs = false;
+                        o.vram_physical = false;
+                        o.threads = 2;
+                        o.kv_format = default_kv;
+                        auto eng_after = Engine::open(o);
+                        phys_no_leak_ok = phys_no_leak_ok && !vram_physical_on() && cudaGetLastError() == cudaSuccess;
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  pool resize / vram_physical test threw: %s\n", e.what());
+            }
+            expect(pool_resize_ok, "PR #611: --vram-pool resize_cache() physically releases and reclaims pool handles");
+            expect(phys_no_leak_ok, "#614/#579: vram_physical_reader() does not leak across Engine lifecycles");
         }
     }
 

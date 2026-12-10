@@ -1519,6 +1519,7 @@ protected:
     bool pool_claimed_ = false;  ///< fill_expert_cache() has claimed the pool
     bool vpool_renewed_ = false; ///< --vram-physical: the pool's unmappable handles were made again once (vmm_map())
     bool vram_physical_ = false; ///< --vram-physical: ignore the Windows DXGI budget; sizing reads NVML where it answers
+    bool vram_physical_owned_ = false; ///< this Engine incremented vram_physical_owners() for process-global NVML reader
     size_t pg_ = 0;              ///< the pool's handle size
     size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
     std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped

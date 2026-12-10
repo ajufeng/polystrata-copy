@@ -133,6 +133,7 @@ protected:
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
+    bool can_defer_step(int il) const override;
     void apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) override;
 #if !defined(STRATA_GPU_METAL)
     void bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) override;

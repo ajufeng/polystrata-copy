@@ -10823,8 +10823,7 @@ def get_poly_prebuilt(gpu) -> bool:
         warn(f"the ready-made strata-poly does not start on this Linux ({why}): it is compiled here instead")
         shutil.rmtree(tmp, ignore_errors=True)
         return False
-    for p in tmp.iterdir():
-        p.replace(eng / p.name)
+    install_unpacked(tmp, eng)
     shutil.rmtree(tmp, ignore_errors=True)
     ok(f"ready-made strata-poly for {', '.join(f'sm_{x}' for x in sorted(archs))} (CUDA {new.get('cuda', '?')})")
     return True

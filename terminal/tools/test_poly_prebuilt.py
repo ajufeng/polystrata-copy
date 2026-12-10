@@ -175,6 +175,25 @@ class PolyPrebuilt(unittest.TestCase):
         self.assertIn("-DSTRATA_EXPERIMENTAL_SM60=ON", made["strata-poly"])
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61", made["strata-poly"])
 
+    def test_upgrade_replaces_existing_profiles_directory(self):
+        # Upgrading an install that already contains profiles/qwen4exp-40x256.prof must not crash on Path.replace().
+        self.eng.mkdir(parents=True, exist_ok=True)
+        (self.eng / setup.POLY_EXE).write_text("old engine")
+        (self.eng / "BUILD.json").write_text(json.dumps({"source": "release", "archs": [89], "src": "older"}))
+        (self.eng / "profiles").mkdir()
+        (self.eng / "profiles" / "qwen4exp-40x256.prof").write_text("old profile")
+        with zipfile.ZipFile(self.rel / setup.POLY_ASSET.format(src=SRC), "w") as f:
+            f.writestr(setup.POLY_EXE, "new engine")
+            f.writestr(setup.VEXE, "new encoder")
+            f.writestr("profiles/qwen4exp-40x256.prof", "new profile")
+            f.writestr("BUILD.json", json.dumps({"source": "release", "archs": [75, 80, 86, 89, 120],
+                                                 "cuda": "13.0", "src": SRC, "vision_src": SRC}))
+        self.assertTrue(setup.get_poly_prebuilt(GPU))
+        self.assertEqual((self.eng / setup.POLY_EXE).read_text(), "new engine")
+        self.assertEqual((self.eng / "profiles" / "qwen4exp-40x256.prof").read_text(), "new profile")
+        self.assertEqual((self.eng / setup.PREVIOUS_ENGINE / "profiles" / "qwen4exp-40x256.prof").read_text(),
+                         "old profile")
+
 
 class OnLinux(unittest.TestCase):
     """#181: on x86-64 Linux the release's tarball of this source is installed the same way, when its programs start
@@ -222,6 +241,29 @@ class OnLinux(unittest.TestCase):
     def test_none_on_arm64(self):
         with mock.patch.object(setup, "is_arm64", lambda: True):
             self.assertFalse(setup.get_poly_prebuilt(GPU))
+
+    def test_upgrade_replaces_existing_profiles_directory_on_linux(self):
+        self.eng.mkdir(parents=True, exist_ok=True)
+        (self.eng / setup.POLY_EXE).write_text("old engine")
+        (self.eng / "BUILD.json").write_text(json.dumps({"source": "release", "archs": [89], "src": "older"}))
+        (self.eng / "profiles").mkdir()
+        (self.eng / "profiles" / "qwen4exp-40x256.prof").write_text("old profile")
+        asset = "strata-poly-linux-x64-cuda13-{src}.tar.gz"
+        with tarfile.open(self.rel / asset.format(src=SRC), "w:gz") as t:
+            for name, data in (
+                (setup.POLY_EXE, b"new engine"),
+                (setup.VEXE, b"new encoder"),
+                ("profiles/qwen4exp-40x256.prof", b"new profile"),
+                ("BUILD.json", json.dumps({"source": "release", "archs": [75, 80, 86, 89, 120], "cuda": "13.0",
+                                           "src": SRC, "vision_src": SRC, "platform": "linux-x64"}).encode()),
+            ):
+                info = tarfile.TarInfo("./" + name)
+                info.size, info.mode = len(data), 0o755 if name in (setup.POLY_EXE, setup.VEXE) else 0o644
+                t.addfile(info, io.BytesIO(data))
+        self.assertTrue(setup.get_poly_prebuilt(GPU))
+        self.assertEqual((self.eng / "profiles" / "qwen4exp-40x256.prof").read_text(), "new profile")
+        self.assertEqual((self.eng / setup.PREVIOUS_ENGINE / "profiles" / "qwen4exp-40x256.prof").read_text(),
+                         "old profile")
 
 
 @unittest.skipUnless(os.name == "posix", "the Linux loader check runs the programs")

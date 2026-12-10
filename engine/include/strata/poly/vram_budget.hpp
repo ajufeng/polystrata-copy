@@ -40,6 +40,7 @@ struct VramBudgetConfig {
     uint64_t arena_hysteresis_bytes = kDefaultArenaHysteresisBytes;
     int64_t poll_interval_ms = kDefaultVramPollIntervalMs;
     bool wddm_active = false;
+    bool wddm_floor_override = false; // explicit STRATA_WDDM_MARGIN_MIB: overrides DXGI margin directly
     bool ignore_dxgi_budget = false;  // opt-in (--vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1): ignore DXGI budget
 };
 
@@ -75,26 +76,36 @@ struct VramPressureDecision {
 
 inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, const VramBudgetSnapshot& snap) {
     VramPressureDecision d{};
-    const uint64_t base_margin =
-        cfg.wddm_active ? std::max(cfg.reserve_bytes, cfg.wddm_floor_bytes) : cfg.reserve_bytes;
+    const bool use_dxgi = snap.dxgi_valid && !cfg.ignore_dxgi_budget;
     const uint64_t grow_base = cfg.grow_reserve_bytes > 0 ? cfg.grow_reserve_bytes : cfg.reserve_bytes;
-    const uint64_t grow_margin = cfg.wddm_active ? std::max(grow_base, cfg.wddm_floor_bytes) : grow_base;
-    d.effective_margin_bytes = base_margin;
-    d.grow_margin_bytes = grow_margin;
+    const uint64_t cuda_base_margin =
+        (cfg.wddm_active && !cfg.wddm_floor_override) ? std::max(cfg.reserve_bytes, cfg.wddm_floor_bytes)
+                                                      : cfg.reserve_bytes;
+    const uint64_t dxgi_base_margin =
+        (cfg.wddm_active && cfg.wddm_floor_override)
+            ? cfg.wddm_floor_bytes
+            : (cfg.wddm_active ? std::max(cfg.reserve_bytes, cfg.wddm_floor_bytes) : cfg.reserve_bytes);
+    const uint64_t cuda_grow_margin =
+        (cfg.wddm_active && !cfg.wddm_floor_override) ? std::max(grow_base, cfg.wddm_floor_bytes) : grow_base;
+    const uint64_t dxgi_grow_margin =
+        (cfg.wddm_active && cfg.wddm_floor_override)
+            ? cfg.wddm_floor_bytes
+            : (cfg.wddm_active ? std::max(grow_base, cfg.wddm_floor_bytes) : grow_base);
+    d.effective_margin_bytes = (cfg.wddm_active && cfg.wddm_floor_override && use_dxgi) ? dxgi_base_margin : cuda_base_margin;
+    d.grow_margin_bytes = (cfg.wddm_active && cfg.wddm_floor_override && use_dxgi) ? dxgi_grow_margin : cuda_grow_margin;
 
     // Unmapped vpool_ handles are already allocated from CUDA free VRAM, so only the shortfall beyond vpool_bytes
     // reduces cuda_free_bytes; however cuMemMap on Windows WDDM commits into DXGI CurrentUsage up to extra_need_bytes.
-    const bool use_dxgi = snap.dxgi_valid && !cfg.ignore_dxgi_budget;
     const uint64_t from_vpool = std::min(snap.vpool_bytes, snap.extra_need_bytes);
     const uint64_t cuda_new_need = vram_saturating_sub(snap.extra_need_bytes, from_vpool);
 
     const uint64_t effective_dxgi_usage =
         vram_saturating_sub(snap.dxgi_usage_bytes, snap.pending_dxgi_reclaim_bytes);
     const uint64_t dxgi_req = vram_saturating_add(
-        effective_dxgi_usage, vram_saturating_add(base_margin, snap.extra_need_bytes));
+        effective_dxgi_usage, vram_saturating_add(dxgi_base_margin, snap.extra_need_bytes));
     const uint64_t dxgi_over = use_dxgi ? vram_saturating_sub(dxgi_req, snap.dxgi_budget_bytes) : 0;
 
-    const uint64_t cuda_req = vram_saturating_add(base_margin, cuda_new_need);
+    const uint64_t cuda_req = vram_saturating_add(cuda_base_margin, cuda_new_need);
     const uint64_t cuda_over = vram_saturating_sub(cuda_req, snap.cuda_free_bytes);
 
     const uint64_t deficit = std::max(dxgi_over, cuda_over);
@@ -109,14 +120,15 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
 
     d.can_cover_need = true;
     const uint64_t slack = vram_saturating_mul(2, snap.kv_step_bytes);
-    const uint64_t keep_with_slack = vram_saturating_add(grow_margin, slack);
+    const uint64_t dxgi_keep_with_slack = vram_saturating_add(dxgi_grow_margin, slack);
+    const uint64_t cuda_keep_with_slack = vram_saturating_add(cuda_grow_margin, slack);
 
     const uint64_t dxgi_headroom =
         use_dxgi ? vram_saturating_sub(snap.dxgi_budget_bytes,
-                                       vram_saturating_add(snap.dxgi_usage_bytes, keep_with_slack))
+                                       vram_saturating_add(snap.dxgi_usage_bytes, dxgi_keep_with_slack))
                  : std::numeric_limits<uint64_t>::max();
     const uint64_t cuda_available = vram_saturating_add(snap.cuda_free_bytes, snap.vpool_bytes);
-    const uint64_t cuda_headroom = vram_saturating_sub(cuda_available, keep_with_slack);
+    const uint64_t cuda_headroom = vram_saturating_sub(cuda_available, cuda_keep_with_slack);
     const uint64_t headroom = std::min(dxgi_headroom, cuda_headroom);
 
     if (headroom >= cfg.arena_hysteresis_bytes && cfg.arena_hysteresis_bytes > 0) {
@@ -136,15 +148,22 @@ inline uint64_t reclaimable_cache_headroom_bytes(const VramBudgetConfig& cfg,
                                                  size_t slack_bytes) {
     const uint64_t grow_base = cfg.grow_reserve_bytes > 0 ? cfg.grow_reserve_bytes : cfg.reserve_bytes;
     const bool use_dxgi = snap.dxgi_valid && !cfg.ignore_dxgi_budget;
-    const uint64_t floor_base =
-        (cfg.wddm_active && use_dxgi) ? std::max(grow_base, cfg.wddm_floor_bytes) : grow_base;
-    const uint64_t floor = vram_saturating_add(floor_base, static_cast<uint64_t>(slack_bytes));
-    uint64_t room = vram_saturating_sub(snap.cuda_free_bytes, floor);
+    const uint64_t cuda_floor_base =
+        (cfg.wddm_active && !cfg.wddm_floor_override && use_dxgi) ? std::max(grow_base, cfg.wddm_floor_bytes)
+                                                                  : grow_base;
+    const uint64_t dxgi_floor_base =
+        (cfg.wddm_active && cfg.wddm_floor_override)
+            ? cfg.wddm_floor_bytes
+            : (cfg.wddm_active ? std::max(grow_base, cfg.wddm_floor_bytes) : grow_base);
+    const uint64_t cuda_floor = vram_saturating_add(cuda_floor_base, static_cast<uint64_t>(slack_bytes));
+    uint64_t room = vram_saturating_sub(snap.cuda_free_bytes, cuda_floor);
     if (use_dxgi) {
         // Prompt-reclaim growth must use raw DXGI usage (never pending_dxgi_reclaim_bytes) and honor
-        // grow_reserve_bytes so end_read()/narrow_stage() cannot re-grow into mind_card_vram()'s reserve band.
+        // grow_reserve_bytes (or explicit STRATA_WDDM_MARGIN_MIB) so end_read()/narrow_stage() cannot re-grow into
+        // mind_card_vram()'s reserve band.
+        const uint64_t dxgi_floor = vram_saturating_add(dxgi_floor_base, static_cast<uint64_t>(slack_bytes));
         const uint64_t dxgi_free = vram_saturating_sub(snap.dxgi_budget_bytes, snap.dxgi_usage_bytes);
-        const uint64_t dxgi_room = vram_saturating_sub(dxgi_free, floor);
+        const uint64_t dxgi_room = vram_saturating_sub(dxgi_free, dxgi_floor);
         room = std::min(room, dxgi_room);
     }
     return room;
