@@ -98,9 +98,11 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include <malloc.h>
 #include <psapi.h>
 #endif
-#ifdef __APPLE__
+#if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #endif
 
 namespace strata::poly {
@@ -2280,22 +2282,121 @@ void Engine::vmm_free(Mapped& m) {
 #if defined(STRATA_GPU_METAL)
 namespace {
 constexpr size_t kMetalHostReserve = size_t(4) << 30;
+constexpr uint64_t kMetalSmallRamBytes = uint64_t(24) << 30;
+constexpr uint64_t kMetal16GbRamBytes = uint64_t(16) << 30;
+constexpr size_t kMetal16GbHostReserve = size_t(1536) << 20;
+constexpr size_t kMetalSmallInitCushion = size_t(128) << 20;
 constexpr size_t kMetalGrowthMargin = size_t(512) << 20;
 constexpr size_t kMetalRefillCushion = size_t(256) << 20;
+}
+
+uint64_t Engine::metal_system_ram_bytes() {
+    static const uint64_t ram = [] {
+#if defined(__APPLE__)
+        uint64_t mem = 0;
+        size_t len = sizeof(mem);
+        if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && len == sizeof(mem)) return mem;
+#endif
+        return uint64_t(0);
+    }();
+    return ram;
+}
+
+std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
+    std::optional<uint64_t> file_backed_avail,
+    uint64_t total_ram,
+    uint64_t wired_bytes,
+    uint64_t reclaimable_bytes) {
+    if (!file_backed_avail || total_ram == 0) return file_backed_avail;
+    // Hard OOM / external-GPU-pressure guard: if wired pages exceed 55% of RAM, stay strictly on conservative
+    // free + file-backed availability so balanced Metal backs off before hitting IOGPU OOM.
+    const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
+    if (wired_bytes > wired_limit) return file_backed_avail;
+    const uint64_t non_wired = total_ram > wired_bytes ? total_ram - wired_bytes : 0;
+    const uint64_t reclaim = std::min(reclaimable_bytes, non_wired);
+    return std::min(non_wired, std::max(*file_backed_avail, reclaim));
 }
 
 std::optional<uint64_t> Engine::metal_host_available() const {
     return strata::core::available_host_bytes();
 }
 
+std::optional<uint64_t> Engine::metal_small_ram_host_avail() const {
+    const auto file_backed = metal_host_available();
+    const uint64_t total_ram = metal_host_total_bytes();
+    if (!file_backed || total_ram == 0 || strata::core::memory_limit_bytes() > 0) return file_backed;
+#if defined(__APPLE__)
+    vm_statistics64_data_t vs{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS)
+        return file_backed;
+    const uint64_t pg = (uint64_t) vm_page_size;
+    const uint64_t wired = (uint64_t) vs.wire_count * pg;
+    // Note: XNU already includes speculative_count inside free_count (<mach/vm_statistics.h>).
+    const uint64_t reclaimable =
+        ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count) * pg;
+    return metal_small_ram_avail_from_vm(file_backed, total_ram, wired, reclaimable);
+#else
+    return file_backed;
+#endif
+}
+
+uint64_t Engine::metal_host_total_bytes() const {
+    return metal_system_ram_bytes();
+}
+
+size_t Engine::metal_current_allocated_bytes() const {
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
+    return total_b > free_b ? total_b - free_b : 0;
+}
+
+size_t Engine::metal_host_reserve() const {
+    if (const char* v = std::getenv("STRATA_METAL_HOST_RESERVE_MIB"); v && *v) {
+        char* end = nullptr;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (end != v && *end == '\0' && parsed >= 0 && uint64_t(parsed) <= (SIZE_MAX >> 20))
+            return size_t(parsed) << 20;
+    }
+    const uint64_t total_ram = metal_host_total_bytes();
+    if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return kMetalHostReserve;
+    if (total_ram <= kMetal16GbRamBytes) return kMetal16GbHostReserve;
+    return std::clamp<size_t>(size_t(total_ram / 8), kMetal16GbHostReserve, kMetalHostReserve);
+}
+
+size_t Engine::metal_small_ram_cap() const {
+    const uint64_t total_ram = metal_host_total_bytes();
+    if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return SIZE_MAX;
+    return size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
+}
+
 size_t Engine::metal_host_headroom() {
-    const auto memory = metal_host_available();
-    if (memory) return *memory > kMetalHostReserve ? size_t(*memory - kMetalHostReserve) : 0;
-    if (!metal_host_warning_) {
+    const size_t host_reserve = metal_host_reserve();
+    const size_t small_cap = metal_small_ram_cap();
+    size_t room = SIZE_MAX;
+    const auto memory = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+    if (memory) {
+        room = *memory > host_reserve ? size_t(*memory - host_reserve) : 0;
+    } else if (!metal_host_warning_) {
         std::fprintf(stderr, "strata-poly: host memory is unavailable; balanced Metal uses the Metal budget only\n");
         metal_host_warning_ = true;
     }
-    return SIZE_MAX;
+    if (small_cap != SIZE_MAX) {
+        const size_t used = metal_current_allocated_bytes();
+        const size_t cap_room = small_cap > used ? small_cap - used : 0;
+        if (cap_room < room) {
+            if (!metal_small_cap_logged_) {
+                std::fprintf(stderr,
+                             "strata-poly: <= 24 GiB balanced Metal budget: capping total Metal working set at "
+                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB used, %zu MiB headroom, %zu MiB host reserve)\n",
+                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), used >> 20,
+                             cap_room >> 20, host_reserve >> 20);
+                metal_small_cap_logged_ = true;
+            }
+            room = cap_room;
+        }
+    }
+    return room;
 }
 
 void Engine::metal_sync_memory() {
@@ -2355,15 +2456,33 @@ bool Engine::metal_mind_memory() {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
+    const size_t host_reserve = metal_host_reserve();
+    const size_t small_cap = metal_small_ram_cap();
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
     size_t target = available > reserve ? available - reserve : 0;
-    const auto host = metal_host_available();
+    const auto host = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
     if (host) {
         const size_t host_total = *host > SIZE_MAX - held ? SIZE_MAX : size_t(*host) + held;
-        target = std::min(target, host_total > kMetalHostReserve ? host_total - kMetalHostReserve : 0);
+        target = std::min(target, host_total > host_reserve ? host_total - host_reserve : 0);
     } else {
         (void) metal_host_headroom(); // issue the one-time fallback diagnostic
+    }
+    if (small_cap != SIZE_MAX) {
+        const size_t used = metal_current_allocated_bytes();
+        const size_t used_non_cache = used > held ? used - held : 0;
+        const size_t cap_target = small_cap > used_non_cache ? small_cap - used_non_cache : 0;
+        if (cap_target < target) {
+            if (!metal_small_cap_logged_) {
+                std::fprintf(stderr,
+                             "strata-poly: <= 24 GiB balanced Metal budget: capping total Metal working set at "
+                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB non-cache, %zu MiB max cache, %zu MiB host reserve)\n",
+                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), used_non_cache >> 20,
+                             cap_target >> 20, host_reserve >> 20);
+                metal_small_cap_logged_ = true;
+            }
+            target = cap_target;
+        }
     }
     if (target < held) {
         metal_growth_samples_ = 0;
@@ -2372,7 +2491,7 @@ bool Engine::metal_mind_memory() {
     }
     // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
     if (all_cached() || target - held < kMetalGrowthMargin + kMetalRefillCushion ||
-        (host && *host < kMetalHostReserve + kMetalGrowthMargin)) {
+        (host && *host < host_reserve + kMetalGrowthMargin)) {
         metal_growth_samples_ = 0;
         return false;
     }
@@ -4332,8 +4451,10 @@ void Engine::fill_expert_cache() {
             if (mmq_ && !stage_) metal_stage_need += stage_bytes_ + 256 + kTail + 2 * chunk_bytes_;
             if (!swap_ && opt_.expert_swaps != 0)   // -1 is decided after the cache is filled: as many as it can be
                 metal_stage_need += (size_t) (opt_.expert_swaps < 0 ? default_swaps() : opt_.expert_swaps) * slot_max_;
+            const size_t init_cushion =
+                metal_small_ram_cap() != SIZE_MAX ? kMetalSmallInitCushion : (size_t(512) << 20);
             if (metal_cache_limit_ == SIZE_MAX && !recorded_)
-                metal_stage_need += size_t(scratch_at_) * sizeof(float) + state_n_ * sizeof(float) + (size_t(512) << 20);
+                metal_stage_need += size_t(scratch_at_) * sizeof(float) + state_n_ * sizeof(float) + init_cushion;
             else if (arena > (size_t(512) << 20))
                 metal_stage_need += kMetalRefillCushion;
             arena = arena > metal_stage_need ? arena - metal_stage_need : 0;

@@ -1269,7 +1269,18 @@ protected:
     void settle_swaps();
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
+    static uint64_t metal_system_ram_bytes();
+    static std::optional<uint64_t> metal_small_ram_avail_from_vm(
+        std::optional<uint64_t> file_backed_avail,
+        uint64_t total_ram,
+        uint64_t wired_bytes,
+        uint64_t reclaimable_bytes);
     virtual std::optional<uint64_t> metal_host_available() const;
+    virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
+    virtual uint64_t metal_host_total_bytes() const;
+    virtual size_t metal_current_allocated_bytes() const;
+    size_t metal_host_reserve() const;
+    size_t metal_small_ram_cap() const;
     size_t metal_host_headroom();
     void metal_invalidate_graphs();
     void metal_sync_memory();
@@ -1282,6 +1293,7 @@ protected:
     unsigned metal_growth_samples_ = 0;
     bool metal_host_warning_ = false;
     int metal_whole_chunk_ = 0;
+    bool metal_small_cap_logged_ = false;
 #endif
 
     Options opt_;

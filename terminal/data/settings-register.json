@@ -22393,6 +22393,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_HOST_RESERVE_MIB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 1849,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Override balanced Metal host memory reserve in MiB (default: 4096 MiB on >24 GiB or unknown RAM, 1536 MiB on <=16 GiB, clamp(RAM/8, 1536 MiB, 4096 MiB) on (16, 24] GiB; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ICB",
    "backends": [
     "metal"
