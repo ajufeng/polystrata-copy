@@ -91,8 +91,8 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
         (cfg.wddm_active && cfg.wddm_floor_override)
             ? cfg.wddm_floor_bytes
             : (cfg.wddm_active ? std::max(grow_base, cfg.wddm_floor_bytes) : grow_base);
-    d.effective_margin_bytes = (cfg.wddm_active && cfg.wddm_floor_override && use_dxgi) ? dxgi_base_margin : cuda_base_margin;
-    d.grow_margin_bytes = (cfg.wddm_active && cfg.wddm_floor_override && use_dxgi) ? dxgi_grow_margin : cuda_grow_margin;
+    d.effective_margin_bytes = cuda_base_margin;
+    d.grow_margin_bytes = cuda_grow_margin;
 
     // Unmapped vpool_ handles are already allocated from CUDA free VRAM, so only the shortfall beyond vpool_bytes
     // reduces cuda_free_bytes; however cuMemMap on Windows WDDM commits into DXGI CurrentUsage up to extra_need_bytes.
@@ -200,6 +200,42 @@ inline uint64_t compute_vpool_claim_step(const VpoolClaimStepInput& in) {
         room = std::min(room, dxgi_room);
     }
     return room < in.page_bytes ? 0 : room;
+}
+
+struct VpoolResizePlan {
+    uint64_t release_bytes = 0;
+    uint64_t claim_cap_bytes = 0;
+};
+
+// Plan physical pool release or bounded reclaim during resize_card_cache() from a snapshot taken BEFORE
+// vmm_unmap(arena_, 0) so Windows WDDM DXGI CurrentUsage still reflects the expert cache that fill_expert_cache()
+// will immediately re-map.  Release credits pending_dxgi_reclaim_bytes (matching ShrinkAndFree); reclaim uses raw
+// DXGI usage and caps the claim by avail_add so WDDM cuMemCreate cannot overshoot DXGI budget.
+inline VpoolResizePlan plan_vpool_resize(const VramBudgetSnapshot& pre_unmap_snap,
+                                         bool ignore_dxgi_budget,
+                                         uint64_t target_reserve_bytes,
+                                         uint64_t page_bytes,
+                                         uint64_t room_cap_bytes) {
+    VpoolResizePlan p{};
+    const bool use_dxgi = !ignore_dxgi_budget && pre_unmap_snap.dxgi_valid;
+    uint64_t release_avail = pre_unmap_snap.cuda_free_bytes;
+    uint64_t claim_avail = pre_unmap_snap.cuda_free_bytes;
+    if (use_dxgi) {
+        const uint64_t eff_usage =
+            vram_saturating_sub(pre_unmap_snap.dxgi_usage_bytes, pre_unmap_snap.pending_dxgi_reclaim_bytes);
+        const uint64_t dxgi_release_room = vram_saturating_sub(pre_unmap_snap.dxgi_budget_bytes, eff_usage);
+        const uint64_t dxgi_raw_room =
+            vram_saturating_sub(pre_unmap_snap.dxgi_budget_bytes, pre_unmap_snap.dxgi_usage_bytes);
+        release_avail = std::min(release_avail, dxgi_release_room);
+        claim_avail = std::min(claim_avail, dxgi_raw_room);
+    }
+    if (release_avail < target_reserve_bytes) {
+        p.release_bytes = target_reserve_bytes - release_avail;
+    } else if (claim_avail > vram_saturating_add(target_reserve_bytes, page_bytes) && room_cap_bytes >= page_bytes) {
+        const uint64_t avail_add = claim_avail - target_reserve_bytes;
+        p.claim_cap_bytes = std::min(room_cap_bytes, avail_add);
+    }
+    return p;
 }
 
 class VramBudgetRateLimiter {

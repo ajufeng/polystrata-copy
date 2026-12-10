@@ -600,14 +600,14 @@ void test_wddm_margin_override_changes_vmm_decisions() {
     CHECK(evaluate_vram_budget(cfg_def, snap).action == VramPressureAction::ShrinkAndFree);
     CHECK(reclaimable_cache_headroom_bytes(cfg_def, snap, 64 * MiB) == 0);
 
-    // Explicit STRATA_WDDM_MARGIN_MIB=0: DXGI floor becomes 0 -> 150 >= 0 => no DXGI ShrinkAndFree,
-    // and reclaimable headroom sees dxgi_free - 64 = 86 MiB (bounded by cuda_free - 1088 = 1412 MiB).
+    // Explicit STRATA_WDDM_MARGIN_MIB=0: relaxes DXGI floor to 0 while keeping CUDA effective/grow margins intact.
     VramBudgetConfig cfg_zero = cfg_def;
     cfg_zero.wddm_floor_override = true;
     cfg_zero.wddm_floor_bytes = parse_wddm_vram_floor_bytes("0");
     const VramPressureDecision d_zero = evaluate_vram_budget(cfg_zero, snap);
     CHECK(d_zero.action == VramPressureAction::GrowCache);
-    CHECK(d_zero.effective_margin_bytes == 0);
+    CHECK(d_zero.effective_margin_bytes == 512 * MiB);
+    CHECK(d_zero.grow_margin_bytes == 1024 * MiB);
     CHECK(reclaimable_cache_headroom_bytes(cfg_zero, snap, 64 * MiB) == 86 * MiB);
 
     // Explicit STRATA_WDDM_MARGIN_MIB=2048: DXGI floor becomes 2048 MiB even when reserve_bytes=512 MiB.
@@ -622,7 +622,40 @@ void test_wddm_margin_override_changes_vmm_decisions() {
     const VramPressureDecision d_hi = evaluate_vram_budget(cfg_hi, snap_hi);
     CHECK(d_hi.action == VramPressureAction::ShrinkAndFree);
     CHECK(d_hi.shrink_target_bytes == 548 * MiB);  // 8500 + 2048 - 10000
+    CHECK(d_hi.effective_margin_bytes == 512 * MiB);
     CHECK(reclaimable_cache_headroom_bytes(cfg_hi, snap_hi, 64 * MiB) == 0);
+}
+
+void test_plan_vpool_resize_pre_unmap_and_bounded_reclaim() {
+    // 2B: Pre-unmap WDDM snapshot (arena still committed in DXGI CurrentUsage) detects shortfall when raising reserve
+    // for elastic vision, whereas an inflated post-unmap DXGI usage would have falsely seen surplus.
+    VramBudgetSnapshot pre_unmap{};
+    pre_unmap.dxgi_valid = true;
+    pre_unmap.dxgi_budget_bytes = 7100 * MiB;
+    pre_unmap.dxgi_usage_bytes = 6600 * MiB;  // dxgi_room = 500 MiB (arena committed)
+    pre_unmap.cuda_free_bytes = 900 * MiB;
+    const VpoolResizePlan p_shrink = plan_vpool_resize(pre_unmap, /*ignore_dxgi=*/false, 1700 * MiB, 2 * MiB, 15000 * MiB);
+    CHECK(p_shrink.release_bytes == 1200 * MiB);
+    CHECK(p_shrink.claim_cap_bytes == 0);
+
+    // 2A: Lowering reserve back down after vision exits bounds reclaim cap to raw (dxgi_room - target_reserve),
+    // ignoring stale pending_dxgi_reclaim_bytes and never passing an uncapped 15 GiB room_cap into WDDM cuMemCreate.
+    VramBudgetSnapshot after_vision{};
+    after_vision.dxgi_valid = true;
+    after_vision.dxgi_budget_bytes = 7100 * MiB;
+    after_vision.dxgi_usage_bytes = 5400 * MiB;  // raw dxgi_room = 1700 MiB
+    after_vision.pending_dxgi_reclaim_bytes = 600 * MiB;  // stale credit must NOT inflate reclaim cap
+    after_vision.cuda_free_bytes = 2500 * MiB;
+    const VpoolResizePlan p_reclaim =
+        plan_vpool_resize(after_vision, /*ignore_dxgi=*/false, 500 * MiB, 2 * MiB, 15000 * MiB);
+    CHECK(p_reclaim.release_bytes == 0);
+    CHECK(p_reclaim.claim_cap_bytes == 1200 * MiB);  // min(15000, 1700 - 500)
+
+    // Physical mode (--vram-physical): ignores DXGI and bounds reclaim by cuda_free - target_reserve.
+    const VpoolResizePlan p_phys =
+        plan_vpool_resize(after_vision, /*ignore_dxgi=*/true, 500 * MiB, 2 * MiB, 15000 * MiB);
+    CHECK(p_phys.release_bytes == 0);
+    CHECK(p_phys.claim_cap_bytes == 2000 * MiB);  // min(15000, 2500 - 500)
 }
 
 void test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi() {
@@ -666,6 +699,7 @@ int main() {
     test_wddm_margin_env_parsing();
     test_stale_dxgi_reclaim_stops_shrink_spiral();
     test_wddm_margin_override_changes_vmm_decisions();
+    test_plan_vpool_resize_pre_unmap_and_bounded_reclaim();
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);

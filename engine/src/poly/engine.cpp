@@ -4654,13 +4654,18 @@ void Engine::fill_expert_cache() {
             }
         }
 #endif
+        const size_t before_arena = arena_.mapped;
         try {
             vmm_map(arena_, arena + 256, arena_piece, "the expert cache");
         } catch (const std::runtime_error&) {   // the card may not have it all (grow_cache() is just as tolerant)
+            if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_arena)
+                dxgi_reclaim_.note_alloc(arena_.mapped - before_arena);
             arena = arena_.mapped > 256 ? arena_.mapped - 256 : 0;
             if (expert_cap_ > 0 && arena < all) short_of(arena, all);
             if (arena == 0) return;
         }
+        if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_arena)
+            dxgi_reclaim_.note_alloc(arena_.mapped - before_arena);
         exp_ = (uint8_t*) arena_.base;
         budget_ = free_b - reserve + other_rows();   // when it holds every expert, the rest goes to the rows first
         for (const Kv& k : kv_) budget_ += k.mapped;
@@ -5230,6 +5235,10 @@ void Engine::resize_card_cache(int mib) {
     prompt_cut_ = 0;
     stage_cut_ = 0;
     carry_cut_ = 0;
+    // Snapshot VRAM BEFORE vmm_unmap(arena_, 0) so Windows WDDM DXGI CurrentUsage still includes the expert cache
+    // that fill_expert_cache() will immediately re-map.
+    VramBudgetSnapshot pre_unmap_snap{};
+    if (pool_on_ && vmm_ && pool_claimed_) pre_unmap_snap = query_vram_snapshot(0, /*force=*/true);
     if (exp_ && vmm_) {
         vmm_unmap(arena_, 0);
         exp_ = nullptr;
@@ -5245,7 +5254,7 @@ void Engine::resize_card_cache(int mib) {
     if (pool_on_ && vmm_ && pool_claimed_) {
         // Under --vram-pool, vmm_unmap(arena_, 0) only returns handles to vpool_ without releasing VRAM to the OS.
         // Physically release excess handles when the requested reserve rises (e.g. elastic strata-vision) and
-        // reclaim back up to the pool cap when the reserve is lowered again.
+        // reclaim up to the DXGI/CUDA-bounded cap when the reserve is lowered again.
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         int new_reserve_mib = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256)
@@ -5256,41 +5265,27 @@ void Engine::resize_card_cache(int mib) {
 #endif
         reserve_mib_ = new_reserve_mib;
         const size_t target_reserve = size_t(reserve_mib_) << 20;
-        const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
-        size_t avail_b = (size_t) std::min<uint64_t>(snap.cuda_free_bytes, (uint64_t) SIZE_MAX);
-        if (!vram_physical_ && snap.dxgi_valid) {
-            const uint64_t eff_usage = vram_saturating_sub(snap.dxgi_usage_bytes, snap.pending_dxgi_reclaim_bytes);
-            const size_t dxgi_room =
-                snap.dxgi_budget_bytes > eff_usage
-                    ? (size_t) std::min<uint64_t>(snap.dxgi_budget_bytes - eff_usage, (uint64_t) SIZE_MAX)
-                    : 0;
-            avail_b = std::min(avail_b, dxgi_room);
-        }
-        if (avail_b < target_reserve && !vpool_.empty()) {
-            const size_t shortfall = target_reserve - avail_b;
+        const size_t cap_total = stage_pool_bytes_ > 0 ? up_to(stage_pool_bytes_, pg_) : pool_cap_bytes_;
+        const size_t held_total = pool_bytes_total();
+        const size_t room_cap = cap_total > held_total ? cap_total - held_total : 0;
+        const VpoolResizePlan plan =
+            plan_vpool_resize(pre_unmap_snap, vram_physical_, target_reserve, pg_, room_cap);
+        if (plan.release_bytes > 0 && !vpool_.empty()) {
             size_t rel = 0;
-            vpool_release(shortfall, &rel);
-            dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
+            vpool_release((size_t) std::min<uint64_t>(plan.release_bytes, (uint64_t) SIZE_MAX), &rel);
+            dxgi_reclaim_.note_reclaim(pre_unmap_snap.dxgi_valid, pre_unmap_snap.dxgi_usage_bytes, rel);
             if (rel > 0) vram_limiter_.reset();
-        } else if (avail_b > target_reserve + pg_) {
-            const size_t cap_total = stage_pool_bytes_ > 0 ? up_to(stage_pool_bytes_, pg_) : pool_cap_bytes_;
-            const size_t held_total = pool_bytes_total();
-            const size_t room_cap = cap_total > held_total ? cap_total - held_total : 0;
-            if (room_cap >= pg_) {
-                size_t claimed = 0;
-                const size_t limit_pool = vpool_bytes() + room_cap;
-                if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
-                    const size_t cuda_add = avail_b > target_reserve ? avail_b - target_reserve : 0;
-                    const size_t want_claim = std::min(room_cap, cuda_add);
-                    if (want_claim >= pg_) {
-                        const size_t before = vpool_.size();
-                        vpool_claim(want_claim);
-                        claimed = (vpool_.size() - before) * pg_;
-                    }
-                }
-                dxgi_reclaim_.note_alloc(claimed);
-                if (claimed > 0) vram_limiter_.reset();
+        } else if (plan.claim_cap_bytes >= pg_) {
+            const size_t add_cap = (size_t) std::min<uint64_t>(plan.claim_cap_bytes, (uint64_t) SIZE_MAX);
+            size_t claimed = 0;
+            const size_t limit_pool = vpool_bytes() + add_cap;
+            if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
+                const size_t before = vpool_.size();
+                vpool_claim(add_cap);
+                claimed = (vpool_.size() - before) * pg_;
             }
+            dxgi_reclaim_.note_alloc(claimed);
+            if (claimed > 0) vram_limiter_.reset();
         }
     }
     if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {   // the whole layer again, cut for the new cache below
@@ -5683,7 +5678,7 @@ void Engine::lend_prompt() {
         if (grow > 0) {
             const size_t before_grow = arena_.mapped;
             grow_cache(grow, true);
-            if (!pool_on_ && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+            if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
         } else held_is_budget();
     } else {
         held_is_budget();
@@ -5772,7 +5767,7 @@ void Engine::narrow_stage() {
         if (grow > 0) {
             const size_t before_grow = arena_.mapped;
             grow_cache(grow, true);
-            if (!pool_on_ && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+            if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
         } else held_is_budget();
     }
     stage_cut_ = 0;
@@ -5845,7 +5840,7 @@ void Engine::end_read() {
             if (grow > 0) {
                 const size_t before_grow = arena_.mapped;
                 grow_cache(grow, true);
-                if (!pool_on_ && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+                if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
             } else held_is_budget();
         }
         if (next_) next_->end_read();
@@ -16295,7 +16290,7 @@ void Engine::carry_give() {
         if (grow > 0) {
             const size_t before_grow = arena_.mapped;
             grow_cache(grow, true);
-            if (!pool_on_ && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+            if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
         } else held_is_budget();
     }
     carry_cut_ = 0;
