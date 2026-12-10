@@ -845,6 +845,34 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
     set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # W2-C Deliverable 1: Multi-segment single-launch concurrent batch attention/KV/GDN parity & CUDA Graph test
+    add_executable(multi_seg_batch_test src/poly/multi_seg_batch_test.cu)
+    target_include_directories(multi_seg_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                            ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                            ${_strata_gpu_include_directories})
+    target_link_libraries(multi_seg_batch_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_quant
+                                                       ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME multi_seg_batch_test COMMAND multi_seg_batch_test)
+    set_tests_properties(multi_seg_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # W2-C Deliverable 2: Layer-split elastic KV, startup per-card ceilings, split adaptive swaps, & pinned MTP bounce
+    add_executable(split_elastic_test src/poly/split_elastic_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+                                      src/poly/expert_card.cpp src/poly/glm5next.cpp
+                                      src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                      src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp
+                                      src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp
+                                      src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
+                                      src/core/conversation_memory.cpp)
+    target_include_directories(split_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${_strata_gpu_include_directories})
+    target_link_libraries(split_elastic_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec
+                                                     strata_quant ${_strata_gpu_blas_target}
+                                                     ${_strata_gpu_runtime_target} ${_strata_poly_driver}
+                                                     Threads::Threads)
+    _strata_poly_attach_stack(split_elastic_test)
+    add_test(NAME split_elastic_test COMMAND split_elastic_test)
+    set_tests_properties(split_elastic_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 endif()
 # W1-D WIN_DIRECT

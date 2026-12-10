@@ -207,6 +207,7 @@ struct Options {
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
+    std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -294,7 +295,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 17;
+constexpr uint32_t kPolyEngineAbiRev = 18;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -363,6 +364,19 @@ struct Image {
     const float* rows = nullptr;
 };
 
+/// Per-stage elastic KV capacity ceiling reported at startup for --layer-split runs (Basalt 10959cc1).
+struct StageKvCeiling {
+    int stage = 0;
+    int device = 0;
+    int lo_layer = 0;
+    int hi_layer = 0;
+    int64_t max_tokens = 0;         ///< max total KV tokens this stage can back across all sequences
+    int64_t coordinated_tokens = 0; ///< minimum max_tokens across all stages in the split pipeline
+    size_t kv_bytes_for_coord = 0;  ///< KV VRAM bytes this stage needs for coordinated_tokens
+    size_t spare_bytes = 0;         ///< elastic VRAM headroom (pool + evictable expert cache + free) on this stage
+    size_t row_bytes = 0;           ///< bytes per KV row on this stage across all attention layers
+};
+
 class Engine {
 public:
     Engine();
@@ -414,6 +428,20 @@ public:
     void refreeze_experts();
     /// The most tokens one eval() takes.
     int max_rows() const { return rows_; }
+    /// Per-stage elastic KV ceilings (tokens + MiB) across all split stages (or single stage if unsplit).
+    std::vector<StageKvCeiling> kv_ceilings() const;
+    int stage_count() const;
+    int stage_cached_experts(int stage) const;
+    int stage_total_experts(int stage) const;
+    bool stage_bell_active(int stage, int n = 1) const;
+    int64_t stage_swapped_experts(int stage) const;
+    int64_t stage_kv_rows(int stage) const;
+    size_t stage_vpool_bytes(int stage) const;
+    size_t stage_arena_bytes(int stage) const;
+    int mtp_bounce_cap_rows() const { return h_mtp_bounce_rows_; }
+    int mtp_bounce_last_rows() const { return mtp_bounce_last_rows_; }
+    int64_t mtp_bounce_total_rows() const { return mtp_bounce_total_rows_; }
+    int pass_rows_allocated() const { return h_pass_rows_; }
     /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the
     /// last one.
     void eval(const int32_t* tokens, int n, bool want_logits);
@@ -679,6 +707,8 @@ protected:
     virtual int draft_h_floats() const { return n_embd_; }
     /// True when the draft block reads the raw trunk residual r_ (before output_rows) instead of output_rows().
     virtual bool draft_h_from_residual() const { return false; }
+    /// True when the architecture overrides draft_rows_of() for multi-sequence --batch-mtp (e.g. Qwen4 4-stream MTP).
+    virtual bool supports_batch_draft() const { return false; }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
@@ -1516,7 +1546,7 @@ protected:
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
-    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
+    virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
@@ -1945,6 +1975,21 @@ protected:
     unsigned long long* h_mxfp8_blobs_ = nullptr;
     void* mxfp8_dec_x_ = nullptr;
     void* mxfp8_dec_h_ = nullptr;
+
+    // Layer-split elastic KV, split adaptive swaps, and bounded pinned MTP row bounce (STRATA_POLY_SPLIT_ELASTIC=1).
+    bool split_elastic_ = true;
+    size_t stage_pool_bytes_ = 0;
+    float* h_mtp_bounce_ = nullptr;
+    int h_mtp_bounce_rows_ = 0;
+    int mtp_bounce_last_rows_ = 0;
+    int64_t mtp_bounce_total_rows_ = 0;
+    bool has_draft_stage() const;
+    bool swaps_in_flight() const;
+    float* pass_rows_for(int n, bool mtp_window);
+    void cover_all(int64_t end);
+    void fold_stage_use_and_rank(int written);
+    StageKvCeiling kv_ceiling_card(int stage_idx, int64_t cap_tokens = -1) const;
+    const Engine* stage_at(int stage) const;
 
 private:
     void activate_cold_pool(size_t slots, size_t alloc_bytes,

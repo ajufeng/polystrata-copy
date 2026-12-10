@@ -899,8 +899,12 @@ __global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restr
     const float d = mval / -8.0f;
     const float id = d != 0.f ? 1.0f / d : 0.0f;
     block_q4_0& b = out[(size_t) row * nb + blk];
-    const half hd = __float2half(d);
-    b.d = *reinterpret_cast<const uint16_t*>(&hd);
+    // Write block_q4_0::d via a 2-byte aligned uint16_t* store (sizeof(block_q4_0) == 18 is always even and
+    // device buffers are >= 256-byte aligned). Avoids CUDA 12.4 ptxas miscompiling packed U8 stores of half bits
+    // into F2I.U8.F16.TRUNC.NTZ.
+    const uint16_t d_bits = __half_as_ushort(__float2half(d));
+    *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + ((size_t) row * nb + blk) * sizeof(block_q4_0)) =
+        d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const float x0 = xr[j] * id + 8.5f;
@@ -934,8 +938,9 @@ __global__ void store_q4_at_kernel(const float* __restrict__ x, block_q4_0* __re
     const float d = mval / -8.0f;
     const float id = d != 0.f ? 1.0f / d : 0.0f;
     block_q4_0& b = out[(size_t) row * nb + blk];
-    const half hd = __float2half(d);
-    b.d = *reinterpret_cast<const uint16_t*>(&hd);
+    const uint16_t d_bits = __half_as_ushort(__float2half(d));
+    *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + ((size_t) row * nb + blk) * sizeof(block_q4_0)) =
+        d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const float x0 = xr[j] * id + 8.5f;

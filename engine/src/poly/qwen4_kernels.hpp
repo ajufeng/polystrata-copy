@@ -398,4 +398,104 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
                     const long long* at = nullptr);
 #endif
 
+#if !defined(STRATA_GPU_METAL)
+// ---- 12. Multi-Segment Single-Launch Concurrent Batch Windows (STRATA_POLY_MULTI_SEG_ATTN, Basalt 9dab096b/de2a5a0b) ----
+
+enum QsaSegKvMode : int {
+    kQsaSegFp16  = 0,
+    kQsaSegQ8_0  = 1,
+    kQsaSegNvfp4 = 2,
+    kQsaSegQ4_0  = 3,
+};
+
+/// Per-sequence device descriptor for one attention layer's KV & QSA indexer pools.
+/// Pre-allocated once at load (`Qwen4::on_loaded()`) so CUDA Graph capture requires zero per-step malloc/H2D.
+struct alignas(16) QsaSegSlot {
+    void*   k_primary   = nullptr;   ///< fp16: keys (uint16_t*); q8_0: k_codes (int8_t*); nvfp4: k_nvfp4; q4_0: k_q4
+    void*   v_primary   = nullptr;   ///< fp16: vals (uint16_t*); q8_0: v_codes (int8_t*); nvfp4: v_nvfp4; q4_0: v_q4
+    void*   k_aux       = nullptr;   ///< q8_0 / q4_0: k_scales (uint16_t*); else nullptr
+    void*   v_aux       = nullptr;   ///< q8_0 / q4_0: v_scales (uint16_t*); else nullptr
+    int8_t* k_q8_shadow = nullptr;   ///< q4_0 only: unpacked k_codes (int8_t*) kept coherent with k_q4
+    int8_t* v_q8_shadow = nullptr;   ///< q4_0 only: unpacked v_codes (int8_t*) kept coherent with v_q4
+    float*  idx_pool    = nullptr;   ///< QSA pooled indexer keys [max_blocks, idx_dim] (nullptr if !idx)
+    float*  idx_raw_ring = nullptr;  ///< QSA raw key ring [kIdxRawRing, idx_dim] (nullptr if !idx)
+};
+
+static constexpr int kQsaSegMaxRows = 64;
+
+/// By-value query-row -> sequence-slot mapping for multi-segment batch kernels (CUDA Graph safe).
+struct QsaSegRowMap {
+    uint8_t slot[kQsaSegMaxRows] = {};
+};
+
+/// Multi-sequence descriptor for fused GDN decode across concurrent batch slots (1 or 2 rows per seq + optional snap).
+struct Q4GdnSegs {
+    static constexpr int kMax = 32;
+    int    n_segs = 0;
+    int    first[kMax] = {};
+    int    rows[kMax] = {};
+    float* past[kMax] = {};
+    float* state[kMax] = {};
+    float* snap_past[kMax] = {};
+    float* snap_state[kMax] = {};
+};
+
+/// Returns true when STRATA_POLY_MULTI_SEG_ATTN is active (default ON on CUDA SM80+, =0 rolls back to per-slot loop).
+bool q4_multi_seg_attn_enabled();
+
+/// Test override for STRATA_POLY_MULTI_SEG_ATTN: -1 = read env, 0 = force off, 1 = force on.
+void q4_multi_seg_attn_override(int mode);
+
+/// Pre-initializes dynamic SMEM attributes (> 32 KiB for Blackwell sm_120) BEFORE CUDA Graph capture.
+void q4_seg_attn_warmup(int dev);
+
+/// Single-launch multi-sequence QSA indexer raw ring write & block-mean pool across up to kQsaSegMaxRows rows.
+void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const QsaSegSlot* d_slots,
+                           QsaSegRowMap row_map, const long long* at, int idx_dim, int idx_block, int n_rot,
+                           float theta_scale, int sections, int rows, float eps, void* stream);
+
+/// Single-launch multi-sequence K+V scatter store covering ALL 4 KV formats (fp16, q8_0, nvfp4, q4_0+q8_shadow)
+/// across up to kQsaSegMaxRows rows, reading each row's destination position from `at[2 * r]`.
+void q4_kv_store_seg(const float* k, const float* v, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                     const long long* at, int kv_mode, int n_kv, int head_dim, size_t q8_rs, int rows,
+                     void* stream);
+
+/// Single-launch multi-sequence QSA indexer block scoring across `rows` heterogeneous slots.
+/// Rows with `(at[2*r] + 1) / idx_block <= top_blocks` skip scoring cleanly (dense short rows in mixed batches).
+void q4_qsa_score_seg(const float* idx_q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                      const long long* at, float* score, int score_stride, int max_blocks,
+                      int top_blocks, int idx_heads, int idx_dim, int idx_block, int rows, void* stream);
+
+/// Single-launch multi-sequence QSA radix top-K selection across `rows` heterogeneous slots reading `at[2 * qi]`.
+/// Short rows (`nv <= top_blocks`) emit `0..pos` directly; long rows emit exact ascending top-K blocks + tail.
+void q4_qsa_topk_seg(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                     int top_blocks, int idx_block, const long long* at, int rows, void* stream);
+
+/// Single-launch multi-segment concurrent batch attention over `QsaSegSlot` for ALL 4 KV formats
+/// (fp16, q8_0, nvfp4, q4_0), supporting both dense causal (`sparse == false`) and sparse QSA (`sparse == true`),
+/// with optional fused sigmoid gate (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`).
+/// Returns true if launched, false to fall back to per-slot loop.
+bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                   const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                   float* out, float* part_buf, size_t part_floats,
+                   int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
+                   size_t q8_rs, int rows, float scale, void* stream,
+                   const float* qg = nullptr, void* q8_out = nullptr);
+
+/// Generic (arbitrary head_dim / pre-SM80 / HIP) single-launch multi-segment attention fallback.
+bool q4_seg_attend_generic(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
+                           const long long* at, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                           float* out, int kv_mode, bool sparse, int dim, int n_head, int n_kv,
+                           size_t q8_rs, int rows, float scale, void* stream,
+                           const float* qg = nullptr, void* q8_out = nullptr);
+
+/// Fused multi-sequence GDN decode for concurrent batch steps (up to 32 sequences, 1 or 2 rows/seq + optional snap).
+/// Replaces 2x q4_split_2d + conv4_silu_seqs + gdn_step_seqs_sigmoid + Q8_1 quant (7 launches -> 3 launches).
+void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                              const Q4GdnSegs& segs, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
+                              const float* dt, const float* a, const float* o_norm,
+                              float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
+                              float eps, void* stream);
+#endif
+
 }  // namespace strata::poly

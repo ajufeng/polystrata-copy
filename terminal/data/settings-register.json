@@ -37701,6 +37701,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MULTI_SEG_ATTN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_tc.cu",
+     "line": 3015,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "w2c",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "w2c",
+   "last_date": "2026-12-09",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: roll back multi-segment single-launch concurrent batch attention/KV/QSA/GDN (QsaSegSlot, covering --kv nvfp4, q8_0, q4_0, fp16 and --batch-mtp) to the per-slot loop (default ON on CUDA SM80+; engine/src/poly/qwen4_qsa_tc.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MXFP8_EXPERTS",
    "backends": [
     "cuda-hip"
@@ -38177,6 +38210,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SPLIT_ELASTIC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6113,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "w2c",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "w2c",
+   "last_date": "2026-12-09",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "0: roll back per-stage elastic KV coordination, startup per-card KV ceilings, split adaptive expert swaps/doorbell retention, and bounded pinned MTP row bounce on --layer-split runs (default ON; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_STAGED_TILES",
    "backends": [
     "cuda-hip"
@@ -38281,6 +38347,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1 (--stage-next 1): with the staging ring (--stage-ring 1) and an architecture whose prompt row tables go to the card by a kernel (kernel_tables_: Inkling 2, Qwen4 with STRATA_QWEN4_KERNEL_TABLES), a prompt read of one or two calls widens the staging buffer to two layers' experts and copies the next MoE layer's experts into the unused half while the current layer multiplies (moe_rows()). Without --stage-ring 1, each MoE layer's last call in a read copies the next MoE layer's ahead experts into the staging buffer on the upload stream (next_copy()), using two background-gathered pinned buffers where no pinned expert mirror exists (HIP, Windows without STRATA_POLY_MIRROR=1). Off by default",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_STAGE_POOL_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3327,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "list",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "w2c",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "w2c",
+   "last_date": "2026-12-09",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Comma-separated per-stage VRAM pool cap in MiB for --layer-split --vram-pool runs and GPU-0 multi-stage elastic KV tests (e.g. 48,30; unset/0 = auto; engine/src/poly/engine.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
