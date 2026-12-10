@@ -849,6 +849,19 @@ void Qwen4::load_drafter() {
 #endif
 }
 
+// Shared by CUDA/HIP and the Metal test-host build: the hc_fp8/q8_planes
+// branches stay CUDA/HIP-only (their headers are not included on Metal).
+bool Qwen4::mat_uses_q8_1(const Dev& d, int n) const noexcept {
+    if (!d.p || d.type == kTypeF32 || d.type == kTypeBF16) return false;
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+    if (d.type == hc_fp8::kTypeHcFp8) return false;
+    if (d.type == prefill_q8::kTypeQ8Planes) {
+        return !(dense_tc_ && !recording_ && dense_tc_->supported((int) d.type, d.n_in, d.n_out, n));
+    }
+#endif
+    return !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
+}
+
 #if !defined(STRATA_GPU_METAL)
 bool Qwen4::ensure_shared_draft_screen(int64_t n_rows) {
 #if !defined(STRATA_GPU_SYCL)
@@ -964,16 +977,6 @@ void Qwen4::on_draft_picked(int i) {
     dctx.valid = true;
 }
 
-bool Qwen4::mat_uses_q8_1(const Dev& d, int n) const noexcept {
-    if (!d.p || d.type == kTypeF32 || d.type == kTypeBF16) return false;
-#if !defined(STRATA_GPU_SYCL)
-    if (d.type == hc_fp8::kTypeHcFp8) return false;
-    if (d.type == prefill_q8::kTypeQ8Planes) {
-        return !(dense_tc_ && !recording_ && dense_tc_->supported((int) d.type, d.n_in, d.n_out, n));
-    }
-#endif
-    return !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
-}
 
 void Qwen4::repack_q8_planes() {
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
