@@ -26,6 +26,7 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -1253,6 +1254,26 @@ bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& erro
         error = "conversation disk store: already open";
         return false;
     }
+#if !defined(_WIN32)
+    {
+        // macOS launchd shells start with a 256 soft FD limit; a long-running
+        // daemon that parks/restores conversations (plus the host process's
+        // own files) exhausts it and manifest publishes fail with EMFILE,
+        // silently dropping disk parks. Raise the soft limit toward the
+        // hard limit once, here, where the store first needs many files.
+        struct rlimit rl {};
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            const rlim_t want = rl.rlim_max == RLIM_INFINITY
+                                    ? (rlim_t) 65536
+                                    : std::min<rlim_t>(rl.rlim_max, (rlim_t) 65536);
+            if (rl.rlim_cur < want) {
+                struct rlimit raised = rl;
+                raised.rlim_cur = want;
+                (void) ::setrlimit(RLIMIT_NOFILE, &raised);
+            }
+        }
+    }
+#endif
     if (opts.dir.empty() || !make_dirs_native(opts.dir)) {
         error = "conversation disk store: cannot create directory " + opts.dir;
         return false;
