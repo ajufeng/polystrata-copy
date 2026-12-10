@@ -6013,7 +6013,7 @@ q4_qsa_topk_seg_kernel(const float* __restrict__ score, int score_stride,
 }
 
 __global__ void __launch_bounds__(128)
-q4_gdn_conv_l2_gates_seqs_kernel(const float* __restrict__ qkv_gate, const float* __restrict__ beta_alpha,
+q4_gdn_conv_l2_gates_segs_kernel(const float* __restrict__ qkv_gate, const float* __restrict__ beta_alpha,
                                  const float* __restrict__ conv_w, const Q4GdnSegs segs,
                                  float* __restrict__ qkv_out, float* __restrict__ alpha_out, float* __restrict__ beta_out,
                                  const float* __restrict__ dt, const float* __restrict__ a,
@@ -6087,7 +6087,7 @@ q4_gdn_conv_l2_gates_seqs_kernel(const float* __restrict__ qkv_gate, const float
 
 template <int PER>
 __global__ void __launch_bounds__(128)
-q4_gdn_state_reg_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
+q4_gdn_state_reg_segs_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                              const float* __restrict__ share, const Q4GdnSegs segs, float* __restrict__ out,
                              int dim, int n_head, int k_heads) {
     pdl_trigger();
@@ -6331,17 +6331,17 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 
-    launch_pdl(q4_gdn_conv_l2_gates_seqs_kernel, dim3(conv_heads + 1, segs.n_segs), dim3(s_dim), 0, cs(stream),
+    launch_pdl(q4_gdn_conv_l2_gates_segs_kernel, dim3(conv_heads + 1, segs.n_segs), dim3(s_dim), 0, cs(stream),
                qkv_gate, beta_alpha, conv_w, segs, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
                s_dim, k_heads, v_heads, eps);
-    launched("q4_gdn_conv_l2_gates_seqs");
+    launched("q4_gdn_conv_l2_gates_segs");
 
     const int columns = std::min(s_dim, 128 / WARP);
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
-    launch_pdl(q4_gdn_state_reg_seqs_kernel<4>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
+    launch_pdl(q4_gdn_state_reg_segs_kernel<4>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
                qkv_tmp, alpha_tmp, beta_tmp, segs, out, s_dim, v_heads, k_heads);
-    launched("q4_gdn_state_reg_seqs");
+    launched("q4_gdn_state_reg_segs");
 
     if (out_xq)
         launch_pdl(q4_gdn_out_sigmoid_quant_kernel<true>, dim3(total_rows * v_heads), dim3(s_dim), 0, cs(stream),
