@@ -13,6 +13,7 @@
 #include "guesses.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/poly/cpu_topology.hpp"
 #include "strata/quant/tmac.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -3367,13 +3368,22 @@ int main(int argc, char** argv) {
         // Pages on another node than the threads are read at about two thirds of the speed.  The file cache puts a
         // page on the node of whatever read it first, so a file read back by something else lands on any.
         const bool far = engine.numa_share() > 0.0 && engine.numa_share() < 0.95;
-        if (engine.numa_node() >= 0)
+        if (engine.numa_node() >= 0 && engine.numa_reason() == strata::poly::LinuxNumaReason::kGpuNode) {
+            if (far)
+                std::fprintf(stderr, "strata-poly: the CPU threads stay on NUMA node %d (the GPU's node; the experts' "
+                                     "pages are spread across nodes, %.0f%% on the fullest)\n",
+                             engine.numa_node(), 100.0 * engine.numa_share());
+            else
+                std::fprintf(stderr, "strata-poly: the CPU threads stay on NUMA node %d (the GPU's node)\n",
+                             engine.numa_node());
+        } else if (engine.numa_node() >= 0 && engine.numa_reason() == strata::poly::LinuxNumaReason::kPageCache) {
             std::fprintf(stderr, "strata-poly: the CPU threads stay on NUMA node %d, which has %.0f%% of the experts' "
                                  "pages%s\n", engine.numa_node(), 100.0 * engine.numa_share(),
                          far ? "; the rest is read from another node, more slowly" : "");
-        else if (far)
+        } else if (far) {
             std::fprintf(stderr, "strata-poly: the experts' pages are on several NUMA nodes, %.0f%% on the fullest; "
                                  "the CPU reads the ones far from it more slowly\n", 100.0 * engine.numa_share());
+        }
         if (eos.empty())
             for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
                                     "tokenizer.ggml.eom_token_id"}) {

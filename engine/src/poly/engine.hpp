@@ -47,6 +47,7 @@ class Shards;
 class DenseTc;
 struct Likeliest;
 struct PoolClassPlan;
+enum class LinuxNumaReason : int;
 
 /// The attention caches could not grow to the rows asked for (balanced Metal: not memory enough beside the experts).
 /// The rows they hold are as they were, so a caller can end the answers that needed more and go on.
@@ -418,8 +419,9 @@ public:
         if (workers_) workers_->run(n, fn);
         else for (int i = 0; i < n; ++i) fn(i);
     }
-    /// The NUMA node the CPU threads were kept on, and the share of the experts' pages it holds; -1: no node chosen.
+    /// The NUMA node the CPU threads were kept on, why it was chosen, and the share of the experts' pages it holds; -1: no node chosen.
     int numa_node() const { return node_; }
+    LinuxNumaReason numa_reason() const { return node_reason_; }
     double numa_share() const { return node_share_; }
     int64_t pos() const { return pos_; }
     int64_t meta_u(const char* key, int64_t fallback) const;
@@ -1289,12 +1291,14 @@ protected:
     std::unique_ptr<DenseTc> dense_tc_;  ///< STRATA_POLY_DENSE_TC=1: BF16 TC GEMM for dense prefill
 #endif
     int node_ = -1;
+    LinuxNumaReason node_reason_{};
     // A layer split (open()).  The layers of the model are [lo_, hi_) here, and the engine of the next card has
     // the ones after.  A later card's engine reads its first layer's input from pass_, which the one before wrote:
     // a row of the residual a position, from pass_at_.
     int lo_ = 0, hi_ = 0;
     int end_ = -1;                        ///< what open() asked for hi_; -1: the model's end
     bool split_ = false;                  ///< one of several engines: a call sets its card first
+    std::vector<int> split_devices_;      ///< device IDs participating in a --layer-split chain (set on the first card)
     std::unique_ptr<Engine> next_;
     int64_t read_draft_calls_ = 0;               ///< read_draft_calls_for_test()
     const float* pass_ = nullptr;
