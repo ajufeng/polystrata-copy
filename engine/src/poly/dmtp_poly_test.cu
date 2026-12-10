@@ -973,10 +973,13 @@ void test_synthetic_dmtp(int dev) {
                 REQUIRE(std::abs(prob_ng[i] - prob_g[i]) < 1e-5f, "graph vs non-graph prob mismatch");
             }
             // Test warm_commit & early commit path
+            #if !defined(STRATA_GPU_METAL)
             REQUIRE(d.warm_commit(err), ("warm_commit failed: " + err).c_str());
+            #endif  // warm_commit is CUDA/HIP-only (Metal early commit is a no-op)
 
             // Test W2-A Deliverable 1: DMTP + DraftHeadScreen (shared & owned table) greedy exact parity + graph=non-graph
             // AND exact Leviathan rejection sampling statistical parity (N=4096, chi-squared & KS p > 0.05)!
+#if !defined(STRATA_GPU_METAL)
             if (wf == DmtpWeightFormat::kBF16 && l4_q8 == 0) {
                 const size_t scr_bytes = draft_head_screen_bytes(M.N, M.V);
                 void* d_shared_scr = nullptr;
@@ -1199,6 +1202,7 @@ void test_synthetic_dmtp(int dev) {
                 }
                 cudaFree(d_shared_scr);
             }
+#endif  // DraftHeadScreen is CUDA/HIP-only; Metal DMTP uses the native head
         }
     }
 
