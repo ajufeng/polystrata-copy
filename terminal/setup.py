@@ -150,8 +150,8 @@ HF_REVISIONS = {
     "ornith-ai/Ornith-1.5-122B": "dfa07bab90e90746ffbfc0b0cba3126eb9265de2",                              # 2026-10-20
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": "1ada08422e404aca51ab9df665f089f34c419c6b",           # 2026-10-13
     "bartowski/GrootTeam_Groot-19B-A3B-261023-GGUF": "0025df0d03fb385344394f4e5afd73ce47da0680",
-    "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                         # 2026-12-04
-    "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "59927ab1c064e8e822557d052bc92023ec7e26c3",            # 2026-12-06 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
+    "unsloth/Qwen4-35B-A3B-GGUF": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",                         # 2026-12-09 (2026-12-07 MTP update)
+    "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
 }
 
@@ -201,8 +201,9 @@ def file_pin(url: str):
 
 # ModelScope (www.modelscope.cn) hosts every repository above under the same name, with the same file paths and
 # sizes, and is reachable from mainland China where huggingface.co often is not.  It serves a repository's current
-# files (no pinned revision), so a file from it is checked against the SHA-256 ModelScope publishes for it, and the
-# MTP tensors against the pinned checkpoint's own hashes (tools/mtp_fetch.py).
+# files (master, no pinned revision): pinned files (REPO_PINS) are still checked against PolyStrata's fixed SHA-256
+# (and stopped before download if ModelScope's API hash already differs); unpinned files fall back to the SHA-256
+# ModelScope publishes for them, and the MTP tensors are checked against the pinned checkpoint's own hashes (tools/mtp_fetch.py).
 # --source / STRATA_SOURCE: huggingface (what auto means), or modelscope: only when asked for (a different host
 # serving current files, not our pinned revision: setup never switches to it by itself, it recommends it, #908).
 MS_DEFAULT = "https://www.modelscope.cn"
@@ -1403,35 +1404,35 @@ QWEN4_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 QWEN4_DFLASH2_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
 QWEN4_FILES = {
     "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf":
-        (12954108000, "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569"),
+        (12954108000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"),
     "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf":
-        (16161538144, "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"),
+        (16161538144, "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"),
     "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf":
-        (19360743520, "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"),
+        (19360743520, "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"),
     "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf":
-        (20516282464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
+        (20516282464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"),
     "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf":
-        (24719106144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+        (24719106144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
     "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf":
-        (30450999392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
+        (30450999392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"),
     "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf":
         (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf":
-        (40530169952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
+        (40530169952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"),
     "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf":
         (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "mtp-Qwen4-35B-A3B-Q8_0.gguf":
-        (2006805984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
+        (2006805984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"),
     "mmproj-BF16.gguf":
         (902822144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
 }
@@ -1452,13 +1453,13 @@ QWEN4_DFLASH2_FILES = {
 QWEN4_GSQ_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 QWEN4_GSQ_FILES = {
     "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf":
-        (13386391840, "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"),
+        (13386391840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"),
     "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf":
-        (14462927136, "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"),
+        (14462927136, "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8"),
     "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf":
-        (15537914144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"),
+        (15537914144, "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
     "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf":
-        (16613949728, "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"),
+        (16613949728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
     "Qwen4-35B-A3B-ngram-Q8_0.gguf":
         (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "Qwen4-35B-A3B-ngram-BF16.gguf":
@@ -4316,6 +4317,12 @@ def download(url, dst: Path, what=None):
     meta = ms_meta(*ms) if ms is not None else None
     if not total:                                  # published size also governs partial-file completion
         total = pin[0] if pin else (meta[0] if meta else 0)
+    if ms is not None and pin and meta and meta[1] and meta[1].lower() != pin[1].lower():
+        fail(f"{what or dst.name} on ModelScope master does not match the pinned SHA-256 "
+             f"(ModelScope publishes {meta[1].lower()}, PolyStrata expects {pin[1].lower()})",
+             "ModelScope serves the repository's current master revision rather than PolyStrata's pinned commit; "
+             "update PolyStrata (UPDATE.bat / git pull), or run setup with --source huggingface "
+             "(which resolves the pinned commit) or --gguf-dir")
     if pin and total and total != pin[0]:              # not the pinned file: stop before the download, not after
         fail(f"{what or dst.name} is {total:,} bytes on {url.split('/')[2]}, not the pinned {pin[0]:,}",
              "update PolyStrata (the file there has changed since this version pinned it)")
@@ -4387,7 +4394,7 @@ def whole_shard(s: Path) -> bool:
         return False
 
 
-def mark_whole_unless_pinned(shards, hf: str | None, own: bool) -> None:
+def mark_whole_unless_pinned(shards, hf: str | None, own: bool, url_for=None) -> None:
     """#173's finish mark for a file copied in by hand (it has the length its own tensor directory says), except a file with a pinned SHA-256 (#4088).
 
     A run that stopped between the rename of a finished .part and the end of verify_sha256 leaves a full-length shard with no mark. Marking it "whole"
@@ -4395,11 +4402,13 @@ def mark_whole_unless_pinned(shards, hf: str | None, own: bool) -> None:
     was written again by the next run). For a file the pin table names, leave it unmarked: download() takes its "finished by an older setup (no mark
     yet), or stopped before the check" path, hashes it, repairs the damaged parts and writes the finish mark itself. `own` is --gguf-dir: a person's
     own file is not a download and is not hash-checked here either way, so it keeps the mark; so does a file the pin table does not name, and every file of a
-    family with no Hugging Face folder of its own (`hf` None: the NVFP4 families download a file list, not shards)."""
+    family with no Hugging Face folder of its own (`hf` None: the NVFP4 families download a file list, not shards). `url_for` resolves each shard's
+    download URL when a family stores a shard under another remote name or folder (such as GSQ-RCO's shared ngram/ table)."""
     for s in shards:
         if not (s.exists() and not done(s) and whole_shard(s)):
             continue
-        if not own and hf is not None and file_pin(hf + s.name) is not None:
+        url = url_for(s.name) if url_for is not None else (hf + s.name if hf is not None else None)
+        if not own and url is not None and file_pin(url) is not None:
             continue
         try:
             mark(s, "whole (checked against its own tensor directory)")
@@ -13187,9 +13196,9 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
                 folder, shards = cand[0].parent, cand
                 ok(f"model files found in {folder}")
                 break
-    for s in shards:
-        if s.exists() and not done(s) and whole_shard(s):
-            mark(s, "whole (checked against its own tensor directory)")
+    mark_whole_unless_pinned(shards, model_hf(fam, model) if fam.get("hf") else None,
+                             bool(a.gguf_dir) or bool(_sg),
+                             url_for=lambda name: shard_url(fam, model, name))
     have_all = all(s.exists() and (done(s) or bool(a.gguf_dir) or bool(_sg)) for s in shards)
     on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9
     to_fetch = 0.0 if (a.gguf_dir or _sg or have_all) else max(md["download_gb"] - on_disk, 0.0)
@@ -14055,8 +14064,8 @@ def main() -> int:
                          "CPU instructions")
     ap.add_argument("--source", choices=SOURCES, default=None,
                     help="where the model files come from: auto (default: Hugging Face), huggingface or modelscope "
-                         "(mainland China: the same files, checked against ModelScope's published SHA-256; "
-                         "STRATA_SOURCE)")
+                         "(mainland China: the same files, checked against PolyStrata's pinned SHA-256 or "
+                         "ModelScope's published SHA-256; STRATA_SOURCE)")
     ap.add_argument("--prepare-pack", metavar="PACK_DIR",
                     help="only build the pack of the GGUF files in --gguf-dir into PACK_DIR (what `strata launch` runs for an Intel Arc card): "
                          "fetches llama.cpp's gguf-py by itself, runs tools/iq_pack.py, changes nothing else")
@@ -14996,9 +15005,9 @@ def main() -> int:
                 "--gguf-dir <their folder>.")
             if model_source() == "modelscope":
                 say(f"  Downloading from ModelScope ({ms_endpoint()}); --source huggingface downloads from Hugging Face")
-                warn("ModelScope serves the repositories' current files, not the pinned revisions: each file is checked "
-                     "against the SHA-256 ModelScope itself publishes (self-attested); the MTP tensors against the "
-                     "pinned checkpoint's own hashes")
+                warn("ModelScope serves the repositories' current files, not the pinned revisions: pinned files are "
+                     "checked against PolyStrata's fixed SHA-256 (unpinned files against the SHA-256 ModelScope "
+                     "publishes); the MTP tensors against the pinned checkpoint's own hashes")
             elif hf_endpoint() != HF_DEFAULT:
                 say(f"  Downloading from {hf_endpoint()} (HF_ENDPOINT)")
         for s in shards:

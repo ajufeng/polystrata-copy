@@ -71,7 +71,7 @@ Useful options:
 ## Quantization choices
 
 All downloads come from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) pinned to commit
-`85a51187d937d87d799be9a10fa30732ee31432c` and checked by SHA-256. Each tier is a 2-shard GGUF: shard 1 holds the trunk
+`3260a77d6f04ad2a5b227b1915b6a1d148140fad` and checked by SHA-256. Each tier is a 2-shard GGUF: shard 1 holds the trunk
 and embedded MTP weights, and shard 2 holds the PLE n-gram table (shared by hardlink across tiers that use the same PLE
 table). `strata-poly` opens shard 1 via `--model` and maps shard 2 automatically.
 
@@ -114,7 +114,7 @@ Optional helper files (all pinned and SHA-256 verified):
 ## GSQ-RCO builds (--family qwen4-gsq)
 
 [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) publishes the
-same model in 2-3 bit builds (commit `59927ab1c064e8e822557d052bc92023ec7e26c3`, every file pinned by size and
+same model in 2-3 bit builds (commit `5ad37d0645bfce69cab202c1077fad1243e25bed`, every file pinned by size and
 SHA-256). Each size is **one file** plus a Q8_0 n-gram table that every size uses. The table is in the repository's
 `ngram/` folder and is the same file as Unsloth's `UD-Q6_K_XL` / `UD-Q8_K_XL` shard 2 (one SHA-256), so setup keeps it
 on the disk once, as `<build>-00002-of-00002.gguf` -- the second file `strata-poly` looks for beside shard 1 -- and
