@@ -528,6 +528,10 @@ struct DmtpDrafter::Impl {
 
     void drop_graphs() {
         if (draft_graph) {
+            // A captured graph may still be executing on cs; destroying its
+            // exec without syncing first is UB if a caller drops graphs
+            // mid-round. Teardown above already syncs for the same reason.
+            if (cs) cudaStreamSynchronize(cs);
             cudaGraphExecDestroy(draft_graph);
             draft_graph = nullptr;
         }

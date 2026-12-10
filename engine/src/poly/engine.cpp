@@ -8519,6 +8519,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || !kept_[x]) continue;
+                        if (!pool_ && x < host_dropped_.size() && host_dropped_[x]) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {

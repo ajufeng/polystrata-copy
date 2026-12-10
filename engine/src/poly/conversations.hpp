@@ -182,6 +182,12 @@ public:
             if (dm.tokens > at) {
                 const int64_t got = restore_from_disk(dm);
                 if (got > 0) return got;
+                // The failed restore already cleared slots_[cur_] and reset
+                // the engine, so falling through would return a stale `at`
+                // on an empty engine. Read from the start instead; the
+                // pinned branch above is safe to fall through because
+                // from_pinned() rebuilds cur() from the pinned slot.
+                return 0;
             }
         }
 #endif

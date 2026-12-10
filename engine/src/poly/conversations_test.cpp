@@ -801,6 +801,45 @@ void disk_ram_refusal_and_dedup() {
     std::filesystem::remove_all(std::filesystem::path(dir), ec);
 }
 
+// A failed disk restore (corrupt/truncated part files) must fall back to a
+// clean reread from token 0, never resume at a stale position on the reset
+// engine (conversations.hpp resume() slot-best disk branch).
+void disk_restore_failure_rereads_from_start() {
+    const std::string dir = disk_test_dir("restorefail");
+    CacheOptions o = options(64, 4);
+    o.admit = [](size_t) { return false; };  // overflow straight to disk, as in disk_ram_refusal_and_dedup
+    o.disk_dir = dir;
+    o.disk_mib = 128;
+    o.disk_queue_mib = 64;
+    o.disk_min_tokens = 1024;
+    o.disk_space_floor_bytes = 0;
+    o.read_disk_env = false;
+
+    Chat c(o);
+    check(c.kept.disk_enabled(), "restore-failure test: disk tier enabled");
+    std::vector<int32_t> a = text(701, 5000);
+    check(c.ask(a) == 0, "restore-failure test: conv A turn 1 from start");
+    std::vector<int32_t> b = text(702, 5000);
+    check(c.ask(b) == 0, "restore-failure test: conv B forces conv A to disk");
+    c.kept.flush_disk();
+    check(c.kept.disk_stats().files >= 1, "restore-failure test: conv A parked to disk");
+
+    // Corrupt every published file: manifest/part verification inside
+    // load_streamed must now fail, exercising the restore-failure path.
+    std::error_code ec;
+    for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+        if (ent.is_regular_file(ec)) std::filesystem::resize_file(ent.path(), 0, ec);
+    }
+    check(!ec, "restore-failure test: truncated disk files");
+
+    std::vector<int32_t> a2 = a + text(703, 100);
+    const int64_t read_before = c.e.read;
+    check(c.ask(a2) == 0, "failed disk restore rereads from start (resume 0)");
+    check(c.e.read - read_before == (int64_t) a2.size(),
+          "full prompt plus reply is read after failed disk restore");
+    std::filesystem::remove_all(std::filesystem::path(dir), ec);
+}
+
 // RAM eviction spills to disk asynchronously + clean shutdown & reopen persistence across process restart!
 void disk_ram_eviction_and_reopen() {
     const std::string dir = disk_test_dir("reopen");
@@ -1269,6 +1308,7 @@ int main() {
     long_read();
 #if STRATA_POLY_HAVE_DISK_STORE
     disk_ram_refusal_and_dedup();
+    disk_restore_failure_rereads_from_start();
     disk_ram_eviction_and_reopen();
     disk_env_vars_and_prefault();
 #endif
