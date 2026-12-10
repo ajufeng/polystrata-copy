@@ -587,10 +587,13 @@ private:
     int32_t dmtp_last_toks_[DmtpDrafter::kMaxDrafts] = {};
     float dmtp_last_probs_[DmtpDrafter::kMaxDrafts] = {};
 
+    // Shared by the CUDA/HIP and Metal-test-host builds of qwen4.cpp (the
+    // definition is unguarded), unlike the screen/MEGA_GRAPH state below.
+    bool mat_uses_q8_1(const Dev& d, int n) const noexcept;
+
 #if !defined(STRATA_GPU_METAL)
     // W2-A: single shared 2-bit DraftHeadScreen table (shared across MTP, DMTP, and DFlash2 — 0 duplicate VRAM)
     // plus MTP Leviathan top-16 sampler scratch and opt-in STRATA_POLY_MEGA_GRAPH=1 verify->draft event chaining.
-    bool mat_uses_q8_1(const Dev& d, int n) const noexcept;
     void repack_q8_planes();
     bool ensure_shared_draft_screen(int64_t n_rows);
     void ensure_mtp_leviathan_scratch();
