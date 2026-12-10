@@ -35,22 +35,24 @@ Useful options:
 - **Vision (images, NVIDIA CUDA):** pass `--vision yes` (or `--vision gpu` / `--vision cpu`) to fetch Unsloth's pinned
   `mmproj-BF16.gguf` (902.8 MB, `qwen3vl_merger`). Uses the GPU encoder at 15.5 GB+ VRAM and the CPU encoder below that.
 - **Speculative decoding:** embedded MTP (`blk.40`) is enabled by default on `strata-poly` (CUDA, HIP and Metal); pass
-  `--mtp off` or `--no-draft` to disable it (`--no-draft` in the run config). Pass `--drafter dflash2` on Windows / Linux
-  (CUDA & HIP) or macOS (Apple Silicon Metal) to fetch the optional DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`,
-  790 MB, passed via `--draft-model`). On Metal, DFlash2 defaults to `Q8_0` weights (542 MiB VRAM); set
-  `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM). By default both drafters guess among the first 131,072 tokens;
-  three opt-in draft LM head modes are available (all off by default, target `output.weight` stays untouched so greedy
-  verification has zero quality loss):
+  `--mtp off` or `--no-draft` to disable it (`--no-draft` in the run config). With `--batch N` (or `"parallel": N`), pass
+  `--batch-mtp` (or `STRATA_BATCH_MTP=1`) so concurrent batch slots also draft and verify embedded/standalone MTP
+  proposals. Pass `--drafter dflash2` on Windows / Linux (CUDA & HIP) or macOS (Apple Silicon Metal) to fetch the optional
+  DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, 790 MB, passed via `--draft-model`; solo decoding only). On Metal,
+  DFlash2 defaults to `Q8_0` weights (542 MiB VRAM); set `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM). By
+  default both drafters guess among the first 131,072 tokens; three opt-in draft LM head modes are available (all off by
+  default, target `output.weight` stays untouched so greedy verification has zero quality loss):
   - **Curated EN+CJK draft vocabulary (`--draft-vocab-file PATH` or `STRATA_QWEN4_DRAFT_VOCAB_FILE`):** loads a raw
     little-endian `int32` token-ID list such as `terminal/data/draft_vocab.bin` (106,299 frequency-ranked EN+CJK tokens
     covering all 55,328 Han tokens in Qwen4's 99K–151K+ range plus control tokens `>= 248000`) and remaps draft hits
-    back to full token IDs. Works on CUDA and HIP for both embedded/standalone MTP and DFlash2, and on Metal for DFlash2.
-    Cannot be combined with `--draft-vocab`, `STRATA_POLY_DF2_VOCAB`, `STRATA_QWEN4_DRAFT_HEAD2=1`, or `--batch-mtp`.
+    back to full token IDs. Works on CUDA and HIP for both embedded/standalone MTP (solo and `--batch-mtp`) and DFlash2,
+    and on Metal for DFlash2. Cannot be combined with `--draft-vocab`, `STRATA_POLY_DF2_VOCAB`, or
+    `STRATA_QWEN4_DRAFT_HEAD2=1`.
   - **4-bit (`Q4_0`) draft LM head (`--draft-head-q4` or `STRATA_QWEN4_DRAFT_HEAD_Q4=1`, CUDA and HIP):** packs the
     selected draft rows (curated file or prefix) directly into planar `Q4_0` (`116.8 MiB` for 106,299 rows vs `170.3 MiB`
     gathered `Q6_K` or `220.6 MiB` gathered `Q8_0`; `144.0 MiB` for the 131,072 prefix) without touching target
-    `output.weight`. Orthogonal to `--draft-vocab-file`; cannot be combined with `STRATA_QWEN4_DRAFT_HEAD2=1` or
-    `--batch-mtp`. Measured on RTX 4090 D (`UD-IQ2_XS`, 256 tokens, `T=0`, 256/256 bit-exact with `--no-draft`):
+    `output.weight`. Orthogonal to `--draft-vocab-file` and compatible with `--batch-mtp`; cannot be combined with
+    `STRATA_QWEN4_DRAFT_HEAD2=1`. Measured on RTX 4090 D (`UD-IQ2_XS`, 256 tokens, `T=0`, 256/256 bit-exact with `--no-draft`):
     combining `draft_vocab.bin` + `--draft-head-q4` cuts DFlash2 round GPU time by 17–19% (`0.94 → 0.77 ms/round`),
     raises English DFlash2 from `225.0 → 238.4 tok/s` (`+6.0%`), raises Chinese MTP from `249.1 → 259.2 tok/s`
     (`+4.0%`, avoiding the `--draft-vocab 65536` collapse to `183.4 tok/s` / `25.9%` acceptance), and raises Code MTP

@@ -14,6 +14,7 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/poly/cpu_topology.hpp"
+#include "strata/program/bdone_drafts.hpp"
 #include "strata/quant/tmac.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -1239,6 +1240,7 @@ struct Slot {
     bool active = false, stop = false;
     int32_t next = 0;               // picked and not fed yet
     long long produced = 0, max_new = 0;
+    long long drafts_off = 0, drafts_acc = 0;
     Sampling s;
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
@@ -1682,7 +1684,8 @@ int serve(Session& ss) {
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
             for (size_t b : which) {
                 Slot& sl = slots[b];
-                std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
+                std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                            strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                 sl.active = false;
             }
             std::fflush(stdout);
@@ -1737,6 +1740,10 @@ int serve(Session& ss) {
         });
         for (size_t i = 0; i < which.size(); ++i) {
             Slot& sl = slots[which[i]];
+            if (guessing && guess[i] >= 0) {
+                ++sl.drafts_off;
+                if (!ends(sl, picked[2 * i]) && picked[2 * i + 1] >= 0) ++sl.drafts_acc;
+            }
             // a token for the slot: false when its answer ends with it
             const auto emit = [&](int32_t t) {
                 ++sl.produced;
@@ -1744,7 +1751,8 @@ int serve(Session& ss) {
                 const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                 : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
                 if (fin) {
-                    std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
+                    std::printf("BDONE %zu %lld %s %.1f%s\n", which[i], sl.produced, fin, ms_since(sl.t0),
+                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                     sl.active = false;
                 }
                 return fin == nullptr;
@@ -2394,6 +2402,7 @@ int serve(Session& ss) {
                 sl.next = first;
                 sl.produced = 1;
                 sl.max_new = admit_max;
+                sl.drafts_off = sl.drafts_acc = 0;
                 sl.s = s;
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
                 sl.t0 = Clock::now();

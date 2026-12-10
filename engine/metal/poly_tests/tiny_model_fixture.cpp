@@ -12,9 +12,9 @@ int main(int argc,char** argv){
     const bool fp16_only=requested=="qwen35moe-fp16";
     const std::string arch=fp16_only?"qwen35moe":requested;
     const int head_dim=fp16_only?48:64;
-    const bool lfm=arch=="lfm2moe",qwen=arch=="qwen35moe",gemma=arch=="gemma4",glm=arch=="glm5-next",deep=arch=="deepseek4",
+    const bool lfm=arch=="lfm2moe",qwen=arch=="qwen35moe",qwen4=arch=="qwen4exp",gemma=arch=="gemma4",glm=arch=="glm5-next",deep=arch=="deepseek4",
                ink=arch=="inkling2_loop";
-    if(!lfm && !qwen && !gemma && !glm && !deep && !ink)return 2;
+    if(!lfm && !qwen && !qwen4 && !gemma && !glm && !deep && !ink)return 2;
     gguf_set_val_str(file,"general.architecture",arch.c_str());
     auto integer=[&](const char* key,int v){gguf_set_val_u32(file,(arch+"."+key).c_str(),v);};
     auto real=[&](const char* key,float v){gguf_set_val_f32(file,(arch+"."+key).c_str(),v);};
@@ -89,9 +89,24 @@ int main(int argc,char** argv){
         }
         bool ok=gguf_write_to_file(file,argv[1],false);gguf_free(file);ggml_free(ctx);return ok?0:1;
     }
-    integer("block_count",(qwen||deep||glm)?3:2);if(qwen||glm)integer("nextn_predict_layers",1);integer("embedding_length",256);integer("vocab_size",256);integer("expert_count",4);
+    integer("block_count",(qwen||qwen4||deep||glm)?3:2);if(qwen||qwen4||glm)integer("nextn_predict_layers",1);integer("embedding_length",256);integer("vocab_size",256);integer("expert_count",4);
     integer("expert_used_count",2);integer("expert_feed_forward_length",256);integer("attention.head_count",4);
     integer("shortconv.l_cache",3);integer("expert_gating_func",2);real("attention.layer_norm_rms_epsilon",1e-5f);real("rope.freq_base",10000);
+    if(qwen4){
+        integer("expert_shared_feed_forward_length",256);integer("hyper_connection.count",4);integer("hyper_connection.low_rank",256);
+        integer("attention.head_count_kv",1);integer("attention.key_length",64);integer("attention.value_length",64);integer("rope.dimension_count",64);
+        integer("ssm.state_size",128);integer("ssm.group_count",1);integer("ssm.time_step_rank",2);integer("ssm.inner_size",256);integer("ssm.conv_kernel",4);
+        uint32_t rec[]={1,0,0},ratios[]={0,4,0},ple_layers[]={1},mult[]={131,257,521},offs[]={0,16,32,48},vocs[]={16,16,16,16};
+        gguf_set_arr_data(file,"qwen4exp.attention.recurrent_layers",GGUF_TYPE_UINT32,rec,3);
+        gguf_set_arr_data(file,"qwen4exp.attention.compress_ratios",GGUF_TYPE_UINT32,ratios,3);
+        integer("attention.indexer.head_count",2);integer("attention.indexer.key_length",128);integer("attention.indexer.top_k",8);
+        gguf_set_arr_data(file,"qwen4exp.ple.layers",GGUF_TYPE_UINT32,ple_layers,1);
+        integer("ple.ngram_size",3);integer("ple.heads_per_ngram",2);integer("ple.conv_kernel",4);
+        integer("embedding_length_per_layer_input",64);integer("ple.eos_token_id",0);
+        gguf_set_arr_data(file,"qwen4exp.ple.layer_multipliers",GGUF_TYPE_UINT32,mult,3);
+        gguf_set_arr_data(file,"qwen4exp.ple.head_offsets",GGUF_TYPE_UINT32,offs,4);
+        gguf_set_arr_data(file,"qwen4exp.ple.head_vocab_sizes",GGUF_TYPE_UINT32,vocs,4);
+    }
     if(lfm){uint32_t kv[]={0,1};gguf_set_arr_data(file,"lfm2moe.attention.head_count_kv",GGUF_TYPE_UINT32,kv,2);}
     else if(qwen||gemma) {
         integer("attention.head_count_kv",1);integer("attention.key_length",head_dim);integer("attention.value_length",head_dim);
@@ -111,11 +126,36 @@ int main(int argc,char** argv){
             integer("expert_gating_func",4);real("attention.compress_rope_freq_base",10000);
             uint32_t ratios[]={0,4,128};gguf_set_arr_data(file,"deepseek4.attention.compress_ratios",GGUF_TYPE_UINT32,ratios,3);}
     }
-    tensor("token_embd.weight",{256,256},true);tensor(lfm?"token_embd_norm.weight":"output_norm.weight",{256},false,true);
+    tensor("token_embd.weight",{256,256},true);
+    if(qwen4){
+        tensor("output_hc_norm.weight",{1024},false,true);tensor("output_hc_down.weight",{1024,256},true);tensor("output_hc_up.weight",{256,1024},true);
+        tensor("per_layer_token_embd.weight",{64,64},true);
+    }else{
+        tensor(lfm?"token_embd_norm.weight":"output_norm.weight",{256},false,true);
+    }
     if(gemma)tensor("rope_freqs.weight",{32},false,true);tensor("output.weight",{256,256},true);
-    for(int layer=0;layer<((qwen||deep||glm)?3:2);++layer){std::string p="blk."+std::to_string(layer)+".";
-        tensor(p+"attn_norm.weight",{256},false,true);tensor(p+(qwen?"post_attention_norm.weight":"ffn_norm.weight"),{256},false,true);
-        if(glm||deep){
+    for(int layer=0;layer<((qwen||qwen4||deep||glm)?3:2);++layer){std::string p="blk."+std::to_string(layer)+".";
+        if(!qwen4){tensor(p+"attn_norm.weight",{256},false,true);tensor(p+(qwen?"post_attention_norm.weight":"ffn_norm.weight"),{256},false,true);}
+        if(qwen4){
+            for(auto part:{"attn","ffn"}){std::string h=p+"hc_"+part+"_";tensor(h+"norm.weight",{1024},false,true);tensor(h+"down.weight",{1024,256},true);tensor(h+"inject.weight",{1024,4},true);tensor(h+"up.weight",{256,1024},true);}
+            if(layer==1){
+                tensor(p+"ple_key.weight",{256,1024},true);tensor(p+"ple_value.weight",{256,256},true);
+                for(auto nm:{"ple_norm_key.weight","ple_norm_query.weight","ple_norm_conv.weight"})tensor(p+nm,{1024},false,true);
+                tensor(p+"ple_conv1d.weight",{4,1024});
+                tensor(p+"indexer.q_proj.weight",{256,256},true);tensor(p+"indexer.k_proj.weight",{256,128},true);
+                tensor(p+"indexer.q_norm.weight",{128},false,true);tensor(p+"indexer.k_norm.weight",{128},false,true);
+            }
+            if(layer==0){
+                tensor(p+"attn_qkv.weight",{256,512},true);tensor(p+"attn_gate.weight",{256,256},true);
+                tensor(p+"ssm_conv1d.weight",{4,512});tensor(p+"ssm_dt.bias",{2});tensor(p+"ssm_a",{2});
+                tensor(p+"ssm_alpha.weight",{256,2},true);tensor(p+"ssm_beta.weight",{256,2},true);
+                tensor(p+"ssm_norm.weight",{128},false,true);tensor(p+"ssm_out.weight",{256,256},true);
+            }else{
+                tensor(p+"attn_q.weight",{256,512},true);tensor(p+"attn_k.weight",{256,64},true);tensor(p+"attn_v.weight",{256,64},true);
+                tensor(p+"attn_output.weight",{256,256},true);tensor(p+"attn_q_norm.weight",{64},false,true);tensor(p+"attn_k_norm.weight",{64},false,true);
+            }
+        }
+        else if(glm||deep){
             for(auto part:{"attn","ffn"}){std::string h=p+"hc_"+part+"_";tensor(h+"fn.weight",{1024,24});tensor(h+"scale.weight",{3});tensor(h+"base.weight",{24});}
             if(glm && layer==0){
                 for(auto name:{"attn_q.weight","attn_k.weight","attn_v.weight","attn_output.weight","ssm_f_a.weight","ssm_f_b.weight","ssm_g_a.weight","ssm_g_b.weight"})tensor(p+name,{256,256},true);
@@ -141,12 +181,16 @@ int main(int argc,char** argv){
         else if(layer==0 && qwen){tensor(p+"attn_qkv.weight",{256,256},true);tensor(p+"attn_gate.weight",{256,128},true);
             tensor(p+"ssm_conv1d.weight",{4,256});tensor(p+"ssm_dt.bias",{2});tensor(p+"ssm_a",{2});tensor(p+"ssm_alpha.weight",{256,2});tensor(p+"ssm_beta.weight",{256,2});tensor(p+"ssm_norm.weight",{64},false,true);tensor(p+"ssm_out.weight",{128,256},true);}
         else{tensor(p+"attn_q.weight",{256,qwen?8*head_dim:256},true);tensor(p+"attn_k.weight",{256,head_dim},true);tensor(p+"attn_v.weight",{256,head_dim},true);tensor(p+"attn_output.weight",{4*head_dim,256},true);tensor(p+"attn_q_norm.weight",{head_dim},false,true);tensor(p+"attn_k_norm.weight",{head_dim},false,true);}
-        if(qwen||glm||deep){tensor(p+"ffn_gate_shexp.weight",{256,256},true);tensor(p+"ffn_up_shexp.weight",{256,256},true);tensor(p+"ffn_down_shexp.weight",{256,256},true);tensor(p+"ffn_gate_inp_shexp.weight",{256});}
+        if(qwen||qwen4||glm||deep){tensor(p+"ffn_gate_shexp.weight",{256,256},true);tensor(p+"ffn_up_shexp.weight",{256,256},true);tensor(p+"ffn_down_shexp.weight",{256,256},true);tensor(p+"ffn_gate_inp_shexp.weight",{256});}
         if(gemma){for(const char* name:{"post_attention_norm.weight","post_ffw_norm.weight","ffn_gate_inp.scale","post_ffw_norm_1.weight","pre_ffw_norm_2.weight","post_ffw_norm_2.weight"})tensor(p+name,{256},false,true);
             tensor(p+"ffn_gate.weight",{256,256},true);tensor(p+"ffn_up.weight",{256,256},true);tensor(p+"ffn_down.weight",{256,256},true);tensor(p+"ffn_down_exps.scale",{4},false,true);}
-        tensor(p+"ffn_gate_inp.weight",{256,4});tensor(p+"ffn_gate_up_exps.weight",{256,512,4},true);tensor(p+"ffn_down_exps.weight",{256,256,4},true);tensor(p+"exp_probs_b.bias",{4});
+        tensor(p+"ffn_gate_inp.weight",{256,4});tensor(p+"ffn_gate_up_exps.weight",{256,512,4},true);tensor(p+"ffn_down_exps.weight",{256,256,4},true);if(!qwen4)tensor(p+"exp_probs_b.bias",{4});
     }
     if(qwen||glm){tensor("blk.2.nextn.eh_proj.weight",{512,256},true);tensor("blk.2.nextn.enorm.weight",{256},false,true);tensor("blk.2.nextn.hnorm.weight",{256},false,true);}
+    if(qwen4){
+        tensor("blk.2.nextn.eh_proj.weight",{512,256},true);tensor("blk.2.nextn.enorm.weight",{256},false,true);tensor("blk.2.nextn.hnorm.weight",{1024},false,true);
+        tensor("blk.2.nextn.hc_head_norm.weight",{1024},false,true);tensor("blk.2.nextn.hc_head_down.weight",{1024,256},true);tensor("blk.2.nextn.hc_head_up.weight",{256,1024},true);
+    }
     if(deep){tensor("output_hc_fn.weight",{1024,4});tensor("output_hc_scale.weight",{1});tensor("output_hc_base.weight",{4});}
     bool ok=gguf_write_to_file(file,argv[1],false);gguf_free(file);ggml_free(ctx);return ok?0:1;
 }

@@ -88,8 +88,8 @@ protected:
     bool draft_h_from_residual() const override { return true; }
     bool supports_batch_draft() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
-    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     void draft_step(int32_t token, int i) override;
+    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
     bool bells() const override { return bells_on_; }
@@ -346,7 +346,7 @@ private:
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
-    void attn_rows(Block& B, CacheSlot& S, int il, int n);
+    void attn_rows(Block& B, CacheSlot& S, int il, int n, bool store_only = false);
     void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false);
     void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
@@ -368,7 +368,6 @@ private:
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
     void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
-    void block_rows_of(const Row* rows, int n);
     void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
