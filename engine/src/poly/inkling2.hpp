@@ -34,6 +34,7 @@ public:
     bool can_fuse_draft() const override;
     int draft_block_cap() const override;
     bool card_cache_bias() const override { return true; }
+    bool bell_on(int n) const override;
 
 protected:
     void load_geometry() override;

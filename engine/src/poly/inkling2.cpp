@@ -3883,6 +3883,18 @@ void Inkling2::route_by(const float* logits, const float* bias, int* ids, float*
     }
 }
 
+// The multi-row doorbell (step() with n >= 2) is gated off for Inkling2:
+// poly_regression_test 13a/13b show slot >= 2 logits diverging from solo
+// eval deterministically (diff_b=0.93) with the bell on, while
+// STRATA_POLY_BELL=0 (host moe/moe_defer) matches bit-for-bit. Graph
+// replay, grouped MMVQ and router bias were ruled out by discriminator
+// runs; the defect sits in the multi-row bell rung/serve path itself.
+// Solo-token bell (n == 1) is unaffected and stays on. Re-enable multi-row
+// here once bell_ring/bell_job_one row handling is fixed and 13a/13b pass.
+bool Inkling2::bell_on(int n) const {
+    return n <= 1 && Engine::bell_on(n);
+}
+
 bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     const float* bias = B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr;
