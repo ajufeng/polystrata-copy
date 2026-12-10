@@ -1620,6 +1620,34 @@ int serve(Session& ss) {
     const auto writing = [&] {
         return std::any_of(slots.begin(), slots.end(), [](const Slot& sl) { return sl.active; });
     };
+    bool bdec_open = false;
+    Clock::time_point bdec_t0;
+    strata::poly::Stats bdec_st0;
+    int64_t bdec_tokens = 0, bdec_steps = 0, bdec_drafts_off = 0, bdec_drafts_acc = 0;
+    int bdec_slots_max = 0;
+    const auto flush_batch_decode_window = [&](bool force) {
+        if (!ss.trace_events || !bdec_open) return;
+        const double wms = ms_since(bdec_t0);
+        if (!force && wms < 250.0) return;
+        const strata::poly::Stats cur = engine.stats();
+        if (bdec_tokens > 0) {
+            char extra[256];
+            std::snprintf(extra, sizeof(extra),
+                          "\"tokens\":%lld,\"batch\":true,\"active_slots\":%d,\"steps\":%lld,"
+                          "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
+                          (long long) bdec_tokens, bdec_slots_max, (long long) bdec_steps,
+                          (long long) bdec_drafts_off, (long long) bdec_drafts_acc);
+            emit_ttrace_stats("decode_window", unix_ms_now(), wms, cur, bdec_st0, extra);
+            std::fflush(stdout);
+        }
+        bdec_tokens = bdec_steps = bdec_drafts_off = bdec_drafts_acc = 0;
+        bdec_slots_max = 0;
+        bdec_open = !force;
+        if (bdec_open) {
+            bdec_t0 = Clock::now();
+            bdec_st0 = cur;
+        }
+    };
     // A token for every slot that writes: BT <slot> <token> each, and BDONE <slot> <produced> <finish> <ms> for a
     // slot that ends with it.  False when the engine failed, which leaves it in no known state.
     std::vector<Sampler> samplers(slots.size());
@@ -1642,6 +1670,11 @@ int serve(Session& ss) {
         const bool guessing = engine.steps_guesses();
         // every slot greedy with no penalty or logit_bias: the card picks, Sampler::pick()'s most_likely() to the token
         const bool on_card = std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
+        if (ss.trace_events && !bdec_open) {
+            bdec_open = true;
+            bdec_t0 = Clock::now();
+            bdec_st0 = engine.stats();
+        }
         try {
             if (guessing) {
                 // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
@@ -1682,6 +1715,7 @@ int serve(Session& ss) {
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
+            flush_batch_decode_window(true);
             for (size_t b : which) {
                 Slot& sl = slots[b];
                 std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
@@ -1691,6 +1725,7 @@ int serve(Session& ss) {
             std::fflush(stdout);
             return true;
         } catch (const std::exception& e) {
+            flush_batch_decode_window(true);
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
             std::printf("ERR %s\n", e.what());
@@ -1766,10 +1801,23 @@ int serve(Session& ss) {
             }
             sl.next = t;
         }
+        if (ss.trace_events) {
+            ++bdec_steps;
+            bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
+            for (size_t i = 0; i < which.size(); ++i) {
+                bdec_tokens += kept[i];   // one BT, plus the second BT if a draft let the slot continue
+                if (guessing && guess[i] >= 0) {
+                    ++bdec_drafts_off;
+                    // A match counts even when the matched token ends the slot's answer.
+                    bdec_drafts_acc += guess[i] == picked[2 * i];
+                }
+            }
+        }
         if (guessing) {
             try {
                 engine.keep_step(kept.data());
             } catch (const std::exception& e) {
+                flush_batch_decode_window(true);
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
@@ -1778,6 +1826,7 @@ int serve(Session& ss) {
             }
         }
         std::fflush(stdout);
+        if (ss.trace_events) flush_batch_decode_window(!writing());
         return true;
     };
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
@@ -1840,10 +1889,6 @@ int serve(Session& ss) {
         }
         ss.kept.adopt(slots[best].held);
     };
-    // Between two pieces of a prompt read (Session::generate()): BSTOPs that came meanwhile, a BYIELD <slot> that
-    // stops the read there to wait in that slot (YIELDED <slot> <tokens read>), and the slots' tokens for half the
-    // time the piece took.  A read gives way only to a slot that does not write, with text alone, and with more than
-    // a piece left: the rest is read the same way after it.
     int admit = -1, gives_to = -1;
     // BCO <slot> <id,id,...> (Strata's protocol; STRATA_COALESCE_PREFILL on the server): a waiting request's prompt,
     // read into that idle slot's sequence in the same pass as the next BGEN's.  All but its last token: its own BGEN
@@ -1857,6 +1902,27 @@ int serve(Session& ss) {
     long long ids_n = 0;
     bool text = true, failed = false;
     Clock::time_point piece_t0;
+    // The first progress callback of generate() starts a new prefill trace segment.
+    int64_t resume = 0, pp_prev_at = 0;
+    Clock::time_point pp_chunk_t0;
+    strata::poly::Stats pp_prev_st;
+    const auto trace_prefill_chunk = [&](int64_t at, int64_t total) {
+        const strata::poly::Stats cur = engine.stats();
+        const double dms = ms_since(pp_chunk_t0);
+        const int64_t dtok = std::max<int64_t>(0, at - pp_prev_at);
+        char extra[160];
+        std::snprintf(extra, sizeof(extra),
+                      "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld",
+                      (long long) at, (long long) total, (long long) dtok, (long long) resume);
+        emit_ttrace_stats("prefill_chunk", unix_ms_now(), dms, cur, pp_prev_st, extra);
+        pp_prev_st = cur;
+        pp_chunk_t0 = Clock::now();
+        pp_prev_at = at;
+    };
+    // Between two pieces of a prompt read (Session::generate()): BSTOPs that came meanwhile, a BYIELD <slot> that
+    // stops the read there to wait in that slot (YIELDED <slot> <tokens read>), and the slots' tokens for half the
+    // time the piece took.  A read gives way only to a slot that does not write, with text alone, and with more than
+    // a piece left: the rest is read the same way after it.
     const std::function<bool(int64_t)> between = [&](int64_t at) {
         for (const std::string& l : lines.take_if("BSTOP ", [&](const std::string& s) {
                  const int b = std::atoi(s.c_str() + 6);
@@ -1874,7 +1940,13 @@ int serve(Session& ss) {
         }
         const double piece_ms = ms_since(piece_t0);
         const Clock::time_point t0 = Clock::now();
+        bool traced_between = false;
         while (writing() && ms_since(t0) < 0.5 * piece_ms) {
+            if (ss.trace_events && !traced_between) {
+                // Close the prompt segment before decoding. PP may have just traced this same boundary.
+                if (at > pp_prev_at) trace_prefill_chunk(at, ids_n);
+                traced_between = true;
+            }
             if (!step()) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
@@ -1883,6 +1955,12 @@ int serve(Session& ss) {
         }
         ss.maybe_shrink_host_ram(false);
         ss.piece_calls = writing() ? 1 : kPiece;
+        if (traced_between) {
+            flush_batch_decode_window(true);
+            // The next prompt segment starts after the decode burst, with fresh counters and time.
+            pp_prev_st = engine.stats();
+            pp_chunk_t0 = Clock::now();
+        }
         piece_t0 = Clock::now();
         return true;
     };
@@ -1899,6 +1977,8 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
             continue;
         }
+        // Command handling can prefill or wait, including the final prompt-token step for BCO below.
+        if (ss.trace_events && !line.empty()) flush_batch_decode_window(true);
         std::vector<int32_t> bin_ids = lines.take_last_ids();
         if (line == "QUIT") break;
         if (line.empty()) continue;
@@ -2230,7 +2310,6 @@ int serve(Session& ss) {
         }
 
         const strata::poly::Stats before = engine.stats();
-        int64_t resume = 0;
         Session::Result r;
         int32_t first = -1;   // the token BGEN's read picks
         std::vector<const CoReq*> co_used;
@@ -2283,9 +2362,6 @@ int serve(Session& ss) {
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 ss.maybe_shrink_host_ram(false);
-                strata::poly::Stats pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
-                Clock::time_point pp_chunk_t0 = Clock::now();
-                int64_t pp_prev_at = 0;
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
@@ -2296,28 +2372,14 @@ int serve(Session& ss) {
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
                             resume = at;
-                            pp_prev_at = at;
                             if (ss.trace_events) {
+                                pp_prev_at = at;
                                 pp_prev_st = engine.stats();
                                 pp_chunk_t0 = Clock::now();
                             }
                             std::printf("RESUME %lld\n", (long long) at);
                         } else {
-                            if (ss.trace_events) {
-                                const strata::poly::Stats cur = engine.stats();
-                                const double dms = ms_since(pp_chunk_t0);
-                                const int64_t dtok = std::max<int64_t>(0, at - pp_prev_at);
-                                char extra[160];
-                                std::snprintf(extra, sizeof(extra),
-                                              "\"tokens_done\":%lld,\"tokens_total\":%lld,"
-                                              "\"chunk_tokens\":%lld,\"reused\":%lld",
-                                              (long long) at, (long long) total, (long long) dtok,
-                                              (long long) resume);
-                                emit_ttrace_stats("prefill_chunk", unix_ms_now(), dms, cur, pp_prev_st, extra);
-                                pp_prev_st = cur;
-                                pp_chunk_t0 = Clock::now();
-                                pp_prev_at = at;
-                            }
+                            if (ss.trace_events) trace_prefill_chunk(at, total);
                             std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
                                         ms > 0.0 ? 1000.0 * (double) (at - resume) / ms : 0.0);
                         }
