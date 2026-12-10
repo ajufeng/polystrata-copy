@@ -3268,7 +3268,7 @@ void Engine::shrink_cache(size_t bytes) {
         }
     }
     if (!past.empty() && opt_.ram_experts_mib >= 0 && !pool_ && !bounded_pinned_) {
-        if (init_unbounded_cold_pool(true)) {
+        if (soft_mmap_ || init_unbounded_cold_pool(true)) {
             std::vector<uint8_t> keep = ram_keep();
             std::lock_guard<std::mutex> l(swap_m_);
             kept_.swap(keep);
@@ -6280,7 +6280,7 @@ void Engine::follow(int written) {
                     pool_who_[v] = g;
                     pool_of_[(size_t) g] = (int32_t) v;
                     pool_tick_[v] = pool_now_;
-                    pool_queue(layers_[(size_t) g / ne], (size_t) g % ne, (int32_t) v, false);
+                    pool_queue(layers_[(size_t) g / ne], (size_t) g % ne, (int32_t) v);
                 }
                 s.gets = -1;
             }
@@ -6322,8 +6322,7 @@ void Engine::follow(int written) {
         s.wait_freed = false;
         from_pool(s);
         s.mirror = mirror(s.il, s.e);
-        s.mapped = ((!pool_ && opt_.ram_experts_mib < 0) || (!kept_.empty() && kept_[(size_t) s.il * ne + (size_t) s.e])) &&
-                   !has_cold_lut(s.il, s.e);
+        s.mapped = mapped_expert(s.il, (size_t) s.e) && (!pool_ || !has_cold_lut(s.il, s.e));
         s.takes = -1;
         s.at.store(Swap::kAsked);
         asked = true;
@@ -6383,17 +6382,17 @@ void Engine::follow(int written) {
         // the cache gave up was read from the files by the call that met it: the first answer after the load missed
         // 194 experts with every other one in RAM.
         const size_t xi = (size_t) in_il * ne + (size_t) in_e, xo = (size_t) out_il * ne + (size_t) out_e;
-        s->mapped = ((!pool_ && opt_.ram_experts_mib < 0) || (!kept_.empty() && kept_[xi])) && !has_cold_lut(in_il, in_e);
+        s->mapped = mapped_expert(in_il, (size_t) in_e) && (!pool_ || !has_cold_lut(in_il, in_e));
         s->takes = -1;
         s->gets = -1;
         // One that comes from a slot leaves it to the outgoing one, read into it once the upload has arrived.  With
         // only kept_ handed over, the experts the cache gave up for slotted ones were 28% of a short chat's misses
         // after a 32K prompt on lab-pro6000.
         if (pool_ && s->from >= 0 && (kept_.empty() || !kept_[xo])) s->gets = (int64_t) xo;
-        if (pool_ && !kept_.empty() && kept_[xi]) {
+        if ((pool_ || soft_mmap_) && !kept_.empty() && kept_[xi]) {
             kept_[xi] = 0;
             kept_[xo] = 1;
-            s->takes = (int64_t) xo;
+            if (pool_) s->takes = (int64_t) xo;
         }
         s->at.store(Swap::kAsked);
         asked = true;
@@ -7242,13 +7241,16 @@ void Engine::load(const Options& o) {
     }
 #ifdef _WIN32
     constexpr bool kIsWindows = true;
+    const char* cold_pool = std::getenv("STRATA_COLD_POOL");
+    soft_mmap_ = opt_.ram_experts_mib >= 0 && !pool_uncached_ && !bounded_pinned_ &&
+                 !(cold_pool && std::strcmp(cold_pool, "1") == 0);
 #else
     constexpr bool kIsWindows = false;
 #endif
     size_t lut_budget_bytes = SIZE_MAX;
     bool have_selected_lut = false;
     std::vector<std::pair<int, int>> selected_lut_experts;
-    if (opt_.ram_experts_mib >= 0) {
+    if (opt_.ram_experts_mib >= 0 && !soft_mmap_) {
         // each size of slot takes the share of the budget its experts outside VRAM have of all of those
         pool_size_of_.assign(layers_.size(), 0);
         for (size_t il = 0; il < layers_.size(); ++il) {
@@ -7332,6 +7334,9 @@ void Engine::load(const Options& o) {
         bounded_pinned_ ? std::vector<uint8_t>(layers_.size() * (size_t) n_expert_, 0) : ram_keep();
     if (opt_.ram_experts_mib >= 0) {
         kept_ = keep;
+        if (soft_mmap_)
+            std::fprintf(stderr, "strata-poly: mapped cold experts, %lld MiB hot budget (STRATA_COLD_POOL=1 for read pool)\n",
+                         (long long) opt_.ram_experts_mib);
         for (const Shards* sh : {gg_.get(), dg_.get()}) {
             if (!sh) continue;
             const auto v = sh->views();
@@ -8273,21 +8278,7 @@ void Engine::trim() {
         return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
     });
     for (size_t i = 0; i < n; ++i) expert_bytes(layers_[(size_t) held[i].il], held[i].e, held[i].e + 1, drop_pages);
-    if (pool_ && !kept_.empty()) {   // and the CPU's outside kept_, which come from pool_; kept_'s stay for the next answer
-        const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
-        for (size_t il = 0; il < layers_.size(); ++il) {
-            const Layer& L = layers_[il];
-            const uint8_t* k = kept_.data() + il * (size_t) n_expert_;
-            if (L.moe)
-                expert_runs(
-                    L, n_expert_,
-                    [&](int e) {
-                        const size_t x = il * (size_t) n_expert_ + (size_t) e;
-                        return !L.slot[(size_t) e] && !k[e] && (!locks_ready || locked_.empty() || !locked_[x]);
-                    },
-                    drop_pages);
-        }
-    }
+    if (!kept_.empty()) trim_mapped_experts(false, 0);
     free_h_res();
 #if !defined(STRATA_GPU_METAL)
     if (h_bell_ && n_swap_ == 0 && d_use_) {   // the doorbell's picks into the profile, which follow() does with swaps
@@ -8314,6 +8305,33 @@ void Engine::trim() {
     }
     if (next_) next_->trim();
     else drop_images();   // once, by the last card's engine
+}
+
+// Drop whole mapped pages in contiguous expert runs. During pressure, stop as soon as the OS
+// reports enough available RAM. A later poll can trim pages that have since been faulted back in.
+void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
+    const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        if (target_free) {
+            const size_t available = ram_available();
+            if (!available || available >= target_free) break;
+        }
+        expert_runs(L, n_expert_, [&](int e) {
+            const size_t x = il * (size_t) n_expert_ + (size_t) e;
+            return !L.slot[(size_t) e] && (kept_[x] != 0) == hot &&
+                   (!locks_ready || locked_.empty() || !locked_[x]);
+        }, drop_pages);
+    }
+}
+
+void Engine::trim_soft_budget(uint64_t target_free) {
+    const size_t available = ram_available();
+    if (!available || available >= target_free || kept_.empty()) return;
+    std::lock_guard<std::mutex> l(swap_m_);
+    trim_mapped_experts(false, target_free);
+    if (host_min_free_bytes_) trim_mapped_experts(true, host_min_free_bytes_);
 }
 
 void Engine::set_host_min_free_bytes(uint64_t bytes) {
@@ -8351,7 +8369,9 @@ size_t Engine::shrink_host_ram() {
     }
     const size_t ne = (size_t) n_expert_;
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
-    if (!kept_.empty()) {
+    if (soft_mmap_) {
+        trim_soft_budget(host_min_free_bytes_);
+    } else if (!kept_.empty()) {
         std::lock_guard<std::mutex> l(swap_m_);
         for (size_t il = 0; il < layers_.size(); ++il) {
             const Layer& L = layers_[il];
@@ -8819,6 +8839,7 @@ void Engine::pool_ahead(int j, int n, size_t part, int k) {
             t[at] = e;
         }
     }
+    int queued = 0;
     for (int q = 0; q < k; ++q)
         for (int r = 0; r < n; ++r) {
             if (q >= m[r]) continue;
@@ -8830,7 +8851,8 @@ void Engine::pool_ahead(int j, int n, size_t part, int k) {
             pool_who_[v] = (int64_t) x;
             pool_of_[x] = (int32_t) v;
             pool_tick_[v] = pool_now_ + 4;
-            pool_queue(L, e, (int32_t) v, false);
+            pool_queue(L, e, (int32_t) v);
+            if (++queued == k) return;   // one layer budget across all rows; pool_of_ deduplicates
         }
 }
 
@@ -9066,10 +9088,12 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
     // Spawn pool worker threads before committing state; tear down any started threads on failure.
     std::vector<std::thread> threads;
     if (pool_threads_.empty()) {
-        threads.reserve(8);
+        const int compute = workers_ ? workers_->threads()
+                                     : (opt_.threads > 0 ? opt_.threads : default_threads(opt_.stay_near));
+        const int readers = std::clamp(usable_cpus() - compute, 2, 4);
+        threads.reserve((size_t) readers);
         try {
-            // 8: on the laptop 4 left a call waiting for its reads 8% longer; 12 were no better than 8
-            for (int t = 0; t < 8; ++t) threads.emplace_back([this] { pool_loop(); });
+            for (int t = 0; t < readers; ++t) threads.emplace_back([this] { pool_loop(); });
         } catch (...) {
             {
                 std::lock_guard<std::mutex> l(pool_m_);
@@ -9509,17 +9533,12 @@ void Engine::pool_run(const PoolJob& job) {
         pool_state_[v].store(pool_failed_[v].load(std::memory_order_relaxed) ? 2 : 0, std::memory_order_release);
 }
 
-// A read thread without a job spins briefly (~1 ms) before it sleeps: an answer queues reads every layer,
-// a fraction of a millisecond apart, while still going idle promptly after a request ends.
+// Give a just-arriving read a few pauses before parking the thread.
 void Engine::pool_loop() {
     lower_background_thread_priority();
     for (;;) {
-        const Clock::time_point t0 = Clock::now();
-        int spins = 0;
-        while (pool_n_.load(std::memory_order_acquire) == 0) {
-            if ((++spins & 63) == 0 && Clock::now() - t0 >= std::chrono::milliseconds(1)) break;
+        for (int spin = 0; spin < 64 && pool_n_.load(std::memory_order_acquire) == 0; ++spin)
             strata_cpu_pause();
-        }
         PoolJob job;
         {
             std::unique_lock<std::mutex> l(pool_m_);
@@ -9552,7 +9571,7 @@ bool Engine::pool_help() {
 // Expert e of L into slot s by the read threads, in pieces of 256 KiB: ahead of what is queued with `first`, for a
 // call that is about to compute it.  The threads that wait for it share its pieces; in pieces of 64 KiB a piece took
 // 89 to 109 us on the laptop while the others read (one of 256 KiB 143 to 154), and the call waited longer.
-void Engine::pool_queue(const Layer& L, size_t e, int32_t s, bool first) {
+void Engine::pool_enqueue_locked(const Layer& L, size_t e, int32_t s, bool first) {
     constexpr int kMost = 64;
     uint8_t* p = pool_at((size_t) s);
     const std::pair<uint8_t*, const uint8_t*> part[3] = {{p, L.exp_gate + e * L.gu_stride},
@@ -9570,11 +9589,24 @@ void Engine::pool_queue(const Layer& L, size_t e, int32_t s, bool first) {
     pool_failed_[(size_t) s].store(0, std::memory_order_relaxed);
     pool_pending_[(size_t) s].store(n, std::memory_order_relaxed);
     pool_state_[(size_t) s].store(1, std::memory_order_release);
+    if (first) pool_jobs_.insert(pool_jobs_.begin(), jobs, jobs + n);
+    else pool_jobs_.insert(pool_jobs_.end(), jobs, jobs + n);
+    pool_n_.fetch_add(n, std::memory_order_release);
+}
+
+void Engine::pool_queue(const Layer& L, size_t e, int32_t s) {
     {
         std::lock_guard<std::mutex> l(pool_m_);
-        if (first) pool_jobs_.insert(pool_jobs_.begin(), jobs, jobs + n);
-        else pool_jobs_.insert(pool_jobs_.end(), jobs, jobs + n);
-        pool_n_.fetch_add(n, std::memory_order_release);
+        pool_enqueue_locked(L, e, s, false);
+    }
+    pool_cv_.notify_all();
+}
+
+void Engine::pool_queue_reads(const Layer& L) {
+    if (pool_reads_.empty()) return;
+    {
+        std::lock_guard<std::mutex> l(pool_m_);
+        for (const PoolRead& r : pool_reads_) pool_enqueue_locked(L, r.e, r.s, true);
     }
     pool_cv_.notify_all();
 }
@@ -9955,7 +9987,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // cpu_experts(), and the others meanwhile: read before them, a call's reads held its whole CPU part up.
         uint8_t late[kCpuRows * kMaxUsed];
         bool any_late = false;
-        for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
+        pool_queue_reads(L);
         for (int i = 0; i < n_host && pool_; ++i) {
             const size_t v = pool_slot_of(il, host[i].gate);
             late[i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
@@ -10373,7 +10405,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         std::vector<uint8_t> late((size_t) n_imm, 0);
         bool any_late = false;
         if (pool_) {
-            for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
+            pool_queue_reads(L);
             for (int i = 0; i < n_imm; ++i) {
                 const size_t v = pool_slot_of(il, host_imm[(size_t) i].gate);
                 late[(size_t) i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
@@ -10422,7 +10454,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     if (n_def > 0) {
         if (pool_) {
             pool_take(L, il, host_def.data(), n_def);
-            for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
+            pool_queue_reads(L);
             pool_reads_.clear();
             pending.pinned_slots.clear();
             pending.late.assign((size_t) n_def, 0);
@@ -10968,7 +11000,7 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
     std::function<void(int)> wait;
     if (pool_) {
         pool_take(L, il, host, n_host);
-        for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
+        pool_queue_reads(L);
         pool_reads_.clear();
         for (int i = 0; i < n_host; ++i) {
             const size_t v = pool_slot_of(il, host[i].gate);
@@ -11129,6 +11161,11 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
     return false;
 }
 
+bool Engine::mapped_expert(int il, size_t e) const {
+    return (!pool_ && (!pool_uncached_ || opt_.ram_experts_mib < 0)) ||
+           (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
+}
+
 // m experts from the mapped file into the staging buffer: gate and up of each back to back from the start, the
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
@@ -11202,8 +11239,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const Clock::time_point tw = Clock::now();
         ck(cudaEventSynchronize(left), "expert staging");
         stats_.stage_wait_ms += ms_since(tw);
-        // Under the RAM budget an expert outside kept_ comes from its pool_ slot, or else from the file, not the
-        // mapping (read_file()).  Nothing takes a slot while a prompt batch is read.
+        // A pool slot stays stable throughout a prompt batch. Soft budgets copy from the mapping.
         const int il = (int) (&L - layers_.data());
         const auto put = [&](void* dst, const void* src, size_t bytes) {
             if (stream_stage_) stage_copy_streaming(dst, src, bytes);
@@ -11212,8 +11248,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const auto copy = [&](int i) {
             const size_t j = (size_t) i / 3, e = (size_t) experts[(size_t) j0 + j];
             const uint8_t* in = pool_has(il, (int) e);
-            const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
-                                (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
+            const bool mapped = mapped_expert(il, e);
             const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n, size_t at) {
                 if (in) put(dst, in + at, n);
                 else if (mapped || !read_file(dst, src, n)) put(dst, src, n);
@@ -12173,8 +12208,7 @@ void Engine::next_gather(int b, int il) {
             const auto one = [&](int j) {   // (as stage()'s copy)
                 const size_t e = (size_t) ex[(size_t) j];
                 const uint8_t* in = pool_has(il, (int) e);
-                const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
-                                    (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
+                const bool mapped = mapped_expert(il, e);
                 const auto get = [&](uint8_t* dst, const uint8_t* src, size_t bytes, size_t at) {
                     if (in) put(dst, in + at, bytes);
                     else if (mapped || !read_file(dst, src, bytes)) put(dst, src, bytes);
@@ -12271,6 +12305,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
+    if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
+        // A long prefill can fault in many GiB before it returns to the server's pressure poll.
+        // Leave room for this layer's distinct experts. Only sacrifice hot pages below the floor itself.
+        const size_t layer_bytes = saturating_mul_sz((size_t) std::min(n_expert_, rr), L.gu2() + L.d_bytes);
+        trim_soft_budget(saturating_add_sz(host_min_free_bytes_, layer_bytes));
+    }
     const size_t cap = (size_t) rows_ * n_used_;
     const bool ahead = opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
     // STRATA_POLY_STAGE_RING: the staged rounds go through the buffer's two halves in turn, each copied on the upload

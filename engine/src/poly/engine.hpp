@@ -1845,9 +1845,13 @@ protected:
     void copy_loan_batches();
     void finish_async_loan_return(bool wait);
     /// with Options::ram_experts_mib: the CPU's experts read through the mapping, whose pages stay in the working set
-    /// (ram_keep(), at the load and after a long prompt); the others come from pool_
+    /// (ram_keep()). On Windows a soft budget lets the mapped pages outside this set go first.
     std::vector<uint8_t> kept_;
     size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
+    bool soft_mmap_ = false;   ///< Windows budget for mapped hot experts. The cold tail can leave the working set.
+    bool mapped_expert(int il, size_t e) const;
+    void trim_mapped_experts(bool hot, uint64_t target_free);
+    void trim_soft_budget(uint64_t target_free);
     bool bounded_pinned_ = false;   ///< --lock-experts combined with --ram-experts-mib >= 0
     std::vector<std::pair<void*, uint64_t>> pinned_host_ranges_;   ///< host buffers locked via lock_resident_ranges()
     void rekeep();
@@ -1956,7 +1960,9 @@ protected:
     std::deque<PoolJob> pool_pages_;
     std::unique_ptr<std::atomic<int>[]> pool_pending_;      ///< per slot: its pieces not read yet
     std::unique_ptr<std::atomic<uint8_t>[]> pool_failed_;   ///< per slot: a piece of it failed
-    void pool_queue(const Layer& L, size_t e, int32_t s, bool first);
+    void pool_enqueue_locked(const Layer& L, size_t e, int32_t s, bool first);
+    void pool_queue(const Layer& L, size_t e, int32_t s);
+    void pool_queue_reads(const Layer& L);
     std::mutex pool_m_;
     std::atomic<int> pool_n_{0};   ///< the jobs in pool_jobs_ and pool_pages_, which pool_loop() spins on
     std::condition_variable pool_cv_;

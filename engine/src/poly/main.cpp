@@ -630,8 +630,14 @@ struct Session {
             return;
         }
         const size_t eng_freed = engine.shrink_host_ram();
-        const size_t evicted = kept.evict_to_ram_budget(ram_policy->soft_floor_bytes());
-        if (eng_freed > 0 && evicted == 0) {
+        const auto after = strata::core::available_host_bytes();
+        const uint64_t floor = ram_policy->soft_floor_bytes();
+        const size_t evicted = after && *after >= floor ? 0 : kept.evict_to_ram_budget(floor);
+        if (avail && *avail < floor && after && *after >= floor) {
+            std::fprintf(stderr, "strata-poly: host RAM recovered after engine trim: %llu -> %llu MiB (floor %llu MiB)\n",
+                         (unsigned long long) (*avail >> 20), (unsigned long long) (*after >> 20),
+                         (unsigned long long) (floor >> 20));
+        } else if (eng_freed > 0 && evicted == 0) {
             std::fprintf(stderr,
                          "strata-poly: host RAM pressure (avail=%llu MiB < soft_floor=%llu MiB): "
                          "released %zu MiB of engine host buffers\n",
