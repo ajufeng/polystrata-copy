@@ -65,6 +65,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include <cctype>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -712,7 +713,9 @@ void cu_ck(CUresult r, const char* what) {
     if (r == CUDA_SUCCESS) return;
     const char* s = nullptr;
     cuGetErrorString(r, &s);
-    throw std::runtime_error(std::string(what) + ": " + (s ? s : "a CUDA driver error"));
+    const std::string msg = std::string(what) + ": " + (s ? s : "a CUDA driver error");
+    if (is_fatal_gpu_error_text(s)) throw FatalGpuError(msg);
+    throw std::runtime_error(msg);
 }
 
 size_t up_to(size_t n, size_t grain) { return (n + grain - 1) / grain * grain; }
@@ -2782,7 +2785,16 @@ void Engine::settle_swaps() {
     };
     for (int j = 0; j < n_swap_; ++j)
         while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
-    if (failed()) throw std::runtime_error("expert upload: " + swap_error_);
+    if (failed()) {
+        std::string err;
+        {
+            std::lock_guard<std::mutex> l(swap_m_);
+            err = swap_error_;
+        }
+        const std::string msg = "expert upload: " + err;
+        if (is_fatal_gpu_error_text(err.c_str())) throw FatalGpuError(msg);
+        throw std::runtime_error(msg);
+    }
     ck(cudaStreamSynchronize(cs(swap_st_)), "expert upload");
     follow(0);
 }
@@ -6075,7 +6087,25 @@ void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
                  opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
-                 opt_.kv_format == KvFmt::kQ8_0 ? "q8_0" : opt_.kv_format == KvFmt::kQ4_0 ? "q4_0" : "fp16");
+                 kv_fmt_name(opt_.kv_format));
+    metal_whole_chunk_ = 0;
+    if (const char* v = std::getenv("STRATA_METAL_WHOLE_CHUNK"); v && *v) {
+        errno = 0;
+        char* end = nullptr;
+        const long val = std::strtol(v, &end, 10);
+        if (errno == 0 && end != v && *end == '\0' && val == 0) {
+            metal_whole_chunk_ = 0;
+        } else if (errno == 0 && end != v && *end == '\0' && val >= 1 && val <= 1024) {
+            metal_whole_chunk_ = (int) val;
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_METAL_WHOLE_CHUNK=%d (splitting full-VRAM Metal graphs every %d layer runs)\n",
+                         metal_whole_chunk_, metal_whole_chunk_);
+        } else {
+            std::fprintf(stderr,
+                         "strata-poly: ignoring invalid STRATA_METAL_WHOLE_CHUNK=%s (expected 0 or 1..1024)\n",
+                         v);
+        }
+    }
 #endif
     if (block_ != dg_.get()) dg_.reset();
     hi_ = end_ < 0 ? n_layer_ : end_;
@@ -13003,7 +13033,11 @@ void Engine::run(const int32_t* tokens, int n) {
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
         // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
+#if defined(STRATA_GPU_METAL)
+        const int first = metal_whole_chunk_ > 0 ? metal_whole_chunk_ : whole_first_layers();
+#else
         const int first = whole_first_layers();
+#endif
         int il = lo_;
         prev_il = -1;
         prev_pass = 0;
@@ -13015,12 +13049,15 @@ void Engine::run(const int32_t* tokens, int n) {
                 prev_pass = from_prev_pass;
                 struct Whole {
                     bool& on;
+                    bool& chunk_end;
                     bool pdl;
-                    ~Whole() { on = false, whole_pdl_scope() = pdl; }
-                } whole_rec{whole_rec_, whole_pdl_scope()};
+                    ~Whole() { on = false, chunk_end = false, whole_pdl_scope() = pdl; }
+                } whole_rec{whole_rec_, whole_chunk_end_, whole_pdl_scope()};
                 whole_rec_ = true;
+                whole_chunk_end_ = false;
                 whole_pdl_scope() = whole_pdl();
                 for (int done = 0; il < hi_ && done < count; il = next_layer(il), ++done) {
+                    whole_chunk_end_ = count < INT_MAX && done + 1 == count;
                     Layer& L = layers_[(size_t) il];
                     layer_head(L, il, n);
                     if (!L.moe) continue;
@@ -13049,14 +13086,68 @@ void Engine::run(const int32_t* tokens, int n) {
                 k.push_back(INT_MIN + c);
                 return k;
             };
-            if (!passes_.count(part(0))) {
+            if (!passes_.count(part(0)) || !passes_[part(0)]) {
                 std::vector<void*> made;
-                for (int c = 0; il < hi_; ++c) made.push_back(record(layers(first)));
-                for (size_t c = 0; c < made.size(); ++c) passes_[part((int) c)] = made[c];
+                std::vector<std::vector<int>> part_keys;
+                size_t inserted = 0;
+                struct MadeCleanup {
+                    Engine* self;
+                    std::vector<void*>& made;
+                    std::vector<std::vector<int>>& part_keys;
+                    size_t& inserted;
+                    bool committed = false;
+                    void rollback() noexcept {
+                        for (size_t i = 0; i < inserted; ++i) self->passes_.erase(part_keys[i]);
+                        inserted = 0;
+                        for (void* g : made) {
+                            if (!g) continue;
+                            self->graphs_.erase(std::remove(self->graphs_.begin(), self->graphs_.end(), g),
+                                                self->graphs_.end());
+                            self->rec_made_.erase(g);
+                            (void) cudaGraphExecDestroy((cudaGraphExec_t) g);
+                        }
+                        made.clear();
+                        self->moe_left_ = false;
+                        self->moe_left_scale_ = nullptr;
+                        try {
+                            self->reset_call();
+                        } catch (...) {
+                        }
+                    }
+                    ~MadeCleanup() noexcept {
+                        if (!committed) rollback();
+                    }
+                } cleanup{this, made, part_keys, inserted};
+                bool ok = true;
+                for (int c = 0; il < hi_; ++c) {
+                    void* g = record(layers(first), false);
+                    if (!g) {
+                        ok = false;
+                        break;
+                    }
+                    made.push_back(g);
+                }
+                if (!ok) {
+                    cleanup.rollback();
+                    cleanup.committed = true;
+                    il = lo_;
+                    prev_il = -1;
+                    prev_pass = 0;
+                    run_direct(layers(INT_MAX));
+                    runs_done();
+                    return;
+                }
+                part_keys.reserve(made.size());
+                for (size_t c = 0; c < made.size(); ++c) part_keys.push_back(part((int) c));
+                for (size_t c = 0; c < made.size(); ++c) {
+                    passes_[part_keys[c]] = made[c];
+                    inserted = c + 1;
+                }
+                cleanup.committed = true;
             }
             for (int c = 0;; ++c) {
                 const auto it = passes_.find(part(c));
-                if (it == passes_.end()) break;
+                if (it == passes_.end() || !it->second) break;
                 ck(cudaGraphLaunch((cudaGraphExec_t) it->second, cs(st_)), "layer graph");
                 ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "layer graph");
             }

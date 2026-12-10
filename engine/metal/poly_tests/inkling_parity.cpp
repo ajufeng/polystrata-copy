@@ -845,6 +845,95 @@ int dflash2_metal() {
     return bad;
 }
 
+// Scoped residency check for ink_attend's split-join passes (`ink_attn_join_sg8`, `ink_attn_join_sg_rows`,
+// `ink_attn_join`) when `c.gate` lives in its own dedicated allocation: every join dispatch must declare
+// `c.gate` in its resource list (`r_p2`) for both direct and graph-captured replay.
+int attention_scoped_gate() {
+    struct ScopedGuard {
+        ScopedGuard() { strata::gpu::metal::set_scoped_residency(true); }
+        ~ScopedGuard() { strata::gpu::metal::set_scoped_residency(false); }
+    } scoped_guard;
+
+    int bad = 0;
+    // 1. sg8 + ink_attn_join_sg8 (rows=1, splits>1, c.gate != nullptr, q8 != nullptr)
+    bad += attention({"ink_attend scoped gate (sg8)", 1, 2999, 0, 0, 1024, false, false, 6, 0});
+    // 2. sg_rows + ink_attn_join_sg_rows (rows=4, keys>2048, splits>1, c.gate != nullptr)
+    bad += attention({"ink_attend scoped gate (sg_rows)", 4, 2400, 0, 0, 128, false, false, 6, 0});
+    // 3. standard ink_attn + ink_attn_join (rows=16 > 8 skips fused/sg_rows/sg8, splits>1, c.gate != nullptr)
+    bad += attention({"ink_attend scoped gate (join)", 16, 2999, 0, 0, 128, false, false, 6, 0});
+
+    // 4. Graph-captured replay of sg8 + ink_attn_join_sg8 under scoped residency with dedicated c.gate buffer
+    {
+        const int rows = 1, pos = 2999, nh = 6, nkv = 2, dim = 128, nrel = 16, extent = 1024, per = nh / nkv;
+        const float scale = 1.f / std::sqrt(float(dim));
+        auto q = values((size_t) rows * nh * dim, .6f), r = values((size_t) rows * nh * nrel, .4f),
+             sink = values((size_t) rows * nh, 1.5f), bias = values((size_t) nrel * extent, .3f),
+             gate = values((size_t) rows * nh * dim, 2.f);
+        auto kf = values((size_t) (pos + rows) * nkv * dim, .8f), vf = values((size_t) (pos + rows) * nkv * dim, 1.1f);
+        std::vector<uint16_t> kh(kf.size()), vh(vf.size());
+        std::vector<float> kd(kf.size()), vd(vf.size());
+        for (size_t i = 0; i < kf.size(); ++i) {
+            kh[i] = to_half(kf[i]); vh[i] = to_half(vf[i]);
+            kd[i] = from_half(kh[i]); vd[i] = from_half(vh[i]);
+        }
+        Buffer Q(q), R(r), SK(sink), B(bias), G(gate), K(kh.size() * 2), V(vh.size() * 2),
+            O((size_t) rows * nh * dim * 4), SC(4 * 1024), AT(16), Q8(kernels::native_q8_1_bytes(nh * dim));
+        K.put(kh.data(), kh.size() * 2);
+        V.put(vh.data(), vh.size() * 2);
+        long long at_vals[2] = {pos, pos};
+        AT.put(at_vals, sizeof(at_vals));
+
+        std::vector<float> ref((size_t) rows * nh * dim);
+        for (int h = 0; h < nh; ++h) {
+            const int g_idx = h / per;
+            std::vector<double> sc;
+            double m = 0;
+            for (long j = 0; j <= pos; ++j) {
+                double d = 0;
+                for (int i = 0; i < dim; ++i)
+                    d += double(q[(size_t) h * dim + i]) * scale * kd[((size_t) j * nkv + g_idx) * dim + i];
+                const long dist = pos - j;
+                if (dist < extent)
+                    for (int i = 0; i < nrel; ++i) d += double(r[(size_t) h * nrel + i]) * bias[dist * nrel + i];
+                d -= sink[(size_t) h];
+                sc.push_back(d);
+                m = std::max(m, d);
+            }
+            double total = std::exp(-m);
+            std::vector<double> acc(dim);
+            for (long j = 0; j <= pos; ++j) {
+                const double w = std::exp(sc[(size_t) j] - m);
+                total += w;
+                for (int i = 0; i < dim; ++i) acc[i] += w * vd[((size_t) j * nkv + g_idx) * dim + i];
+            }
+            for (int i = 0; i < dim; ++i) ref[(size_t) h * dim + i] = float(acc[i] / total) * sigm(gate[(size_t) h * dim + i]);
+        }
+
+        InkAttn a;
+        a.q = Q.as(), a.r = R.as(), a.sink = SK.as(), a.keys = K.as<uint16_t>(), a.vals = V.as<uint16_t>();
+        a.rel_bias = B.as(), a.gate = G.as(), a.out = O.as(), a.score = SC.as(), a.score_n = 1024;
+        a.pos = 0, a.at = AT.as<long long>(), a.room = pos + rows;
+        a.rows = rows, a.n_head = nh, a.n_kv = nkv, a.dim = dim, a.n_rel = nrel, a.extent = extent;
+        a.scale = scale, a.q8 = Q8.as();
+
+        strata::gpu::Stream s = nullptr;
+        ck(strata::gpu::stream_create(&s));
+        strata::gpu::Graph graph = nullptr;
+        strata::gpu::GraphExec exec = nullptr;
+        ck(strata::gpu::begin_capture(s));
+        ink_attend(a, s);
+        ck(strata::gpu::end_capture(s, &graph));
+        ck(strata::gpu::graph_instantiate(&exec, graph));
+        ck(strata::gpu::graph_destroy(graph));
+        ck(strata::gpu::graph_launch(exec, s));
+        ck(strata::gpu::stream_synchronize(s));
+        bad += compare(O.read(ref.size()), ref, "ink_attend scoped gate (sg8 graph)", 2e-4f);
+        ck(strata::gpu::graph_exec_destroy(exec));
+        ck(strata::gpu::stream_destroy(s));
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -868,6 +957,7 @@ int main() {
     bad += attention({"ink_attend: per=4 GQA", 1, 2400, 0, 0, 128, false, false, 8, 0});
     bad += attention({"ink_attend: per=8 GQA", 4, 2400, 0, 0, 128, false, false, 16, 0});
     bad += attention({"ink_attend_batch: per=8 GQA", 70, 500, 128, 198, 128, false, true, 16, 0});
+    bad += attention_scoped_gate();
     bad += convolutions(5) + convolutions(40);
     bad += conv_mixes(1, 1) + conv_mixes(1, 3) + conv_mixes(4, 1) + conv_mixes(4, 3);
     bad += qkv();

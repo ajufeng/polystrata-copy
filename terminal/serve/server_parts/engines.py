@@ -447,6 +447,58 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
                   "ERR verify: the GPU stopped waiting")
 
+# Unrecoverable sticky GPU error phrases from older/unpatched engines (e.g. strata-poly before #4350 parity):
+# the process prints a plain `ERR ...` and stays alive with a poisoned GPU context.
+FATAL_GPU_ERR_SUBSTRINGS = (
+    "command buffer failed",
+    "sycl kernel or command failed",
+    "illegal memory access",
+    "illegal address",
+    "unspecified launch failure",
+    "launch failure",
+    "hardware exception",
+    "illegal instruction",
+    "misaligned address",
+    "uncorrectable ecc",
+    "launch timed out",
+    "device-side assert",
+    "device lost",
+    "context is destroyed",
+)
+
+# Host file I/O, SHM, and request-validation prefixes that must never be misclassified as fatal GPU faults
+# even when a file path or argument contains words like "device lost".
+NON_GPU_ERR_PREFIXES = (
+    "cannot open ",
+    "cannot write ",
+    "cannot read ",
+    "cannot create ",
+    "cannot rename ",
+    "cannot stat ",
+    "cannot remove ",
+    "bad shm ",
+    "the file cannot ",
+    "the prompt ",
+    "prompt ",
+    "expected: ",
+    "bad request",
+    "unsupported model:",
+)
+
+
+def is_fatal_gpu_error_line(line: str) -> bool:
+    """True for plain `ERR ...` lines reporting a sticky fatal GPU context fault (canonical `ERR fatal GPU error:`
+    lines return False so they stay on the `#4350` `_raise_if_fatal_gpu` path)."""
+    if not line.startswith("ERR "):
+        return False
+    text = line[4:].strip()
+    if text.startswith("fatal GPU error"):
+        return False
+    low = text.lower()
+    if low.startswith(NON_GPU_ERR_PREFIXES):
+        return False
+    return any(tok in low for tok in FATAL_GPU_ERR_SUBSTRINGS)
+
 
 def parse_engine_stage_line(line: str) -> list[dict] | None:
     """Accept only the engine's final, contiguous stage plan (inclusive layer ends)."""

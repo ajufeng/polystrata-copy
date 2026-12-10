@@ -3453,6 +3453,7 @@ void Inkling2::tail_rows(int il, int n) {
 #if defined(STRATA_GPU_METAL)
         const bool loop_restart = il == core_end_ - 1 && pass_ + 1 < n_pass_;
         const bool cd_block_fuse = loopcd_hidden_ != 0.f && il == core_end_ - 1;
+        const bool graph_split = whole_chunk_end_;
         const int next_il = il + 1;
         if (n > 1) {
             if (rows_of_) {
@@ -3466,7 +3467,8 @@ void Inkling2::tail_rows(int il, int n) {
                 }
                 return;
             }
-            if (n <= kConvFew && whole_rec_ && !rows_of_ && !loop_restart && !cd_block_fuse && next_il < hi_ && n_embd_ <= 4096) {
+            if (n <= kConvFew && whole_rec_ && !rows_of_ && !loop_restart && !cd_block_fuse && !graph_split &&
+                next_il < hi_ && n_embd_ <= 4096) {
                 const Block& NB = blocks_[(size_t) next_il];
                 const int next_pass = next_il >= core_start_ && next_il < core_end_ ? pass_ : 0;
                 const bool next_looped = next_pass > 0;
@@ -3483,7 +3485,7 @@ void Inkling2::tail_rows(int il, int n) {
                 attn_mixed_pass_ = next_pass;
                 return;
             }
-            if (pending_aconv_.x) {
+            if (pending_aconv_.x || pending_fconv_.x) {
                 gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
                 flush_pending_convs();
                 ink_moe_conv_add_rows(d_, d_wts_, moe_left_scale_, d_ids_, n_used_, fo_, past_f(S),
@@ -3496,7 +3498,7 @@ void Inkling2::tail_rows(int il, int n) {
                                   snap_of(past_f(S)), rec_n_, snap_bits_);
             return;
         }
-        if (whole_rec_ && !loop_restart && !cd_block_fuse && next_il < hi_ && n_embd_ <= 4096) {
+        if (whole_rec_ && !loop_restart && !cd_block_fuse && !graph_split && next_il < hi_ && n_embd_ <= 4096) {
             const Block& NB = blocks_[(size_t) next_il];
             const int next_pass = next_il >= core_start_ && next_il < core_end_ ? pass_ : 0;
             const bool next_looped = next_pass > 0;
