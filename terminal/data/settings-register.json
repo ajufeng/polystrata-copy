@@ -22140,6 +22140,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FLASH256_MMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 192,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "poly/metal",
+   "note": "16KB simdgroup_matrix D=256 flash attention MMA path in the Metal poly attention (PR #541); on by default, STRATA_METAL_FLASH256_MMA=0 rolls back to the non-MMA D=256 flash kernels with the same tokens (engine/metal/src/poly/attention.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_FUSE",
    "backends": [
     "metal"
