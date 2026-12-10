@@ -173,8 +173,8 @@ struct RingKvCase {
 
 void test_fdec_xor_ring_wraparound(int dev) {
     std::printf("[2/4] Testing #2019 fdec_xor_warmup + 230c9405 pos_dev ring wraparound past 2,079 tokens (CUDA Graph)...\n");
-#if defined(__HIPCC__)
-    std::printf("  SKIP: fdec_xor_ring is CUDA-only; HIP uses portable_ring_attn_kernel (tested in [3/4])\n");
+#if defined(__HIPCC__) || defined(STRATA_GPU_METAL)
+    std::printf("  SKIP: fdec_xor_ring is CUDA-only; HIP/Metal use portable ring kernels (tested in [3/4])\n");
     (void) dev;
     return;
 #else
