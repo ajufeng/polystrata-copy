@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -370,6 +371,98 @@ private:
 
     uint8_t* dummy_slot_ = nullptr;
     float* cache_b_ = nullptr;
+};
+
+// Minimal Engine subclass verifying frequency-aware gradual shrink_host_ram(target_bytes) and Metal
+// unified-memory direct zero-blit Engine::stage().
+class HostShrinkEngine final : public strata::poly::Engine {
+public:
+    static constexpr int kExperts = 6;
+    static constexpr size_t kMatBytes = size_t(64) << 10;   // 64 KiB per matrix (4 macOS pages)
+    static constexpr size_t kExpBytes = 3 * kMatBytes;      // 192 KiB per expert
+
+    HostShrinkEngine() {
+        opt_.gpu_experts = true;
+        opt_.ram_experts_mib = -2;
+        n_embd_ = 64;
+        n_ff_exp_ = 64;
+        n_expert_ = kExperts;
+        n_used_ = 2;
+        n_layer_ = 1;
+        n_moe_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        workers_ = std::make_shared<strata::poly::Workers>(2);
+
+        backing_.resize((size_t) kExperts * kExpBytes);
+        for (int e = 0; e < kExperts; ++e) {
+            std::memset(backing_.data() + (size_t) e * kMatBytes, 0x10 + e, kMatBytes);
+            std::memset(backing_.data() + (size_t) (kExperts + e) * kMatBytes, 0x30 + e, kMatBytes);
+            std::memset(backing_.data() + (size_t) (2 * kExperts + e) * kMatBytes, 0x50 + e, kMatBytes);
+        }
+
+        layers_.resize(1);
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+        L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
+        L.gu_stride = L.u_stride = kMatBytes;
+        L.gu_step = L.gu2();
+        L.exp_gate = backing_.data();
+        L.exp_up = backing_.data() + (size_t) kExperts * kMatBytes;
+        L.exp_down = backing_.data() + (size_t) (2 * kExperts) * kMatBytes;
+        L.slot.assign(kExperts, nullptr);
+        L.slot[4] = static_cast<uint8_t*>(dmalloc(256, "test vram slot"));   // VRAM-cached: must never be dropped
+
+        // Distinct scores: coldest -> hottest among droppable {0..3}: e=2 (0.005), e=1 (0.2), e=3 (2.0), e=0 (5.01).
+        // e=4 is VRAM-cached and e=5 is locked (both have score 0.0f so any bug ignoring slot/locked would pick them first).
+        recent_ = {5.0f, 0.0f, 0.0f, 2.0f, 0.0f, 0.0f};
+        use_ = {10, 200, 5, 0, 0, 0};
+        locked_ = {0, 0, 0, 0, 0, 1};
+        locks_ready_.store(true, std::memory_order_release);
+
+        stage_bytes_ = 2 * kExpBytes;
+        stage_ = static_cast<uint8_t*>(dmalloc(stage_bytes_ + 256 + strata::poly::kTail, "test stage"));
+        seqs_.resize(1);
+    }
+
+    bool pages_dropped_latched() const { return host_pages_dropped_; }
+    bool host_dropped_empty() const { return host_dropped_.empty(); }
+    uint8_t dropped_at(int e) const {
+        return (size_t) e < host_dropped_.size() ? host_dropped_[(size_t) e] : 0;
+    }
+    void set_kept_all() { kept_.assign(kExperts, 1); }
+    void clear_kept() { kept_.clear(); }
+    void mark_reused(int il, size_t e) { clear_host_dropped(il, e); }
+    void run_stage(const int32_t* experts, int m) {
+        std::memset(g::host_view(stage_), 0xAA, stage_bytes_ + 256 + strata::poly::kTail);
+        stage(layers_[0], experts, m, st_);
+    }
+    const uint8_t* stage_host_bytes() const { return static_cast<const uint8_t*>(g::host_view(stage_)); }
+    bool has_stage_pins() const { return h_stage_[0] != nullptr || h_stage_[1] != nullptr; }
+    size_t layer_gu_step() const { return layers_[0].gu_step; }
+
+protected:
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return 64; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void route(int, const float*, int32_t, int*, float*, float*) const override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+
+private:
+    std::vector<uint8_t> backing_;
 };
 
 int main() {
@@ -1000,6 +1093,110 @@ int main() {
             require(split.graph_count() == 3, "expected 3 recorded split chunk graphs");
             require(split.rec_made_count() == 3, "expected 3 rec_made_ entries");
             require(split.pass_count() == 3, "expected 3 passes_ entries");
+        }
+        {
+            // Verify frequency-aware gradual Engine::shrink_host_ram(target_bytes) and Metal direct zero-blit stage().
+            HostShrinkEngine eng;
+            constexpr size_t kE = HostShrinkEngine::kExpBytes;
+            constexpr size_t kM = HostShrinkEngine::kMatBytes;
+
+            // target == 0 must be a no-op.
+            require(eng.shrink_host_ram(0) == 0 && eng.host_dropped_empty() && !eng.pages_dropped_latched(),
+                    "shrink_host_ram(0) unexpectedly dropped pages or mutated state");
+
+            // Partial shrink (> 1 expert) drops ONLY the 2 coldest experts (e=2 then e=1), leaving hottest untouched.
+            const size_t f1 = eng.shrink_host_ram(kE + 1);
+            require(f1 == 2 * kE, "first partial shrink_host_ram did not free exactly 2 coldest experts");
+            require(eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 &&
+                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0 &&
+                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
+                    "first partial shrink_host_ram dropped wrong expert set");
+            require(!eng.pages_dropped_latched(),
+                    "partial shrink_host_ram prematurely latched host_pages_dropped_");
+
+            // Second partial shrink drops the next coldest (e=3) without re-dropping e=2 or e=1.
+            const size_t f2 = eng.shrink_host_ram(kE);
+            require(f2 == kE, "second partial shrink_host_ram freed wrong byte count");
+            require(eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 && eng.dropped_at(3) == 1 &&
+                        eng.dropped_at(0) == 0 && eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
+                    "second partial shrink_host_ram did not advance to next coldest expert");
+            require(!eng.pages_dropped_latched(),
+                    "second partial shrink_host_ram latched before hottest expert was dropped");
+
+            // Third partial shrink drops the last droppable expert (e=0) and latches host_pages_dropped_.
+            const size_t f3 = eng.shrink_host_ram(kE);
+            require(f3 == kE && eng.dropped_at(0) == 1 && eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0 &&
+                        eng.pages_dropped_latched(),
+                    "final partial shrink_host_ram did not drop last droppable expert and latch");
+            require(eng.shrink_host_ram(kE) == 0,
+                    "latched mild shrink_host_ram unexpectedly dropped pages again");
+
+            // Emergency SIZE_MAX shrink bypasses host_pages_dropped_ and host_dropped_ to drop all 4 eligible experts
+            // (covering OS mmap readahead / re-faulted pages), while still respecting L.slot[4] and locked_[5].
+            const size_t f_emerg = eng.shrink_host_ram(SIZE_MAX);
+            require(f_emerg == 4 * kE && eng.pages_dropped_latched() &&
+                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
+                    "emergency shrink_host_ram(SIZE_MAX) did not bypass latch/host_dropped_");
+
+            // clear_host_dropped(il, e) after host_pages_dropped_ == true resets the latch so a subsequent mild
+            // shrink can drop the re-faulted expert again.
+            eng.mark_reused(0, 1);
+            require(!eng.pages_dropped_latched() && eng.dropped_at(1) == 0,
+                    "clear_host_dropped() did not reset host_pages_dropped_ and host_dropped_[1]");
+            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(1) == 1 && eng.pages_dropped_latched(),
+                    "mild shrink_host_ram after clear_host_dropped() did not drop re-faulted expert and re-latch");
+
+            // Metal direct zero-blit Engine::stage() writes directly to host_view(stage_) with no h_stage_ bounce
+            // buffers, zeroes kTail, and clears host_dropped_ for staged experts.
+            const int32_t stage_ids[2] = {2, 0};
+            eng.run_stage(stage_ids, 2);
+            require(!eng.has_stage_pins(), "Metal direct stage() unexpectedly allocated h_stage_ bounce buffers");
+            require(eng.dropped_at(2) == 0 && eng.dropped_at(0) == 0 && !eng.pages_dropped_latched(),
+                    "stage() did not clear host_dropped_ and unlatch for re-staged experts");
+            const uint8_t* sb = eng.stage_host_bytes();
+            const size_t step = eng.layer_gu_step();
+            const size_t down_at = strata::poly::pad(2 * step);
+            auto all_eq = [](const uint8_t* p, size_t n, uint8_t v) {
+                for (size_t i = 0; i < n; ++i)
+                    if (p[i] != v) return false;
+                return true;
+            };
+            require(all_eq(sb + 0 * step, kM, 0x10 + 2) &&
+                        all_eq(sb + 0 * step + kM, kM, 0x30 + 2) &&
+                        all_eq(sb + 1 * step, kM, 0x10 + 0) &&
+                        all_eq(sb + 1 * step + kM, kM, 0x30 + 0) &&
+                        all_eq(sb + down_at + 0 * kM, kM, 0x50 + 2) &&
+                        all_eq(sb + down_at + 1 * kM, kM, 0x50 + 0) &&
+                        all_eq(sb + down_at + 2 * kM, strata::poly::kTail, 0),
+                    "Metal direct stage() output bytes or zeroed kTail mismatch");
+
+            // note_host_ram_ok() clears host_dropped_ and resets latch; full SIZE_MAX drops all 4 droppable experts
+            // while respecting VRAM-cached L.slot[4] and locked_[5], and mild shrink afterwards returns 0.
+            eng.note_host_ram_ok();
+            require(eng.host_dropped_empty() && !eng.pages_dropped_latched(),
+                    "note_host_ram_ok() did not clear host_dropped_ and host_pages_dropped_");
+            const size_t f_all = eng.shrink_host_ram(SIZE_MAX);
+            require(f_all == 4 * kE && eng.pages_dropped_latched(),
+                    "shrink_host_ram(SIZE_MAX) did not drop all 4 droppable experts while respecting slot/locked");
+            require(eng.shrink_host_ram(kE) == 0,
+                    "mild shrink_host_ram after SIZE_MAX did not respect host_pages_dropped_ latch");
+
+            // Also verify kept_ branch (without pool_) orders coldest-first without re-dropping on mild shrink,
+            // while emergency SIZE_MAX bypasses host_dropped_ and drops all 4 eligible experts.
+            eng.note_host_ram_ok();
+            eng.set_kept_all();
+            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(2) == 1 && eng.dropped_at(1) == 0 &&
+                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0,
+                    "kept_ gradual shrink did not drop coldest expert first");
+            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 &&
+                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0,
+                    "kept_ gradual shrink did not advance to second coldest expert");
+            require(eng.shrink_host_ram(SIZE_MAX) == 4 * kE &&
+                        eng.dropped_at(0) == 1 && eng.dropped_at(1) == 1 &&
+                        eng.dropped_at(2) == 1 && eng.dropped_at(3) == 1 &&
+                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
+                    "kept_ emergency shrink_host_ram(SIZE_MAX) did not drop all 4 eligible experts");
+            eng.clear_kept();
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

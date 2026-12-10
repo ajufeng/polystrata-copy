@@ -552,6 +552,9 @@ struct Session {
     strata::spec::DraftPolicy policy;
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
+    int64_t piece_max_tokens = 0;         // when > 0, caps a piece's tokens (while batch slots write)
+    Clock::time_point last_mild_shrink_{};
+    bool has_mild_shrink_ = false;
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
@@ -626,23 +629,37 @@ struct Session {
         const auto avail = strata::core::available_host_bytes();
         const auto decision = ram_policy->evaluate(now, avail, force);
         if (!decision.under_pressure) {
+            has_mild_shrink_ = false;
             engine.note_host_ram_ok();
             return;
         }
-        const size_t eng_freed = engine.shrink_host_ram();
+        const uint64_t avail_b = avail.value_or(0);
+        const uint64_t soft_b = ram_policy->soft_floor_bytes();
+        const bool severe = avail_b < ram_policy->floor_bytes() / 2;
+        size_t eng_freed = 0;
+        if (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0) {
+            const size_t target =
+                severe ? SIZE_MAX
+                       : (size_t) std::min<uint64_t>(
+                             (avail_b < soft_b ? (soft_b - avail_b) : 0) + (uint64_t(256) << 20), SIZE_MAX);
+            eng_freed = engine.shrink_host_ram(target);
+            if (eng_freed > 0) {
+                last_mild_shrink_ = now;
+                has_mild_shrink_ = true;
+            }
+        }
         const auto after = strata::core::available_host_bytes();
-        const uint64_t floor = ram_policy->soft_floor_bytes();
-        const size_t evicted = after && *after >= floor ? 0 : kept.evict_to_ram_budget(floor);
-        if (avail && *avail < floor && after && *after >= floor) {
+        const size_t evicted = after && *after >= soft_b ? 0 : kept.evict_to_ram_budget(soft_b);
+        if (avail && *avail < soft_b && after && *after >= soft_b) {
             std::fprintf(stderr, "strata-poly: host RAM recovered after engine trim: %llu -> %llu MiB (floor %llu MiB)\n",
                          (unsigned long long) (*avail >> 20), (unsigned long long) (*after >> 20),
-                         (unsigned long long) (floor >> 20));
+                         (unsigned long long) (soft_b >> 20));
         } else if (eng_freed > 0 && evicted == 0) {
             std::fprintf(stderr,
                          "strata-poly: host RAM pressure (avail=%llu MiB < soft_floor=%llu MiB): "
                          "released %zu MiB of engine host buffers\n",
-                         (unsigned long long) (avail.value_or(0) >> 20),
-                         (unsigned long long) (ram_policy->soft_floor_bytes() >> 20),
+                         (unsigned long long) (avail_b >> 20),
+                         (unsigned long long) (soft_b >> 20),
                          eng_freed >> 20);
         }
     }
@@ -705,7 +722,9 @@ struct Session {
                 break;
             }
             const bool last = i == n - 1;
-            const int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
+            const int64_t most =
+                between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
+                        : INT64_MAX;
             // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
             // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
             // than a call keeps to eval(): its pieces are the calls it would take anyway.
@@ -1939,8 +1958,9 @@ int serve(Session& ss) {
         }
         int to = -1;
         for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
+        const int64_t piece_lim = ss.piece_max_tokens > 0 ? ss.piece_max_tokens : (int64_t) engine.max_rows();
         if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
-            ids_n - at > (long long) engine.max_rows()) {
+            ids_n - at > piece_lim) {
             gives_to = to;
             return false;
         }
@@ -1961,6 +1981,7 @@ int serve(Session& ss) {
         }
         ss.maybe_shrink_host_ram(false);
         ss.piece_calls = writing() ? 1 : kPiece;
+        ss.piece_max_tokens = writing() ? std::min<int64_t>(engine.max_rows(), 512) : 0;
         if (traced_between) {
             flush_batch_decode_window(true);
             // The next prompt segment starts after the decode burst, with fresh counters and time.
@@ -2361,6 +2382,7 @@ int serve(Session& ss) {
                 ids_n = n;
                 text = pictures.at.empty();
                 ss.piece_calls = writing() ? 1 : kPiece;
+                ss.piece_max_tokens = writing() ? std::min<int64_t>(engine.max_rows(), 512) : 0;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram())

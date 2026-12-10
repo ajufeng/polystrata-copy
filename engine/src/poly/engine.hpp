@@ -638,7 +638,7 @@ public:
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
     void set_host_min_free_bytes(uint64_t bytes);
     void note_host_ram_ok();
-    size_t shrink_host_ram();
+    size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -1629,6 +1629,15 @@ protected:
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
+    std::vector<uint8_t> host_dropped_; ///< per (layer, expert): pages dropped by gradual shrink_host_ram()
+    void clear_host_dropped(int il, size_t e) {
+        if (il < 0 || e >= (size_t) n_expert_ || host_dropped_.empty()) return;
+        const size_t x = (size_t) il * (size_t) n_expert_ + e;
+        if (x < host_dropped_.size() && host_dropped_[x]) {
+            host_dropped_[x] = 0;
+            host_pages_dropped_ = false;
+        }
+    }
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     void state_out(const uint8_t* from, uint8_t* to);
     std::vector<uint8_t*> stage_marks(const Mark* marks, int n_marks);

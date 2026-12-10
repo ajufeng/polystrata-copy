@@ -1,4 +1,5 @@
 #include "test_utils.hpp"
+#include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
 #include <algorithm>
 namespace p=strata::poly;
@@ -42,8 +43,10 @@ int main(){
         }
         p::Kvq8 kq{quant?kcache.as<int8_t>():nullptr,kscale.as<uint16_t>()},vq{quant?vcache.as<int8_t>():nullptr,vscale.as<uint16_t>()};
         if(batch){
+            g::metal::set_optimize(true);
             p::attend_batch(nullptr,dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,0,nullptr,out.as(),dim,heads,kv,.125f,s,window,ring,whole,kq,vq);
             ck(g::stream_synchronize(s));
+            g::metal::set_optimize(false);
         } else if(recorded){
             position=pos;at.put(&position,8);
             ck(g::begin_capture(s));p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),0,rows,nullptr,2,out.as(),dim,heads,kv,.125f,s,window,ring,whole,at.as<long long>(),room,0,kq,vq);
@@ -82,6 +85,11 @@ int main(){
     // GQA grouping per=3,4,8 for both attend() and attend_batch()
     for(int per:{3,4,8})for(bool quant:{false,true})for(bool batch:{false,true}){
         attention(128,quant,700,1024,false,per*2,2,batch?40:3,1200,false,0,batch);
+    }
+    // D=256 attend_batch (poly_flash_256_mma): per=1,3,8 with non-power-of-two rows=37, FP16/Q8_0, window & whole
+    for(int per:{1,3,8})for(bool quant:{false,true})for(int window:{0,70})for(bool whole:{false,true}){
+        attention(256,quant,window,window?96:0,whole,per*2,2,37,160,false,0,true);
+        attention(256,quant,window?7:0,window?11:0,whole,per*2,2,37,37,false,0,true);
     }
     // store_q4, store_q4_at, dequant_q4_to_q8, merge_attn_piece parity
     {

@@ -7,6 +7,8 @@ and Issue #415 cross-model prompt-cache isolation on model switch.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -266,6 +268,14 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         self.svc.shared = {}
         self.svc.set_family("qwen4")
         self.set_reply("thinking step</think>Final answer.")
+
+    def get(self, path: str):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read()
 
     def post(self, path: str, body: dict):
         req = urllib.request.Request(
@@ -618,6 +628,95 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         want_tc = svc.template.render(tc_full, tools=WEATHER_OPENAI, add_generation_prompt=True)
         self.assertEqual(got_tc, want_tc)
         self.assertLess(got_tc.index("Paris"), got_tc.index("Tokyo"))
+
+    def test_v1_models_advertises_supported_reasoning_efforts(self):
+        """GET /v1/models advertises `supported_reasoning_efforts` for known families (Qwen4, Inkling, Hy4) and omits
+        it when unknown so legacy /v1/models shapes stay unchanged."""
+        st, raw = self.get("/v1/models")
+        self.assertEqual(st, 200, raw)
+        data = json.loads(raw)["data"]
+        self.assertEqual(data[0]["supported_reasoning_efforts"], ["none", "low", "high", "xhigh"])
+
+        # Aliases inherit the advertised efforts cleanly
+        prev_aliases = list(self.svc.aliases)
+        try:
+            self.svc.set_aliases(["q4"])
+            st_a, raw_a = self.get("/v1/models")
+            self.assertEqual(st_a, 200, raw_a)
+            entries = json.loads(raw_a)["data"]
+            self.assertEqual([e["supported_reasoning_efforts"] for e in entries],
+                             [["none", "low", "high", "xhigh"], ["none", "low", "high", "xhigh"]])
+        finally:
+            self.svc.set_aliases(prev_aliases)
+
+        # Family helper consistency across Inkling, Hy4, and generic templates
+        try:
+            other = Service(MockEngine(self.tok, "ok", max_context=8192), self.tok, ChatTemplate(QWEN38_TPL),
+                            model_name="generic")
+            self.assertIsNone(other.supported_reasoning_efforts())
+            self.assertNotIn("supported_reasoning_efforts", other.v1_models()[0])
+            other.call_format = "inkling"
+            self.assertEqual(other.supported_reasoning_efforts(),
+                             ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+            other.hy4 = True
+            self.assertEqual(other.supported_reasoning_efforts(), ["none", "high", "max"])
+        finally:
+            self.svc.set_family("qwen4")
+
+    def test_max_tokens_one_probe_suppresses_still_thinking_warning(self):
+        """A 1-token cache-warmer / probe request that did not explicitly request thinking suppresses the noisy
+        `reached max tokens while still thinking` warning while keeping the normal prompt prefix intact."""
+        hint = "reached max tokens while still thinking"
+        msg = [{"role": "user", "content": "warmup probe"}]
+        self.set_reply("still thinking through the problem without closing")
+
+        # 1) Omitted effort + max_tokens=1 -> no warning, and prompt keeps default thinking prefix for KV reuse
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1})
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["choices"][0]["finish_reason"], "length")
+        self.assertNotIn(hint, out.getvalue())
+        self.assertIn("Reasoning effort is set to high.", self.last_prompt_text())
+
+        # 2) Server config_effort set + client omits effort + max_tokens=1 -> still no warning
+        self.svc.config_effort = "high"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1})
+        self.assertEqual(st, 200, raw)
+        self.assertNotIn(hint, out.getvalue())
+        self.svc.config_effort = None
+
+        # 3) Explicit reasoning_effort or enable_thinking=True + max_tokens=1 -> warning still emitted
+        for extra in ({"reasoning_effort": "high"}, {"chat_template_kwargs": {"enable_thinking": True}}):
+            with self.subTest(extra=extra):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1, **extra})
+                self.assertEqual(st, 200, raw)
+                self.assertIn(hint, out.getvalue())
+
+        # 4) Client-spoofed `_strata_effort_defaulted` must be stripped even with empty shared/config defaults
+        for path, body in (
+            ("/v1/chat/completions", {"messages": msg, "max_tokens": 1, "reasoning_effort": "high",
+                                      "_strata_effort_defaulted": True}),
+            ("/v1/responses", {"input": "warmup probe", "max_output_tokens": 1, "reasoning": {"effort": "high"},
+                               "_strata_effort_defaulted": True}),
+        ):
+            with self.subTest(spoof=path):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    st, raw = self.post(path, body)
+                self.assertEqual(st, 200, raw)
+                self.assertIn(hint, out.getvalue())
+
+        # 5) Larger cap (max_tokens=10) with omitted effort -> warning still emitted
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 10})
+        self.assertEqual(st, 200, raw)
+        self.assertIn(hint, out.getvalue())
 
 
 class Issue415PromptCacheIsolation(unittest.TestCase):
