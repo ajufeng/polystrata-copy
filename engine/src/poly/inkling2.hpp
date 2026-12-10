@@ -201,8 +201,8 @@ private:
     // more than the memset: with experts on the CPU and no doorbell a token's layers are launched one by one
     bool shared_recorded() const override { return false; }
 #endif
-    // routed on the card in that recording: the host reads neither
-    bool router_rows_to_host(int) const override { return !whole_rec_; }
+    // routed on the card in that recording (or via the doorbell): the host reads neither
+    bool router_rows_to_host(int) const override { return !whole_rec_ && !bell_; }
     // Both GGUFs' routers are F32 of BF16 values: as BF16 a token reads half of their bytes, the same scores
     // (gemv_bf16() is gemv_f32()'s sums, a prompt batch's gemm_f32() takes them widened).  Idea: merbanan's Strata
     // branch inkling2-turing.

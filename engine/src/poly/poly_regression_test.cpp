@@ -139,6 +139,25 @@ public:
         tensors_.push_back({name, std::move(dims), ggml_type, std::vector<uint8_t>(bytes, 0)});
     }
 
+    void add_quant_tensor_seeded(const std::string& name, uint32_t ggml_type, uint64_t block_vals, size_t block_bytes,
+                                 std::vector<uint64_t> dims, uint32_t seed) {
+        uint64_t elems = 1;
+        for (uint64_t d : dims) elems *= d;
+        const size_t nblk = (size_t) (elems / block_vals);
+        std::vector<uint8_t> raw(nblk * block_bytes, 0);
+        uint32_t s = seed;
+        const uint16_t sc_f16 = 0x1819u;  // ~0.001999 in IEEE FP16 (first 2 bytes of IQ3_S / IQ4_NL / Q8_0 blocks)
+        for (size_t b = 0; b < nblk; ++b) {
+            uint8_t* blk = raw.data() + b * block_bytes;
+            std::memcpy(blk, &sc_f16, 2);
+            for (size_t j = 2; j < block_bytes; ++j) {
+                s = s * 1664525u + 1013904223u;
+                blk[j] = (uint8_t) (s >> 24);
+            }
+        }
+        tensors_.push_back({name, std::move(dims), ggml_type, std::move(raw)});
+    }
+
     void write(const fs::path& path) const {
         std::vector<uint8_t> hdr;
         hdr.insert(hdr.end(), {'G', 'G', 'U', 'F'});
@@ -395,6 +414,120 @@ void write_synthetic_inkling2(const fs::path& model_path, bool mixed_odd_quant =
             m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp});
             m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp});
         }
+    }
+    m.write(model_path);
+}
+
+void write_synthetic_inkling2_nonzero_iq3s(const fs::path& model_path) {
+    constexpr uint32_t kLayers = 3, kEmbd = 256, kVocab = 64, kFfExp = 256;
+    constexpr uint32_t kExp = 8, kUsed = 4, kHead = 8, kKv = 4, kDim = 128, kRel = 16;
+    constexpr uint32_t kTaps = 4, kWin = 16, kRank = 32;
+    const uint32_t swa[kLayers] = {1u, 1u, 0u};
+
+    auto make_f32 = [](size_t n, uint32_t seed, float amp, bool bf16_exact = false) {
+        std::vector<float> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            float val = (((float) ((s >> 8) & 0xffffu) / 32767.5f) - 1.0f) * amp;
+            if (bf16_exact) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &val, 4);
+                bits &= 0xffff0000u;
+                std::memcpy(&val, &bits, 4);
+            }
+            v[i] = val;
+        }
+        return v;
+    };
+
+    GgufBuilder m;
+    m.add_str("general.architecture", "inkling2_loop");
+    m.add_u32("inkling2_loop.block_count", kLayers);
+    m.add_u32("inkling2_loop.embedding_length", kEmbd);
+    m.add_u32("inkling2_loop.vocab_size", kVocab);
+    m.add_f32("inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6f);
+    m.add_u32("inkling2_loop.expert_count", kExp);
+    m.add_u32("inkling2_loop.expert_used_count", kUsed);
+    m.add_u32("inkling2_loop.expert_feed_forward_length", kFfExp);
+    m.add_u32("inkling2_loop.attention.head_count", kHead);
+    m.add_u32("inkling2_loop.attention.head_count_kv", kKv);
+    m.add_u32("inkling2_loop.attention.key_length", kDim);
+    m.add_u32("inkling2_loop.attention.value_length", kDim);
+    m.add_u32("inkling2_loop.attention.relative_length", kRel);
+    m.add_f32("inkling2_loop.attention.qk_clip", 1.0f);
+    m.add_f32("inkling2_loop.attention.relative_clip", 1.0f);
+    m.add_u32("inkling2_loop.attention.log_scale_floor", 1u);
+    m.add_f32("inkling2_loop.attention.log_scale_alpha", 0.0f);
+    m.add_u32("inkling2_loop.attention.sliding_window", kWin);
+    m.add_u32("inkling2_loop.shortconv.l_cache", kTaps);
+    m.add_u32("inkling2_loop.attn_res.block_size", 1u);
+    m.add_f32("inkling2_loop.activation.situ_beta", 4.0f);
+    m.add_f32("inkling2_loop.activation.situ_linear_beta", 25.0f);
+    m.add_u32("inkling2_loop.loop.start", 1u);
+    m.add_u32("inkling2_loop.loop.end", 2u);
+    m.add_u32("inkling2_loop.loop.count", 3u);
+    m.add_u32("inkling2_loop.loop.gate_rank", kRank);
+    m.add_u32_arr("inkling2_loop.attention.sliding_window_pattern", {swa[0], swa[1], swa[2]});
+
+    m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, 0x101u);
+    m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, 0x202u);
+    m.add_f32_tensor("token_embd_norm.weight", {kEmbd}, 1.0f);
+    m.add_f32_tensor_data("output_res_query.weight", {kEmbd}, make_f32(kEmbd, 0x303u, 0.25f));
+    m.add_f32_tensor("output_norm.weight", {kEmbd}, 1.0f);
+
+    const char* ctrl_names[4] = {"q", "k", "v", "ffn"};
+    for (uint32_t il = 0; il < kLayers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        const uint32_t hq = kHead * kDim;
+        const uint32_t kv = kKv * kDim;
+        const uint32_t bseed = 0x1000u + il * 97u;
+        m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, hq}, bseed + 1u);
+        m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kv}, bseed + 2u);
+        m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kv}, bseed + 3u);
+        m.add_q8_0_tensor(p + "attn_output.weight", {hq, kEmbd}, bseed + 4u);
+        m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, hq}, bseed + 5u);
+        m.add_q8_0_tensor(p + "attn_rel.weight", {kEmbd, kRel * kHead}, bseed + 6u);
+        m.add_q8_0_tensor(p + "attn_sink_proj.weight", {kEmbd, kHead}, bseed + 7u);
+        m.add_f32_tensor(p + "attn_q_clip.weight", {kDim, kHead}, 1.0f);
+        m.add_f32_tensor(p + "attn_rel_clip.weight", {kRel, kHead}, 1.0f);
+        m.add_f32_tensor_data(p + "attn_rel_bias.weight", {kRel, kWin}, make_f32(kRel * kWin, bseed + 8u, 0.1f));
+        m.add_f32_tensor_data(p + "attn_k_conv.weight", {kTaps, kv}, make_f32(kTaps * kv, bseed + 9u, 0.3f));
+        m.add_f32_tensor_data(p + "attn_v_conv.weight", {kTaps, kv}, make_f32(kTaps * kv, bseed + 10u, 0.3f));
+        m.add_f32_tensor_data(p + "attn_post_conv.weight", {kTaps, kEmbd}, make_f32(kTaps * kEmbd, bseed + 11u, 0.35f));
+        m.add_f32_tensor_data(p + "ffn_post_conv.weight", {kTaps, kEmbd}, make_f32(kTaps * kEmbd, bseed + 12u, 0.4f));
+        if (swa[il]) {
+            m.add_f32_tensor(p + "attn_norm.weight", {kEmbd}, 1.0f);
+        } else {
+            m.add_f32_tensor(p + "attn_q_inp_norm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(p + "attn_k_inp_norm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(p + "attn_v_inp_norm.weight", {kEmbd}, 1.0f);
+            m.add_q8_0_tensor(p + "attn_k_conv_proj.weight", {kEmbd, kTaps * kKv}, bseed + 13u);
+            m.add_q8_0_tensor(p + "attn_v_conv_proj.weight", {kEmbd, kTaps * kKv}, bseed + 14u);
+        }
+        if (il > 0) {
+            const uint32_t rq_cols = swa[il] ? 1u : 3u;
+            m.add_f32_tensor_data(p + "attn_res_query.weight", {kEmbd, rq_cols},
+                                  make_f32(kEmbd * rq_cols, bseed + 15u, 0.2f));
+        }
+        m.add_f32_tensor_data(p + "ffn_res_query.weight", {kEmbd}, make_f32(kEmbd, bseed + 16u, 0.2f));
+        m.add_f32_tensor(p + "ffn_norm.weight", {kEmbd}, 1.0f);
+        if (il >= 1u && il < 2u) {
+            m.add_f32_tensor_data(p + "loop_msg_query.weight", {kEmbd, 4u}, make_f32(kEmbd * 4u, bseed + 17u, 0.2f));
+            uint32_t cs = bseed + 20u;
+            for (const char* cn : ctrl_names) {
+                const std::string pre = p + "loop_" + cn + "_ctrl_";
+                m.add_f32_tensor_data(pre + "down.weight", {2 * kEmbd, kRank}, make_f32(2 * kEmbd * kRank, cs++, 0.15f));
+                m.add_f32_tensor_data(pre + "gain.weight", {kRank, kEmbd}, make_f32(kRank * kEmbd, cs++, 0.15f));
+                m.add_f32_tensor_data(pre + "forget.weight", {kRank, kEmbd}, make_f32(kRank * kEmbd, cs++, 0.15f));
+            }
+        }
+        m.add_f32_tensor_data(p + "ffn_gate_inp.weight", {kEmbd, kExp},
+                              make_f32(kEmbd * kExp, bseed + 40u, 1.5f, /*bf16_exact=*/true));
+        // IQ3_S (type 21: 110 B / 256) gate|up + IQ4_NL (type 20: 18 B / 32) down (matches GSQ-RCO-IQ3_S layout)
+        m.add_quant_tensor_seeded(p + "ffn_gate_up_exps.weight", 21u, 256u, 110u, {kEmbd, 2 * kFfExp, kExp},
+                                  bseed + 50u);
+        m.add_quant_tensor_seeded(p + "ffn_down_exps.weight", 20u, 32u, 18u, {kFfExp, kEmbd, kExp}, bseed + 60u);
     }
     m.write(model_path);
 }
@@ -3391,6 +3524,311 @@ int main() {
                                 (hmode[0] ? hmode : "auto") + ") matches single-seq")
                                    .c_str());
             }
+        }
+    }
+
+    // 13. Inkling 2 (GSQ-IQ3_S + IQ4_NL) partial-VRAM multi-row doorbell, whole-step graph replay,
+    //     deferred multi-row f_conv isolation, default pool+doorbell, and right-sized VMM prompt lending.
+    {
+        const fs::path ink_iq3s_path = tmp.path / "inkling2_nonzero_iq3s.gguf";
+        write_synthetic_inkling2_nonzero_iq3s(ink_iq3s_path);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const std::vector<int32_t> prompt_a = {3, 7, 11, 15, 19, 23, 27};
+        const std::vector<int32_t> prompt_b = {2, 5, 9, 14, 18, 21, 25, 29, 33, 37, 41};
+        const int32_t dec_a[6] = {4, 12, 20, 28, 36, 44};
+        const int32_t dec_b[6] = {6, 13, 22, 31, 39, 47};
+        // 13a. Partial-VRAM (10/24 experts cached in VRAM, 14 on CPU) --batch 2 step() doorbell + whole-step graph
+        //      parity against single-sequence eval(1).
+        {
+            ScopedEnv cap_env("STRATA_GPU_EXPERTS", "10");
+            bool ok = false;
+            try {
+                auto make_o = [&](int batch) {
+                    Options o;
+                    o.model = ink_iq3s_path.string();
+                    o.max_context = 256;
+                    o.prompt_batch = 64;
+                    o.graphs = true;
+                    o.kv_grow = false;
+                    o.freeze_experts = true;
+                    o.cpu_share = 0;
+                    o.threads = 4;
+                    o.batch = batch;
+                    o.kv_format = default_kv;
+                    return o;
+                };
+
+                auto run_solo = [&](const std::vector<int32_t>& pr, const int32_t* dec) {
+                    auto ref = Engine::open(make_o(0));
+                    ref->reset();
+                    ref->eval(pr.data(), (int) pr.size(), false);
+                    std::vector<std::vector<float>> outs;
+                    for (int s = 0; s < 6; ++s) {
+                        ref->eval(&dec[s], 1, true);
+                        outs.emplace_back(ref->logits(), ref->logits() + ref->n_vocab());
+                    }
+                    return outs;
+                };
+
+                const auto ref_a = run_solo(prompt_a, dec_a);
+                const auto ref_b = run_solo(prompt_b, dec_b);
+
+                auto bat = Engine::open(make_o(2));
+                bat->bind(1);
+                bat->reset();
+                bat->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                bat->bind(2);
+                bat->reset();
+                bat->eval(prompt_b.data(), (int) prompt_b.size(), false);
+
+                double max_diff_a = 0.0, max_diff_b = 0.0;
+                double max_abs_val = 0.0;
+                const int seqs[2] = {1, 2};
+                for (int s = 0; s < 6; ++s) {
+                    const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                    bat->step(seqs, feed, 2);
+                    for (int v = 0; v < bat->n_vocab(); ++v) {
+                        const double la = bat->logits_of(0)[v];
+                        const double lb = bat->logits_of(1)[v];
+                        max_abs_val = std::max({max_abs_val, std::fabs(la), std::fabs(lb)});
+                        max_diff_a = std::max(max_diff_a, std::fabs(la - (double) ref_a[(size_t) s][(size_t) v]));
+                        max_diff_b = std::max(max_diff_b, std::fabs(lb - (double) ref_b[(size_t) s][(size_t) v]));
+                    }
+                }
+                const Stats st = bat->stats();
+                ok = std::isfinite(max_diff_a) && std::isfinite(max_diff_b) && max_abs_val > 1e-4 &&
+                     max_diff_a <= 1e-5 && max_diff_b <= 1e-5 && st.cpu_experts > 0 && st.gpu_experts > 0 &&
+                     cudaGetLastError() == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "  Inkling2 partial-VRAM batch-2 doorbell failed: diff_a=%g diff_b=%g max_val=%g "
+                                 "cpu_exp=%lld gpu_exp=%lld\n",
+                                 max_diff_a, max_diff_b, max_abs_val, (long long) st.cpu_experts,
+                                 (long long) st.gpu_experts);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Inkling2 partial-VRAM batch-2 doorbell threw: %s\n", e.what());
+            }
+            expect(ok, "Inkling 2 (IQ3_S/IQ4_NL) partial-VRAM --batch 2 doorbell + whole-step graph matches solo eval");
+        }
+
+        // 13b. Partial-VRAM --batch 2 with --defer-rank 2 (bell_add_ink_defer_rows + whole-step graph):
+        //      matches host-routed moe_defer (STRATA_POLY_BELL=0, --no-graphs) and is invariant under {1, 2} <-> {2, 1}
+        //      sequence row permutation (no cross-sequence past_f state contamination).
+        {
+            ScopedEnv cap_env("STRATA_GPU_EXPERTS", "10");
+            bool ok = false;
+            try {
+                auto make_def_o = [&](bool graphs) {
+                    Options o;
+                    o.model = ink_iq3s_path.string();
+                    o.max_context = 256;
+                    o.prompt_batch = 64;
+                    o.graphs = graphs;
+                    o.kv_grow = false;
+                    o.freeze_experts = true;
+                    o.cpu_share = 0;
+                    o.threads = 4;
+                    o.defer_rank = 2;
+                    o.batch = 2;
+                    o.kv_format = default_kv;
+                    return o;
+                };
+
+                std::vector<float> host_a, host_b;
+                {
+                    ScopedEnv bell_off("STRATA_POLY_BELL", "0");
+                    auto ref = Engine::open(make_def_o(false));
+                    ref->bind(1);
+                    ref->reset();
+                    ref->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                    ref->bind(2);
+                    ref->reset();
+                    ref->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                    const int seqs[2] = {1, 2};
+                    for (int s = 0; s < 6; ++s) {
+                        const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                        ref->step(seqs, feed, 2);
+                    }
+                    host_a.assign(ref->logits_of(0), ref->logits_of(0) + ref->n_vocab());
+                    host_b.assign(ref->logits_of(1), ref->logits_of(1) + ref->n_vocab());
+                }
+
+                auto bat = Engine::open(make_def_o(true));
+                bat->bind(1);
+                bat->reset();
+                bat->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                bat->bind(2);
+                bat->reset();
+                bat->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                const int seqs12[2] = {1, 2};
+                for (int s = 0; s < 6; ++s) {
+                    const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                    bat->step(seqs12, feed, 2);
+                }
+
+                auto bat_rev = Engine::open(make_def_o(true));
+                bat_rev->bind(1);
+                bat_rev->reset();
+                bat_rev->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                bat_rev->bind(2);
+                bat_rev->reset();
+                bat_rev->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                const int seqs21[2] = {2, 1};
+                for (int s = 0; s < 6; ++s) {
+                    const int32_t feed[2] = {dec_b[s], dec_a[s]};
+                    bat_rev->step(seqs21, feed, 2);
+                }
+
+                double max_diff_host_a = 0.0, max_diff_host_b = 0.0;
+                double max_diff_perm_a = 0.0, max_diff_perm_b = 0.0;
+                for (int v = 0; v < bat->n_vocab(); ++v) {
+                    max_diff_host_a = std::max(max_diff_host_a,
+                                               std::fabs((double) bat->logits_of(0)[v] - (double) host_a[(size_t) v]));
+                    max_diff_host_b = std::max(max_diff_host_b,
+                                               std::fabs((double) bat->logits_of(1)[v] - (double) host_b[(size_t) v]));
+                    max_diff_perm_a = std::max(max_diff_perm_a,
+                                               std::fabs((double) bat->logits_of(0)[v] - (double) bat_rev->logits_of(1)[v]));
+                    max_diff_perm_b = std::max(max_diff_perm_b,
+                                               std::fabs((double) bat->logits_of(1)[v] - (double) bat_rev->logits_of(0)[v]));
+                }
+                const Stats st = bat->stats();
+                ok = std::isfinite(max_diff_host_a) && std::isfinite(max_diff_host_b) &&
+                     std::isfinite(max_diff_perm_a) && std::isfinite(max_diff_perm_b) &&
+                     max_diff_host_a <= 1e-5 && max_diff_host_b <= 1e-5 &&
+                     max_diff_perm_a <= 1e-5 && max_diff_perm_b <= 1e-5 &&
+                     st.deferred_experts > 0 && cudaGetLastError() == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "  Inkling2 batch-2 bell_add_ink_defer_rows failed: host=(%g,%g) perm=(%g,%g) def_exp=%lld\n",
+                                 max_diff_host_a, max_diff_host_b, max_diff_perm_a, max_diff_perm_b,
+                                 (long long) st.deferred_experts);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Inkling2 batch-2 bell_add_ink_defer_rows threw: %s\n", e.what());
+            }
+            expect(ok, "Inkling 2 partial-VRAM --batch 2 --defer-rank 2 bell_add_ink_defer_rows matches host moe_defer & row-perm");
+        }
+
+        // 13c. Bounded RAM cold pool (--ram-experts-mib 16) + --batch 2 doorbell parity by default (and STRATA_POLY_BELL=nopool escape hatch).
+        {
+            ScopedEnv cap_env("STRATA_GPU_EXPERTS", "8");
+            bool ok = false;
+            try {
+                Options o;
+                o.model = ink_iq3s_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 64;
+                o.graphs = true;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.cpu_share = 0;
+                o.ram_experts_mib = 16;
+                o.threads = 4;
+                o.batch = 2;
+                o.kv_format = default_kv;
+
+                Options ref_o = o;
+                ref_o.batch = 0;
+                ref_o.ram_experts_mib = -1;
+
+                auto ref_a_eng = Engine::open(ref_o);
+                ref_a_eng->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                for (int s = 0; s < 4; ++s) ref_a_eng->eval(&dec_a[s], 1, true);
+                const std::vector<float> ref_a(ref_a_eng->logits(), ref_a_eng->logits() + ref_a_eng->n_vocab());
+
+                // Default (no STRATA_POLY_BELL env): pool_ uses doorbell automatically on bare-metal (!pool_uncached_).
+                auto bat = Engine::open(o);
+                bat->bind(1);
+                bat->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                bat->bind(2);
+                bat->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                const int seqs[2] = {1, 2};
+                for (int s = 0; s < 4; ++s) {
+                    const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                    bat->step(seqs, feed, 2);
+                }
+                double max_diff_def = 0.0;
+                for (int v = 0; v < bat->n_vocab(); ++v)
+                    max_diff_def = std::max(max_diff_def,
+                                            std::fabs((double) bat->logits_of(0)[v] - (double) ref_a[(size_t) v]));
+
+                // Escape hatch STRATA_POLY_BELL=nopool: host-routed pool_ fallback also agrees within 1e-5.
+                double max_diff_nopool = 0.0;
+                bool nopool_cpu_ok = false;
+                {
+                    ScopedEnv nopool_env("STRATA_POLY_BELL", "nopool");
+                    auto bat_np = Engine::open(o);
+                    bat_np->bind(1);
+                    bat_np->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                    bat_np->bind(2);
+                    bat_np->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                    for (int s = 0; s < 4; ++s) {
+                        const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                        bat_np->step(seqs, feed, 2);
+                    }
+                    for (int v = 0; v < bat_np->n_vocab(); ++v)
+                        max_diff_nopool = std::max(max_diff_nopool,
+                                                   std::fabs((double) bat_np->logits_of(0)[v] - (double) ref_a[(size_t) v]));
+                    nopool_cpu_ok = bat_np->stats().cpu_experts > 0;
+                }
+
+                ok = std::isfinite(max_diff_def) && max_diff_def <= 1e-5 &&
+                     std::isfinite(max_diff_nopool) && max_diff_nopool <= 1e-5 &&
+                     bat->stats().cpu_experts > 0 && nopool_cpu_ok && cudaGetLastError() == cudaSuccess;
+                if (!ok)
+                    std::fprintf(stderr, "  Inkling2 pool+bell failed: def_diff=%g nopool_diff=%g\n",
+                                 max_diff_def, max_diff_nopool);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Inkling2 pool+bell threw: %s\n", e.what());
+            }
+            expect(ok, "Inkling 2 --ram-experts-mib 16 --batch 2 default pool+doorbell (and STRATA_POLY_BELL=nopool) matches solo eval");
+        }
+#endif
+
+        // 13d. Right-sized VMM prompt lending: short turn (40 tokens -> 256-row bucket) followed by wider turn
+        //      (300 tokens -> 512-row bucket, testing live prompt_map_ growth and lend_prompt() reclaim).
+        {
+            bool ok = false;
+            try {
+                Options o;
+                o.model = ink_iq3s_path.string();
+                o.max_context = 1024;
+                o.prompt_batch = 1024;
+                o.graphs = true;
+                o.kv_grow = true;
+                o.threads = 4;
+                o.batch = 1;
+                o.kv_format = default_kv;
+
+                std::vector<int32_t> short_turn(40), wide_turn(300);
+                for (size_t i = 0; i < short_turn.size(); ++i) short_turn[i] = (int32_t) ((i * 7 + 3) % 60);
+                for (size_t i = 0; i < wide_turn.size(); ++i) wide_turn[i] = (int32_t) ((i * 5 + 1) % 60);
+
+                auto eng = Engine::open(o);
+                eng->bind(1);
+                eng->reset();
+                const bool r1 = eng->read(short_turn.data(), (int) short_turn.size());
+                eng->end_read();
+                const int s1[1] = {1};
+                const int32_t t1 = 17;
+                eng->step(s1, &t1, 1);
+                // Grow prompt_map_ from 256-row bucket -> 512-row bucket across consecutive evals without end_read()
+                eng->eval(short_turn.data(), (int) short_turn.size(), false);
+                eng->eval(wide_turn.data(), (int) wide_turn.size(), false);
+                eng->end_read();
+                const int32_t t2 = 29;
+                eng->step(s1, &t2, 1);
+
+                bool all_finite = r1;
+                for (int v = 0; v < eng->n_vocab(); ++v)
+                    all_finite = all_finite && std::isfinite(eng->logits_of(0)[v]);
+                ok = all_finite && cudaGetLastError() == cudaSuccess;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Inkling2 right-sized prompt lending test threw: %s\n", e.what());
+            }
+            expect(ok, "Inkling 2 right-sized prompt_map_ bucket lending (256 -> 512 rows + lend_prompt) succeeds");
         }
     }
 

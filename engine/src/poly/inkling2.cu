@@ -1656,6 +1656,49 @@ __global__ void bell_add_ink_defer_kernel(const ExpertBell* bell, uint32_t* __re
     }
 }
 
+__global__ void bell_add_ink_defer_rows_kernel(const ExpertBell* bell, uint32_t* __restrict__ seq, const float* hy_imm,
+                                               float* __restrict__ fo, const float* hy_def0, const float* hy_def1,
+                                               float* __restrict__ def_dst, const float* __restrict__ prev_w,
+                                               InkStateRows prev_states, int channels, int taps, int rows, float norm) {
+    const uint32_t s_imm = seq[1];
+    const uint32_t s_def = seq[2];
+    if (threadIdx.x == 0) {
+        if (s_def != 0) bell_wait_ge(&bell->ack_def, bell, s_def);
+        if (s_imm != 0) bell_wait_ge(&bell->ack, bell, s_imm);
+    }
+    __syncthreads();
+    if (s_def != 0 || s_imm != 0) {
+        __threadfence_system();
+        const int total = rows * channels;
+        if (s_imm != 0) {
+            for (int i = threadIdx.x; i < total; i += blockDim.x) fo[i] += *(volatile const float*) (hy_imm + i);
+        }
+        if (s_def != 0 && def_dst != nullptr) {
+            const float* const hd = (s_def & 1u) ? hy_def1 : hy_def0;
+            if (!prev_w) {
+                for (int i = threadIdx.x; i < total; i += blockDim.x)
+                    def_dst[i] += *(volatile const float*) (hd + i);
+            } else {
+                for (int c = threadIdx.x; c < channels; c += blockDim.x) {
+                    const float wc = (1.0f + prev_w[size_t(c) * taps + (taps - 1)]) * norm;
+                    for (int t = 0; t < rows; ++t) {
+                        const size_t idx = size_t(t) * channels + c;
+                        const float d = *(volatile const float*) (hd + idx);
+                        def_dst[idx] += d * wc;
+                        if (prev_states.p[t]) prev_states.p[t][size_t(taps - 2) * channels + c] += d;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        seq[2] = seq[3];
+        seq[3] = 0;
+        seq[1] = 0;
+    }
+}
+
 constexpr int kAttnThreads = 1024;   // a block of the softmax kernel
 constexpr int kMaxPer = 4;           // the most query heads on one key head
 constexpr int kLaneHalves = 4;       // the most halves of a cache row's head a lane holds: heads of up to 128 values
@@ -4492,6 +4535,17 @@ void bell_add_ink_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_i
     bell_add_ink_defer_kernel<<<1, 512, 0, cs(stream)>>>(
         bell, seq, hy_imm, fo, hy_def0, hy_def1, def_dst, prev_w, prev_state, channels, taps, rows, norm);
     launched("bell_add_ink_defer");
+}
+
+void bell_add_ink_defer_rows(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* fo,
+                             const float* hy_def0, const float* hy_def1, float* def_dst, const float* prev_w,
+                             const InkStateRows& prev_states, int channels, int taps, int rows, void* stream) {
+    if (rows < 1 || rows > kInkRows || taps < 2 || taps > 8)
+        throw std::invalid_argument("bell_add_ink_defer_rows: 2 to 8 taps, 1 to kInkRows rows");
+    const float norm = 1.0f / std::sqrt((float) (taps + 1));
+    bell_add_ink_defer_rows_kernel<<<1, 512, 0, cs(stream)>>>(
+        bell, seq, hy_imm, fo, hy_def0, hy_def1, def_dst, prev_w, prev_states, channels, taps, rows, norm);
+    launched("bell_add_ink_defer_rows");
 }
 
 // The warps of a block of the value kernel: as many as have their sums in a block's shared memory.

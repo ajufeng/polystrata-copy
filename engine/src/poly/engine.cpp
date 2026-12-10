@@ -3174,12 +3174,24 @@ void Engine::shrink_cache(size_t bytes) {
     const bool was_all_cached = all_cached();
     size_t cut = arena_.mapped;
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
+    const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;   // kTail stays past the last slot
     settle_swaps();
+    if (!refill_.empty()) {
+        size_t keep_n = 0;
+        for (size_t i = 0; i < refill_.size(); ++i) {
+            const Refill r = refill_[i];
+            if ((size_t) (r.slot - exp_) + layers_[(size_t) r.il].slot_bytes > end) {
+                coming_[(size_t) r.il * ne + (size_t) r.e] = 0;
+            } else {
+                refill_[keep_n++] = r;
+            }
+        }
+        refill_.resize(keep_n);
+    }
     fill_now();
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
     sync_st("the expert cache");
     drop_ring_next();
-    const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;   // kTail stays past the last slot
     struct Held {
         float recent;
         int64_t prior;
@@ -3228,7 +3240,14 @@ void Engine::shrink_cache(size_t bytes) {
     sync_st("the expert cache");
     vmm_unmap(arena_, cut);
     if (cut > kTail) zero_vram(exp_ + end, kTail);
-    exp_at_ = std::min(exp_at_, end);
+    size_t live_end = 0;
+    for (const Layer& L : layers_) {
+        if (L.trade < 0) continue;
+        for (int e = 0; e < n_expert_; ++e)
+            if (const uint8_t* s = L.slot[(size_t) e])
+                live_end = std::max(live_end, (size_t) (s - exp_) + L.slot_bytes);
+    }
+    exp_at_ = std::min(live_end, end);
     staged_il_ = -1;
     ring_il_ = -1;
     drop_ring_next();
@@ -4234,7 +4253,8 @@ void Engine::fill_expert_cache() {
         for (const Kv& k : kv_) kv_total += k.reserved;
         for (const Seq& q : seqs_)
             for (const Kv& k : q.kv) kv_total += k.reserved;
-        size_t limit = all + 256 + kv_total + (size_t(512) << 20);
+        const size_t prompt_cap = prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0;
+        size_t limit = all + 256 + kv_total + prompt_cap + (size_t(512) << 20);
         if (stage_pool_bytes_ > 0) {
             const size_t stage_cap = up_to(stage_pool_bytes_, pg_);
             const size_t already = pool_bytes_total();
@@ -4937,6 +4957,9 @@ void Engine::resize_card_cache(int mib) {
     drop_ring_next();
     cached_ = 0;
     exp_at_ = 0;
+    prompt_cut_ = 0;
+    stage_cut_ = 0;
+    carry_cut_ = 0;
     if (exp_ && vmm_) {
         vmm_unmap(arena_, 0);
         exp_ = nullptr;
@@ -4997,6 +5020,14 @@ void Engine::resize_card_cache(int mib) {
     fill_expert_cache();
     trim_stage();
     ensure_stage();
+    if (prompt_lends_) {
+        prompt_cut_ = (!prompt_lent_ ? prompt_map_.mapped : 0) +
+                      (work_map_.base && !work_lent_ ? work_map_.mapped : 0);
+        if (all_cached() && (prompt_lent_ || work_lent_)) {
+            take_prompt(rows_);
+            if (two_scratch_) use_scratch(false);
+        }
+    }
 #if defined(STRATA_GPU_METAL)
     const bool allow_lazy_pool = !opt_.metal_balanced;
 #else
@@ -5144,37 +5175,130 @@ bool Engine::mind_card_vram(bool allow_grow) {
 // A call of kStageRows rows or more needs the buffers lend_prompt() gave the expert cache: it takes the VRAM back,
 // the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
 // the start, so the first prompt takes it here.
-void Engine::take_prompt() {
+size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
+    cap_rows = std::clamp(cap_rows, std::min(rows_, kStageRows), std::max(rows_, 1));
+    size_t cap_batch_floats = 0;
+    if (two_scratch_) {
+        float* const prev_scratch = scratch_;
+        const int prev_buf_rows = buf_rows_;
+        const size_t prev_at = scratch_at_;
+        const bool was_batch = prompt_scratch_;
+        scratch_ = nullptr;
+        buf_rows_ = cap_rows;
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        cap_batch_floats = scratch_at_;
+        scratch_ = prev_scratch;
+        buf_rows_ = prev_buf_rows;
+        scratch_at_ = prev_at;
+        if (!assign && prev_scratch != nullptr) use_scratch(was_batch);
+    }
+    const size_t rr = (size_t) cap_rows * (size_t) n_used_;
+    const size_t sizes[] = {
+        rr * 2 * (size_t) n_ff_exp_ * sizeof(float),
+        rr * (size_t) n_ff_exp_ * sizeof(float),
+        rr * (size_t) n_embd_ * sizeof(float),
+        rr * sizeof(float),
+        Mmq::q8_bytes((int64_t) rr, n_embd_),
+        Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+        prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
+        Mmq::q8_bytes(cap_rows, prompt_q_max_),
+        two_scratch_ ? cap_batch_floats * sizeof(float) : 0,
+    };
+    size_t at[9], total = 0;
+    for (int i = 0; i < 9; ++i) {
+        at[i] = total;
+        total += (sizes[i] + 255) / 256 * 256;
+    }
+    if (assign && prompt_map_.base) {
+        uint8_t* const base = (uint8_t*) prompt_map_.base;
+        gu_ = (float*) (base + at[0]);
+        hx_ = (float*) (base + at[1]);
+        dx_ = (float*) (base + at[2]);
+        hf_ = (float*) (base + at[3]);
+        mq_ = base + at[4];
+        mq2_ = base + at[5];
+        mqu_ = prompt_mixed_tiles_ ? base + at[6] : nullptr;
+        mqx_ = base + at[7];
+        mqx_bytes_ = sizes[7];
+        prompt_cap_rows_ = cap_rows;
+        if (two_scratch_) {
+            scratch_batch_ = (float*) (base + at[8]);
+            use_scratch(prompt_scratch_);
+        }
+    }
+    return total;
+}
+
+size_t Engine::reclaimable_cache_headroom() {
+    const size_t slack = kArenaPiece;
+    if (pool_on_) {
+        const size_t have = vpool_bytes();
+        return have > slack ? have - slack : 0;
+    }
+    const VramBudgetConfig cfg = vram_budget_config();
+    const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
+    const bool use_dxgi = snap.dxgi_valid && !cfg.ignore_dxgi_budget;
+    const uint64_t floor_base =
+        (cfg.wddm_active && use_dxgi) ? std::max(cfg.reserve_bytes, cfg.wddm_floor_bytes) : cfg.reserve_bytes;
+    const uint64_t floor = vram_saturating_add(floor_base, (uint64_t) slack);
+    uint64_t room = snap.cuda_free_bytes > floor ? snap.cuda_free_bytes - floor : 0;
+    if (use_dxgi) {
+        const uint64_t dxgi_free =
+            snap.dxgi_budget_bytes > snap.dxgi_usage_bytes ? snap.dxgi_budget_bytes - snap.dxgi_usage_bytes : 0;
+        const uint64_t dxgi_room = dxgi_free > floor ? dxgi_free - floor : 0;
+        room = std::min(room, dxgi_room);
+    }
+    return (size_t) std::min<uint64_t>(room, (uint64_t) SIZE_MAX);
+}
+
+void Engine::take_prompt(int need_rows) {
     finish_async_loan_return(true);
-    if (!prompt_lent_ && !work_lent_) {
+    int want_rows = rows_;
+    if (prompt_lends_) {
+        if (draft_ && need_rows > 0 && need_rows < rows_)
+            need_rows = (int) std::min<int64_t>(rows_, (int64_t) need_rows * 4);
+        if (need_rows > 0 && need_rows < rows_)
+            want_rows = std::clamp((need_rows + 255) / 256 * 256, std::min(rows_, 256), rows_);
+        if (!prompt_lent_ && prompt_cap_rows_ > want_rows) want_rows = prompt_cap_rows_;
+    }
+    const size_t want_bytes = prompt_lends_ ? layout_prompt_buffers(want_rows, false) : prompt_bytes_;
+    const bool need_prompt = prompt_lends_ && (prompt_lent_ || prompt_map_.mapped < want_bytes);
+    if (!need_prompt && !work_lent_) {
+        if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
         if (two_scratch_ && !prompt_scratch_) use_scratch(true);
         return;
     }
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "a prompt's buffers");
     sync_st("a prompt's buffers");
     const size_t grain = pool_on_ ? pg_ : grain_;
-    const size_t mine = prompt_lent_ ? up_to(prompt_bytes_, grain) : 0;
+    const size_t target_prompt = up_to(want_bytes, grain);
+    const size_t cur_prompt = prompt_lent_ ? 0 : prompt_map_.mapped;
+    const size_t mine = need_prompt && target_prompt > cur_prompt ? target_prompt - cur_prompt : 0;
     const size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+#ifdef _WIN32
+    if (!pool_on_ && !pool_physical_ && luid_valid_) {
+        uint64_t dxgi_budget = 0, dxgi_usage = 0;
+        std::string why;
+        if (strata::platform::gpu_local_memory_budget(luid_, dxgi_budget, dxgi_usage, why)) {
+            const size_t dxgi_free =
+                dxgi_budget > dxgi_usage ? (size_t) std::min<uint64_t>(dxgi_budget - dxgi_usage, SIZE_MAX) : 0;
+            free_b = std::min(free_b, dxgi_free);
+        }
+    }
+#endif
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
-    work_over_ = 0;
     if (exp_ && free_b < want + quarter) {
-        // shrink_cache() cuts whole pieces (kArenaPiece) from the cache's end, more than the need.  The part of that
-        // excess the prompt's buffers alone would not have cut is the work memory's, and lend_prompt() gives it back
-        // with the memory: Qwen3.6 UD-Q3_K_M at a prompt batch of 1,024 cut 242 MiB for a need of 184, where the
-        // buffers alone cut 114 for 88, and the 32 MiB more stayed free on the card.
-        const size_t need = want + quarter - free_b, alone = mine + quarter > free_b ? mine + quarter - free_b : 0;
-        size_t alone_cut = 0;
-        for (size_t i = arena_.pieces.size(); i > 0 && alone_cut < alone; --i) alone_cut += arena_.pieces[i - 1].second;
+        const size_t need = want + quarter - free_b;
         const size_t had = arena_.mapped;
         shrink_cache(need);
-        const size_t over = had - arena_.mapped > need ? had - arena_.mapped - need : 0;
-        const size_t over_alone = alone_cut > alone ? alone_cut - alone : 0;
-        if (over > over_alone) work_over_ = over - over_alone;
+        held_is_budget();
+        prompt_cut_ += had - arena_.mapped;
     }
-    if (!pool_on_) budget_ -= std::min(budget_, want);
     if (pool_on_ && pool_claimed_ && vpool_bytes() < want) {
         size_t claimed = 0;
         const VramBudgetConfig cfg = vram_budget_config();
@@ -5184,10 +5308,11 @@ void Engine::take_prompt() {
         if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
         vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
     }
-    if (prompt_lent_) {
-        vmm_map(prompt_map_, prompt_bytes_, SIZE_MAX, "a prompt's buffers");
+    if (need_prompt) {
+        vmm_map(prompt_map_, want_bytes, SIZE_MAX, "a prompt's buffers");
         prompt_lent_ = false;
     }
+    if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
     if (work_lent_) {
         vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
         work_lent_ = false;
@@ -5201,17 +5326,28 @@ void Engine::lend_prompt() {
     if (two_scratch_ && prompt_scratch_) use_scratch(false);
     if (prompt_lent_ || !prompt_lends_ || freeze_experts_ || !exp_ || all_cached()) return;
     sync_st("a prompt's buffers");
+    const size_t unmapped_prompt = prompt_map_.mapped;
     vmm_unmap(prompt_map_, 0);
     prompt_lent_ = true;
-    size_t bytes = prompt_bytes_, budget = up_to(prompt_bytes_, grain_);
+    size_t unmapped_work = 0;
     if (work_map_.base && !work_lent_) {   // (whole pieces: alloc() rounds it to them)
+        unmapped_work = work_map_.mapped;
         vmm_unmap(work_map_, 0);
         work_lent_ = true;
-        bytes += work_bytes_ + work_over_;
-        budget += work_bytes_;
     }
-    if (!pool_on_) budget_ += budget;
-    grow_cache(bytes, true);
+    size_t want_grow = prompt_cut_;
+    prompt_cut_ = 0;
+    work_over_ = 0;
+    if (std::exchange(prompt_init_mapped_, false)) {
+        want_grow = std::max(want_grow, unmapped_prompt + unmapped_work);
+    }
+    if (want_grow > 0) {
+        const size_t grow = std::min(want_grow, reclaimable_cache_headroom());
+        if (grow > 0) grow_cache(grow, true);
+        else held_is_budget();
+    } else {
+        held_is_budget();
+    }
 }
 
 void Engine::widen_stage(bool two_layers) {
@@ -5286,7 +5422,11 @@ void Engine::narrow_stage() {
         for (Ahead& g : ahead_) g.il = -1;
         stage_lent_ = false;
     }
-    if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, true);
+    if (exp_ && stage_cut_ > 0) {
+        const size_t grow = std::min(stage_cut_, reclaimable_cache_headroom());
+        if (grow > 0) grow_cache(grow, true);
+        else held_is_budget();
+    }
     stage_cut_ = 0;
 }
 
@@ -5334,26 +5474,39 @@ void Engine::end_read() {
             if (two_scratch_ && prompt_scratch_) use_scratch(false);
             if (!prompt_lent_ && exp_ && !all_cached()) {
                 sync_st("a prompt's buffers");
+                const size_t unmapped_prompt = prompt_map_.mapped;
                 vmm_unmap(prompt_map_, 0);
                 prompt_lent_ = true;
-                size_t bytes = prompt_bytes_, budget = up_to(prompt_bytes_, grain_);
+                size_t unmapped_work = 0;
                 if (work_map_.base && !work_lent_) {
+                    unmapped_work = work_map_.mapped;
                     vmm_unmap(work_map_, 0);
                     work_lent_ = true;
-                    bytes += work_bytes_ + work_over_;
-                    budget += work_bytes_;
                 }
-                if (!pool_on_) budget_ += budget;
-                reclaim += bytes;
+                size_t want_grow = prompt_cut_;
+                prompt_cut_ = 0;
+                work_over_ = 0;
+                if (std::exchange(prompt_init_mapped_, false)) {
+                    want_grow = std::max(want_grow, unmapped_prompt + unmapped_work);
+                }
+                reclaim += want_grow;
             }
         }
-        if (exp_ && reclaim > 0) grow_cache(reclaim, true);
+        if (exp_ && reclaim > 0) {
+            const size_t grow = std::min(reclaim, reclaimable_cache_headroom());
+            if (grow > 0) grow_cache(grow, true);
+            else held_is_budget();
+        }
         if (next_) next_->end_read();
         return;
     }
 #endif
+    const size_t extra_cut = (prompt_lends_ && !prompt_lent_ && !freeze_experts_ && exp_ && !all_cached())
+                                 ? std::exchange(stage_cut_, 0) + std::exchange(carry_cut_, 0)
+                                 : 0;
     if (stage_lent_ || stage_cut_ > 0) narrow_stage();
     if (carry_lent_ || carry_cut_ > 0) carry_give();
+    prompt_cut_ += extra_cut;
     if (prompt_lends_) lend_prompt();
     if (next_) next_->end_read();
 }
@@ -6888,6 +7041,10 @@ void Engine::load(const Options& o) {
 #endif
     trim_stage();
     ensure_stage();
+    if (all_cached() && prompt_lends_ && (prompt_lent_ || work_lent_)) {
+        take_prompt(rows_);
+        if (two_scratch_) use_scratch(false);
+    }
     if (mmq_ && !all_cached()) stage_pins();
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
@@ -7330,17 +7487,16 @@ void Engine::load_drafter() {
 void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
-    const size_t card_ff =
-        (bell_multi_ && bells()) ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
+    const size_t card_ff = (size_t) card_rows() * (size_t) n_ff_exp_;
     // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
     r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * n * n_embd_);
     cur_ = fbuf(e);
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    g_ = fbuf(card_ff);   // a routed expert's gate and up rows come out of one launch, back to back
+    g_ = fbuf(std::max(ff, 2 * card_ff));   // a routed expert's gate and up rows come out of one launch, back to back
     u_ = fbuf(ff);
-    h_ = fbuf(card_ff);
+    h_ = fbuf(std::max(ff, card_ff));
     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
@@ -7349,7 +7505,7 @@ void Engine::shared_scratch() {
 
 void Engine::use_scratch(bool batch) {
     scratch_ = batch ? scratch_batch_ : scratch_few_;
-    buf_rows_ = batch ? rows_ : kStageRows - 1;
+    buf_rows_ = batch ? (prompt_lends_ && prompt_cap_rows_ > 0 ? prompt_cap_rows_ : rows_) : kStageRows - 1;
     scratch_at_ = 0;
     shared_scratch();
     assign_scratch();
@@ -7465,12 +7621,9 @@ void Engine::alloc() {
     }
 
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
+    const size_t q8_rows = std::max(n, (size_t) card_rows());
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
-    const size_t q8_bytes = (bell_multi_ && bells())
-                                ? std::max(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256),
-                                           (size_t) card_rows() * kernels::native_q8_1_bytes(n_ff_exp_))
-                                : n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256);
-    q8_ = dmalloc(q8_bytes, "scratch");
+    q8_ = dmalloc(q8_rows * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1});
@@ -7538,6 +7691,8 @@ void Engine::alloc() {
         // of 16 runs of Inkling 2 Mini IQ4_NL on an RX 9070 XT with 2,443 of its 3,072 experts in VRAM, ROCm 7.2.4
         // under WSL2 (librocdxg), and issue 305's access violation in amdhip64_7.dll on Windows fits the same path.
         prompt_lends_ = lends;
+        prompt_mixed_tiles_ = mixed_tiles;
+        prompt_q_max_ = q_max;
         const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
                                 rr * n_embd_ * sizeof(float), rr * sizeof(float),
                                 Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
@@ -7551,9 +7706,17 @@ void Engine::alloc() {
         uint8_t* base = nullptr;
         if (prompt_lends_) {
             vmm_reserve(prompt_map_, total);
-            vmm_map(prompt_map_, total, SIZE_MAX, "a prompt's buffers");
             base = (uint8_t*) prompt_map_.base;
             prompt_bytes_ = total;
+            prompt_cap_rows_ = rows_;
+            if (freeze_experts_ || freeze_experts_asked_ || expert_cap_ >= 0) {
+                vmm_map(prompt_map_, total, SIZE_MAX, "a prompt's buffers");
+                prompt_lent_ = false;
+                prompt_init_mapped_ = true;
+            } else {
+                prompt_lent_ = true;
+                prompt_init_mapped_ = false;
+            }
         } else {
             base = (uint8_t*) dmalloc(total, "scratch");
         }
@@ -8602,7 +8765,8 @@ void Engine::moe_router(const Layer& L, int n) {
     size_t part = 0;
     for (size_t q = 0; q < 8; ++q)
         if (ev_ == ev_row_[q]) part = q;
-    const bool ahead = !(bell_ && whole_rec_) && prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16 && j < n_layer_;
+    const bool ahead =
+        prefetch_k_ > 0 && !whole_rec_ && !bell_ && !block_pass_ && !shared_ahead_ && n <= 16 && j < n_layer_;
 #if !defined(STRATA_GPU_METAL)
     // vram_ahead(): both routers in one launch where the router reads xn_, and the guesses' scores go to the host in
     // the router's copy, a kernel's as the router's own: a copy engine's copy on st_ waits for the launches around it
@@ -10608,16 +10772,19 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 }
 
 bool Engine::bell_on(int n) const {
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     (void) n;
     return false;
 #else
     if (!bell_retain_ && started_all_cached_) return false;
+    const char* v = std::getenv("STRATA_POLY_BELL");
+    const bool bell_pool_force = v && std::strcmp(v, "pool") == 0;
+    const bool bell_pool_off = v && std::strcmp(v, "nopool") == 0;
     const int max_rows = bell_multi_ ? std::min(kBellMaxRows, kStageRows - 1) : kCpuRows;
-    const int max_jobs = bell_multi_ ? bell_cap_jobs_ : kBellJobs;
-    const bool multi_ok = (ecard_ || bell_multi_) && n >= 1 && n <= max_rows;
+    const int max_jobs = bell_multi_ ? bell_cap_jobs_ : std::min(kBellJobs, card_rows());
+    const bool multi_ok = (in_step_ || ecard_ || bell_multi_) && n >= 1 && n <= max_rows;
     const bool optin = bell_multi_ || bell_optin();
-    const bool pool_ok = !pool_ || ecard_ || optin;
+    const bool pool_ok = !pool_ || ecard_ || optin || bell_pool_force || (!pool_uncached_ && !bell_pool_off);
     const bool filter_ok = !optin || (opt_.skip_weight == 0.f && opt_.route_top == 0);
     const int chunk_rows = std::max(1, kBellJobs / std::max(1, n_used_));
     const bool dual_ok = (n * n_used_ <= kBellJobs) || (h_bell2_ != nullptr && !ecard_ && n <= 2 * chunk_rows);
@@ -13197,7 +13364,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
     if (!block_pass_) mind_card_vram(/*allow_grow=*/false);
-    if (n >= kStageRows) take_prompt();
+    if (n >= kStageRows) take_prompt(n);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     cover(pos_ + n);
@@ -14002,6 +14169,13 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         }
         pos_ = keep;
         const auto whole_work = [&] {
+                struct Whole {
+                    bool& on;
+                    bool pdl;
+                    ~Whole() { on = false, whole_pdl_scope() = pdl; }
+                } whole_rec{whole_rec_, whole_pdl_scope()};
+                whole_rec_ = tail_by_rows();
+                whole_pdl_scope() = whole_pdl();
                 // the layers' runs in next_layer()'s order (a looped core's layers run more than once a token)
                 int prev_il = -1, prev_pass = 0;
                 for (int il = lo_; il < hi_; il = next_layer(il)) {
@@ -14024,12 +14198,35 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 }
                 logits_rows(0, R);
             };
+        constexpr size_t kMaxWholeStepGraphs = 16;
+        if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxWholeStepGraphs) {
+            auto victim_it = step_passes_.end();
+            uint64_t oldest = UINT64_MAX;
+            for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                const auto u = step_used_.find(it->second);
+                const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                if (seen < oldest) {
+                    oldest = seen;
+                    victim_it = it;
+                }
+            }
+            if (victim_it != step_passes_.end()) {
+                void* g = victim_it->second;
+                step_passes_.erase(victim_it);
+                graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                step_used_.erase(g);
+                rec_made_.erase(g);
+                ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step's recording");
+                ++step_dropped_;
+            }
+        }
         if (tail_by_rows()) {
             if (step_replay(step_passes_, wkey, whole_work) && bell_) bell_pending_ = true;
         } else {
             void*& pass = step_passes_[wkey];
             if (!pass) pass = record(whole_work);
             if (pass) {
+                step_used_[pass] = step_no_;
                 on_graph_launch();
                 ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
                 if (bell_) bell_pending_ = true;
@@ -15021,7 +15218,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (n < (n_co > 0 ? 0 : 1) || all > read_rows_)
         throw std::logic_error("read takes 1 to max_read() tokens, co-reads among them");
     lock_idle_.store(false, std::memory_order_relaxed);
-    if (all >= kStageRows) take_prompt();
+    if (all >= kStageRows) take_prompt((n_marks > 0 || n_co > 0 || all > rows_) ? rows_ : all);
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
             throw std::logic_error("read takes no rows of a picture: eval() does, a picture a call");
@@ -15520,7 +15717,11 @@ void Engine::carry_give() {
         vmm_unmap(carry_map_, 0);
         carry_lent_ = false;
     }
-    if (exp_ && carry_cut_ > 0) grow_cache(carry_cut_, true);
+    if (exp_ && carry_cut_ > 0) {
+        const size_t grow = std::min(carry_cut_, reclaimable_cache_headroom());
+        if (grow > 0) grow_cache(grow, true);
+        else held_is_budget();
+    }
     carry_cut_ = 0;
 }
 

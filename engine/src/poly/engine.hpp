@@ -309,7 +309,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 20;
+constexpr uint32_t kPolyEngineAbiRev = 21;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1229,6 +1229,11 @@ protected:
     /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
     Mapped prompt_map_;
     size_t prompt_bytes_ = 0;
+    size_t prompt_cut_ = 0;
+    int prompt_cap_rows_ = 0;
+    int prompt_q_max_ = 256;
+    bool prompt_mixed_tiles_ = false;
+    bool prompt_init_mapped_ = false;
     bool prompt_lends_ = false, prompt_lent_ = false;
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
@@ -1237,7 +1242,9 @@ protected:
     /// What take_prompt()'s cut of the expert cache gave up beyond the work memory's share (whole pieces).
     size_t work_over_ = 0;
     bool work_lent_ = false;
-    void take_prompt();
+    size_t layout_prompt_buffers(int cap_rows, bool assign);
+    size_t reclaimable_cache_headroom();
+    void take_prompt(int need_rows = 0);
     void lend_prompt();
     /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,
     /// and one for a prompt's batch, which is part of prompt_map_ and lent with it.  use_scratch(true) gives the

@@ -3742,6 +3742,19 @@ void Inkling2::apply_deferred(int prev_il, int prev_pass, int cur_il, const floa
 void Inkling2::bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) {
     float* const dst = prev_il >= 0 ? defer_target(cur_il, pass_of(cur_il)) : nullptr;
     const float* const prev_w = (prev_il >= 0 && !defer_inject_fo_) ? fp(blocks_[(size_t) prev_il].f_conv) : nullptr;
+#if !defined(STRATA_GPU_SYCL)
+    if (rows_of_) {
+        InkStateRows st{};
+        if (prev_il >= 0 && !defer_inject_fo_) {
+            const Slot& base = slots_[(size_t) slot_of(prev_il, prev_pass)];
+            const float* const base_pf = past_f(base);
+            for (int i = 0; i < n; ++i) st.p[i] = seq_state(rows_of_[i].seq, base_pf);
+        }
+        bell_add_ink_defer_rows(h_bell_, d_bell_seq_, h_cpu_, fo_, h_cpu_def_[0], h_cpu_def_[1], dst, prev_w, st,
+                                n_embd_, taps_, n, st_);
+        return;
+    }
+#endif
     float* prev_st = nullptr;
     if (prev_il >= 0 && !defer_inject_fo_) {
         const Slot& ps = slots_[(size_t) slot_of(prev_il, prev_pass)];
