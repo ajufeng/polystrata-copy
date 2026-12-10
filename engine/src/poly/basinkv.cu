@@ -4036,26 +4036,26 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
         }
         bck(cudaMemcpyAsync(d.hot_k, s.hot_k, hot_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_k");
         bck(cudaMemcpyAsync(d.hot_v, s.hot_v, hot_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_v");
-        if (!c.skip_summary_index) {
-            if (c.index_mode == BasinIndexMode::kSphereInt4) {
+        if (c.index_mode == BasinIndexMode::kSphereInt4) {
+            if (d.sphere_packed && s.sphere_packed) {
                 bck(cudaMemcpyAsync(d.sphere_packed, s.sphere_packed, hm * (D / 2), cudaMemcpyDeviceToDevice, ms),
                     "copy_from sphere_packed");
                 bck(cudaMemcpyAsync(d.sphere_scale, s.sphere_scale, hm * sizeof(float), cudaMemcpyDeviceToDevice, ms),
                     "copy_from sphere_scale");
                 bck(cudaMemcpyAsync(d.sphere_radii, s.sphere_radii, hm * 2 * sizeof(half), cudaMemcpyDeviceToDevice, ms),
                     "copy_from sphere_radii");
-            } else {
-                bck(cudaMemcpyAsync(d.idx_k_min, s.idx_k_min, hm * D, cudaMemcpyDeviceToDevice, ms), "copy_from idx_k_min");
-                bck(cudaMemcpyAsync(d.idx_k_max, s.idx_k_max, hm * D, cudaMemcpyDeviceToDevice, ms), "copy_from idx_k_max");
-                bck(cudaMemcpyAsync(d.idx_smin, s.idx_smin, hm * sizeof(float), cudaMemcpyDeviceToDevice, ms),
-                    "copy_from idx_smin");
-                bck(cudaMemcpyAsync(d.idx_smax, s.idx_smax, hm * sizeof(float), cudaMemcpyDeviceToDevice, ms),
-                    "copy_from idx_smax");
-                bck(cudaMemcpyAsync(d.tail_k_min, s.tail_k_min, Hk * D * sizeof(float), cudaMemcpyDeviceToDevice, ms),
-                    "copy_from tail_k_min");
-                bck(cudaMemcpyAsync(d.tail_k_max, s.tail_k_max, Hk * D * sizeof(float), cudaMemcpyDeviceToDevice, ms),
-                    "copy_from tail_k_max");
             }
+        } else if (d.idx_k_min && s.idx_k_min) {
+            bck(cudaMemcpyAsync(d.idx_k_min, s.idx_k_min, hm * D, cudaMemcpyDeviceToDevice, ms), "copy_from idx_k_min");
+            bck(cudaMemcpyAsync(d.idx_k_max, s.idx_k_max, hm * D, cudaMemcpyDeviceToDevice, ms), "copy_from idx_k_max");
+            bck(cudaMemcpyAsync(d.idx_smin, s.idx_smin, hm * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                "copy_from idx_smin");
+            bck(cudaMemcpyAsync(d.idx_smax, s.idx_smax, hm * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                "copy_from idx_smax");
+            bck(cudaMemcpyAsync(d.tail_k_min, s.tail_k_min, Hk * D * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                "copy_from tail_k_min");
+            bck(cudaMemcpyAsync(d.tail_k_max, s.tail_k_max, Hk * D * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                "copy_from tail_k_max");
         }
         bck(cudaMemcpyAsync(d.d_seq_len, s.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToDevice, ms),
             "copy_from d_seq_len");
