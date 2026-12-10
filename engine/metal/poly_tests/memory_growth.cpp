@@ -395,9 +395,62 @@ int main() {
         {
             MemoryEngine legacy(false), whole(true, true);
             require(legacy.capacity() == 12288 * 8 && whole.capacity() == 12288 * 8, "legacy/whole KV changed");
+            require(legacy.release_kv() == 0 && whole.release_kv() == 0,
+                    "release_kv() must be a no-op on non-balanced/whole KV");
             const auto before = g::metal::testing::allocated_bytes();
             legacy.legacy_cache_fixture(); legacy.resize_cache(-1); legacy.check_graphs_empty();
             require(g::metal::testing::allocated_bytes() == before, "legacy cache resize retained the retired arena");
+        }
+        {
+            // Engine::release_kv() on Metal balanced: precondition, shrink/free accounting, graph invalidation, rollback.
+            MemoryEngine e;
+            const size_t min_cap = e.capacity();
+            const size_t base_allocs = e.allocations();
+            const size_t base_bytes = g::metal::testing::allocated_bytes();
+            require(e.release_kv() == 0, "release_kv() at minimum capacity must return 0");
+
+            e.grow(4097);
+            require(e.capacity() == 8192 * 8 && e.covered() == 8192, "expected balanced KV growth before release_kv()");
+            // key = kv_alloc(8, 1) grew +4096*8, value = kv_alloc(4, 2) grew +(4096/2)*4
+            const size_t expected_freed = (8192 - 4096) * 8 + ((8192 - 4096) / 2) * 4;
+            const size_t grown_bytes = g::metal::testing::allocated_bytes();
+            require(grown_bytes == base_bytes + expected_freed, "unexpected grown byte accounting");
+
+            e.set_position(123);
+            bool rejected = false;
+            try { (void) e.release_kv(); } catch (const std::logic_error&) { rejected = true; }
+            require(rejected, "release_kv() must reject a non-reset sequence (pos_ != 0)");
+
+            e.reset();
+            e.cache_graph();
+            const size_t freed = e.release_kv();
+            require(freed == expected_freed, "release_kv() did not report exact freed Metal balanced bytes");
+            require(e.capacity() == min_cap && e.covered() == 4096, "release_kv() did not shrink back to min_rows");
+            require(e.allocations() == base_allocs && g::metal::testing::allocated_bytes() == base_bytes,
+                    "release_kv() leaked allocations or bytes");
+            e.check_graphs_empty();
+            require(e.release_kv() == 0, "second release_kv() must return 0");
+
+            // Rollback on rebind failure and allocation failure during release_kv() shrink.
+            e.grow(4097);
+            const auto grown_key = e.key;
+            const size_t grown_allocs = e.allocations();
+            e.fail_rebind = true;
+            bool failed = false;
+            try { (void) e.release_kv(); } catch (const std::runtime_error&) { failed = true; }
+            require(failed && e.key == grown_key && e.capacity() == 8192 * 8 && e.covered() == 8192,
+                    "failed release_kv() rebind mutated live KV");
+            require(e.allocations() == grown_allocs && g::metal::testing::allocated_bytes() == grown_bytes,
+                    "failed release_kv() rebind leaked buffers");
+
+            g::metal::testing::fail_allocation_after(1);
+            failed = false;
+            try { (void) e.release_kv(); } catch (const std::runtime_error&) { failed = true; }
+            g::metal::testing::fail_allocation_after(-1);
+            require(failed && e.key == grown_key && e.capacity() == 8192 * 8 && e.covered() == 8192,
+                    "failed release_kv() allocation mutated live KV");
+            require(e.allocations() == grown_allocs && g::metal::testing::allocated_bytes() == grown_bytes,
+                    "failed release_kv() allocation leaked buffers");
         }
         {
             // GPU --cache-bias contract: card_cache_bias() capability reporting & picks_like_alone() gating.

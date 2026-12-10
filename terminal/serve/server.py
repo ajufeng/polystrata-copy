@@ -2093,7 +2093,9 @@ class StrataEngine:
                         raise EngineClosing("this instance is draining; retry against the next instance") from None
                     raise self._engine_died(proc0) from None
             return
-        raw = payload_bytes if payload_bytes is not None else self._encode_bin_tokens(prompt)
+        expected_bytes = len(prompt) * 4
+        raw = (payload_bytes if (payload_bytes is not None and len(payload_bytes) == expected_bytes)
+               else self._encode_bin_tokens(prompt))
         head = f"{header} bin={len(prompt)}\n".encode("ascii")
         btrace("send>", f"{header} bin={len(prompt)}")
         wlock = getattr(self, "wlock", None)
@@ -2843,7 +2845,12 @@ class StrataEngine:
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                         if bin_ok:
-                            prompt_bytes = (prompt_bytes + self._encode_bin_tokens(out)) if (prompt_bytes is not None and out) else self._encode_bin_tokens(prompt)
+                            have = (len(prompt_bytes) // 4) if (prompt_bytes is not None and len(prompt_bytes) % 4 == 0) else -1
+                            if 0 <= have <= len(prompt):
+                                if have < len(prompt):
+                                    prompt_bytes = prompt_bytes + self._encode_bin_tokens(prompt[have:])
+                            else:
+                                prompt_bytes = self._encode_bin_tokens(prompt)
                             cancel._strata_prompt_bytes = prompt_bytes
                 while True:
                     if slot is None:

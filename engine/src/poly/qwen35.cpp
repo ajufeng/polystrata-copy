@@ -220,6 +220,7 @@ void Qwen35::alloc_caches() {
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
+        DraftAllocGuard draft_guard(alloc_for_draft_, il == n_layer_);
         if (B.gdn) {
             B.past = st;
             st += past_n;
@@ -1866,5 +1867,31 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
 // The draft block is one more attention layer.
 void Qwen35::block_attend(int64_t pos, int n) { attn(blocks_[(size_t) n_layer_], n_layer_, pos, n); }
 void Qwen35::block_rows(int64_t pos, int n) { attn_store(blocks_[(size_t) n_layer_], pos, n); }
+
+void Qwen35::on_zero_draft_gap(int64_t from, int64_t to) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!kv_rs_ || !draft_ || (int) blocks_.size() <= n_layer_ || !runs(n_layer_)) return;
+    const Block& B = blocks_[(size_t) n_layer_];
+    if (B.gdn || !B.k_codes || !B.k_scales) return;
+    const size_t width = (size_t) n_kv_ * head_dim_;
+    const size_t c_bytes = 2 * width;
+    const size_t s_pitch = kv_rs_ / 32 * sizeof(uint16_t);
+    const size_t s_bytes = 2 * (width / 32) * sizeof(uint16_t);
+#if defined(STRATA_GPU_SYCL)
+    for (int64_t p = from; p < to; ++p) {
+        zero_vram(B.k_codes + (size_t) p * kv_rs_, c_bytes);
+        zero_vram((uint8_t*) B.k_scales + (size_t) p * s_pitch, s_bytes);
+    }
+#else
+    const size_t rows = (size_t) (to - from);
+    ck(cudaMemset2DAsync(B.k_codes + (size_t) from * kv_rs_, kv_rs_, 0, c_bytes, rows, cs(st_)), "zero draft gap");
+    ck(cudaMemset2DAsync((uint8_t*) B.k_scales + (size_t) from * s_pitch, s_pitch, 0, s_bytes, rows, cs(st_)),
+       "zero draft gap");
+#endif
+#else
+    (void) from;
+    (void) to;
+#endif
+}
 
 }  // namespace strata::poly

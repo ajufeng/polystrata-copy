@@ -2982,7 +2982,7 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     if (threadIdx.x != 0) return;
     for (int k = 1; k < int(blockDim.x) / WARP; ++k) at = min(at, first[k]);
     out->token = at < n ? at : 0;
-    out->prob = 1.0f / sum;
+    out->prob = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
 }
 
 __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restrict__ g, int n, int g_stride,

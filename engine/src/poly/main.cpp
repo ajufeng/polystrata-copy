@@ -368,10 +368,15 @@ public:
     }
     /// The lines waiting that start with `head`, out of the queue, the others left in their order.
     std::vector<std::string> take(const char* head) {
+        return take_if(head, [](const std::string&) { return true; });
+    }
+    /// The lines waiting that start with `head` and satisfy `pred`, out of the queue, the others left in their order.
+    template<class Pred>
+    std::vector<std::string> take_if(const char* head, Pred&& pred) {
         std::lock_guard<std::mutex> l(m_);
         std::vector<std::string> out;
         for (auto it = q_.begin(); it != q_.end();) {
-            if (it->line.rfind(head, 0) == 0) {
+            if (it->line.rfind(head, 0) == 0 && pred(it->line)) {
                 out.push_back(std::move(it->line));
                 it = q_.erase(it);
             } else {
@@ -1589,11 +1594,12 @@ int serve(Session& ss) {
     engine.trim();
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
+                !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
+                ss.kept.pinned_count());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -1774,7 +1780,7 @@ int serve(Session& ss) {
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
             return n;
         };
-        size_t best = slots.size(), most = common(ss.kept.seq());
+        size_t best = slots.size(), most = (size_t) std::max<int64_t>(0, ss.kept.best_reach(ids));
         for (size_t b = 0; b < slots.size(); ++b) {
             const std::vector<int32_t>& h = slots[b].held;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
@@ -1782,7 +1788,47 @@ int serve(Session& ss) {
         if (best == slots.size()) return;
         engine.bind(0);
         ss.kept.leave();
-        engine.copy_seq((int) best + 1, 0);
+        const auto reclaim_slot = [&](size_t b) -> size_t {
+            slots[b] = Slot{};
+            engine.bind((int) b + 1);
+            engine.reset();
+            try {
+                return engine.release_kv();
+            } catch (const std::exception&) {
+                return 0;
+            }
+        };
+        try {
+            engine.copy_seq((int) best + 1, 0);
+        } catch (const strata::poly::KvFull&) {
+            size_t freed = 0;
+            for (size_t b = 0; b < slots.size(); ++b) {
+                if (b != best && !slots[b].active) freed += reclaim_slot(b);
+            }
+            engine.bind(0);
+            bool copied = false;
+            if (freed > 0) {
+                try {
+                    engine.copy_seq((int) best + 1, 0);
+                    copied = true;
+                } catch (const strata::poly::KvFull&) {
+                }
+            }
+            if (!copied) {
+                engine.bind(0);
+                ss.kept.drop();
+                engine.reset();
+                try {
+                    engine.release_kv();
+                } catch (const std::exception&) {
+                }
+                if (!slots[best].active) {
+                    reclaim_slot(best);
+                    engine.bind(0);
+                }
+                return;
+            }
+        }
         ss.kept.adopt(slots[best].held);
     };
     // Between two pieces of a prompt read (Session::generate()): BSTOPs that came meanwhile, a BYIELD <slot> that
@@ -1803,9 +1849,12 @@ int serve(Session& ss) {
     bool text = true, failed = false;
     Clock::time_point piece_t0;
     const std::function<bool(int64_t)> between = [&](int64_t at) {
-        for (const std::string& l : lines.take("BSTOP ")) {
+        for (const std::string& l : lines.take_if("BSTOP ", [&](const std::string& s) {
+                 const int b = std::atoi(s.c_str() + 6);
+                 return b >= 0 && b < (int) slots.size() && b != admit && slots[(size_t) b].active;
+             })) {
             const int b = std::atoi(l.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+            slots[(size_t) b].stop = true;
         }
         int to = -1;
         for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
@@ -2361,8 +2410,25 @@ int serve(Session& ss) {
                 seqs.push_back(c->slot + 1);
                 last.push_back(c->ids.back());
             }
+            const bool guessing = engine.steps_guesses();
+            std::vector<std::vector<float>> first_logits(co_used.size());
             try {
-                engine.step(seqs.data(), last.data(), (int) seqs.size());
+                if (guessing) {
+                    std::vector<int32_t> no_guess(seqs.size(), -1);
+                    std::vector<int> ones(seqs.size(), 1);
+                    engine.step(seqs.data(), last.data(), (int) seqs.size(), no_guess.data());
+                    for (size_t i = 0; i < co_used.size(); ++i) {
+                        const float* lg = engine.logits_of((int) i);
+                        first_logits[i].assign(lg, lg + engine.n_vocab());
+                    }
+                    engine.keep_step(ones.data());
+                } else {
+                    engine.step(seqs.data(), last.data(), (int) seqs.size());
+                    for (size_t i = 0; i < co_used.size(); ++i) {
+                        const float* lg = engine.logits_of((int) i);
+                        first_logits[i].assign(lg, lg + engine.n_vocab());
+                    }
+                }
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
@@ -2372,9 +2438,8 @@ int serve(Session& ss) {
             }
             for (size_t i = 0; i < co_used.size(); ++i) {
                 Slot& sl = slots[(size_t) co_used[i]->slot];
-                const float* lg = engine.logits_of((int) i);
                 sl.held = co_used[i]->ids;
-                sl.first.assign(lg, lg + engine.n_vocab());
+                sl.first = std::move(first_logits[i]);
                 std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());
             }
             std::fflush(stdout);

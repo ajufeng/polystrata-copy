@@ -308,7 +308,7 @@ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* 
             if (c.tx() != 0) return;
             for (int k = 1; k < c.dx() / WARP; ++k) best = sycl::min(best, first[k]);
             out[c.bx()].token = best < n ? best : 0;
-            out[c.bx()].prob = 1.0f / sum;
+            out[c.bx()].prob = (sum > 0.0f && sycl::isfinite(sum)) ? (1.0f / sum) : 0.0f;
         });
     });
 }

@@ -1574,6 +1574,7 @@ void Qwen4::alloc_caches() {
         Block& B = blocks_[(size_t) S.il];
         S.seg_idx = -1;
         if (!runs(S.il)) continue;
+        DraftAllocGuard draft_guard(alloc_for_draft_, S.il == n_layer_);
         if (S.pass == 0 && B.has_ple) {
             B.ple_hist = st;
             st += ple_n;
@@ -5419,9 +5420,38 @@ void Qwen4::block_rows(int64_t pos, int n) {
     attn_store(B, S, pos, n);
 }
 
+void Qwen4::on_zero_draft_gap(int64_t from, int64_t to) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!kv_rs_ || !draft_) return;
+    const size_t width = (size_t) n_kv_ * head_dim_;
+    const size_t c_bytes = 2 * width;
+    const size_t s_pitch = kv_rs_ / 32 * sizeof(uint16_t);
+    const size_t s_bytes = 2 * (width / 32) * sizeof(uint16_t);
+    for (const CacheSlot& S : slots_) {
+        if (S.il != n_layer_ || !runs(S.il) || blocks_[(size_t) S.il].gdn || !S.k_codes || !S.k_scales) continue;
+#if defined(STRATA_GPU_SYCL)
+        for (int64_t p = from; p < to; ++p) {
+            zero_vram(S.k_codes + (size_t) p * kv_rs_, c_bytes);
+            zero_vram((uint8_t*) S.k_scales + (size_t) p * s_pitch, s_bytes);
+        }
+#else
+        const size_t rows = (size_t) (to - from);
+        ck(cudaMemset2DAsync(S.k_codes + (size_t) from * kv_rs_, kv_rs_, 0, c_bytes, rows, cs(st_)), "zero draft gap");
+        ck(cudaMemset2DAsync((uint8_t*) S.k_scales + (size_t) from * s_pitch, s_pitch, 0, s_bytes, rows, cs(st_)),
+           "zero draft gap");
+#endif
+    }
+#else
+    (void) from;
+    (void) to;
+#endif
+}
+
 void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     const size_t dh = (size_t) hc_dim_;
-    if (block_layer_ && first < n) {
+    if (draft_pos_ < pos_) {
+        zero_draft_gap(draft_pos_, pos_ + n);
+    } else if (block_layer_ && first < n) {
         const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, rows_ / hc_)));
         for (int at = first; at < n; at += step_cap) {
             const int m = std::min(step_cap, n - at);
@@ -5430,6 +5460,7 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
         }
     }
     copy2(hn_ + (size_t) n * dh, hn_, hc_dim_, nullptr, nullptr, 0, st_);
+    draft_pos_ = pos_ + n;
     ahead_pos_ = -1;
 }
 

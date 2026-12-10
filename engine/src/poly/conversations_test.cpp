@@ -887,6 +887,61 @@ void disk_env_vars_and_prefault() {
 }  // namespace
 #endif
 
+void best_reach_cases() {
+    // (1) --prompt-cache 0 (checkpoints=0): cur_ reaches only strict continuations, never shorter branches.
+    {
+        CacheOptions o = options(0);
+        o.checkpoints = 0;
+        Chat c(o);
+        const std::vector<int32_t> a = text(1, 20);
+        check(c.kept.best_reach(a) == 0, "best_reach on empty cache is 0");
+        std::vector<int32_t> cur = a;
+        check(c.ask(cur, 4) == 0, "prompt-cache 0 initial prompt");
+        // cur now holds 24 tokens (20 prompt + 4 reply) with zero checkpoints
+        check(c.kept.best_reach(cur + text(900, 1)) == (int64_t) cur.size(),
+              "best_reach matches cur_ continuation under prompt-cache 0");
+        check(c.kept.best_reach(cur) == 0, "best_reach is 0 when prompt has no new token past cur_");
+        std::vector<int32_t> branch(cur.begin(), cur.begin() + 12);
+        branch.push_back(777);
+        check(c.kept.best_reach(branch) == 0,
+              "best_reach is 0 on shorter branch under prompt-cache 0 (allows batch slot reuse)");
+        // adopt() sets cur_ directly; strict continuation reaches adopted length
+        c.kept.leave();
+        c.e.reset();
+        std::vector<int32_t> adopted(cur.begin(), cur.begin() + 12);
+        c.e.eval(adopted.data(), (int64_t) adopted.size());
+        c.kept.adopt(adopted);
+        check(c.kept.best_reach(branch) == 12, "best_reach reaches adopted batch prefix under prompt-cache 0");
+        check(c.kept.best_reach(std::vector<int32_t>(adopted.begin(), adopted.begin() + 10) + text(888, 1)) == 0,
+              "best_reach is 0 before adopted prefix under prompt-cache 0");
+    }
+    // (2) Parked conversation: best_reach sees parked checkpoints so from_slot avoids useless copy_seq.
+    {
+        CacheOptions o = options(16);
+        o.park_min = 1;
+        Chat c(o);
+        std::vector<int32_t> a = text(100, 30);
+        std::vector<int32_t> b = text(500, 30);
+        check(c.ask(a, 2) == 0, "parked test first conversation");
+        check(c.ask(b, 2) == 0, "parked test second conversation parks first");
+        check(c.kept.parked() == 1, "first conversation is parked");
+        check(c.kept.best_reach(text(100, 30) + text(999, 1)) == 29,
+              "best_reach reports parked checkpoint at prompt end - 1");
+    }
+    // (3) Pinned prefix: best_reach sees pinned prefixes.
+    {
+        CacheOptions o = options(0);
+        Chat c(o);
+        std::vector<int32_t> p = text(200, 40);
+        check(c.ask(p, 0) == 0, "pinned test prompt");
+        check(c.kept.pin_current("sys", true) == Conversations<Fake>::Restored::ok, "pin_current succeeds");
+        std::vector<int32_t> other = text(800, 10);
+        check(c.ask(other, 2) == 0, "overwrite cur_ after pinning");
+        check(c.kept.best_reach(text(200, 40) + text(999, 1)) == 40,
+              "best_reach reports pinned prefix length");
+    }
+}
+
 int main() {
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -904,6 +959,7 @@ int main() {
     multi_slot_host_ram_pins();
     resident_pin_skips_spill_and_respects_budget();
     evict_to_ram_budget_cases();
+    best_reach_cases();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;

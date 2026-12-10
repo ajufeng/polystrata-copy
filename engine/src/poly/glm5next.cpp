@@ -294,16 +294,26 @@ void Glm5Next::alloc_caches() {
     const size_t conv_n = size_t(3) * d_inner_ * (kConv - 1), s_n = size_t(n_head_) * kda_dim_ * kda_dim_;
     ring_ = rows_ + kpool_;
     const size_t ring_n = (size_t) ring_ * 2 * idx_dim_;
-    float* ring = (float*) seq_alloc(n_dsa_ * ring_n * sizeof(float), "the indexer cache");
+    int trunk_dsa = 0;
+    for (int il = 0; il < n_layer_ && il < (int) blocks_.size(); ++il)
+        if (runs(il) && blocks_[(size_t) il].dsa) ++trunk_dsa;
+    float* ring =
+        trunk_dsa > 0 ? (float*) seq_alloc((size_t) trunk_dsa * ring_n * sizeof(float), "the indexer cache") : nullptr;
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
         if (B.dsa) {
+            const bool is_draft = il == n_layer_;
+            DraftAllocGuard draft_guard(alloc_for_draft_, is_draft);
             B.lat = (uint16_t*) kv_alloc((size_t) kv_rank_ * sizeof(uint16_t), 1);
             B.pool = (float*) kv_alloc((size_t) idx_dim_ * sizeof(float), kpool_);
-            B.ring = ring;
-            ring += ring_n;
+            if (is_draft) {
+                B.ring = (float*) seq_alloc(ring_n * sizeof(float), "the draft indexer cache");
+            } else {
+                B.ring = ring;
+                ring += ring_n;
+            }
         } else {
             B.conv = st;
             st += conv_n;

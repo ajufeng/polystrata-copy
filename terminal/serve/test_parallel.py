@@ -4,11 +4,14 @@ A fake engine (a Python script speaking the engine's GEN / BGEN / BT / BDONE / B
 real StrataEngine and Service, so the server's side is tested without a GPU: requests up to N run at once, more
 wait for a slot, /metrics shows the slots, each request's history row is its own, and a conversation's next turn
 goes back to the slot that holds it."""
+import io
 import json
+import struct
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -24,7 +27,7 @@ from strata_cli.client import Endpoint
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
-FAKE_BATCH = r'''import queue, sys, threading, time
+FAKE_BATCH = r'''import os, queue, struct, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
@@ -36,21 +39,62 @@ BDONE_MS = " 0.0" if "--zero-bdone-ms" in args else " 1.0"
 # --slotread: INFO slot_read=1, and a BGEN ... slot_read=1 whose prompt continues what its slot holds is read in the
 # slot: DONE (0 generated) and BADM <slot> 1 at once, every token of the reply a BT, BDONE ... read=<ms>
 SR = "--slotread" in args
+BINTOK = "--bintok" in args
 slot_ids = {}        # slot -> the tokens it holds after its request (the prompt and all it fed but the last)
 meta = {}            # slot -> [the request's prompt, the tokens it emitted, whether it was read in the slot]
 lines, stop = queue.Queue(), threading.Event()
 def reader():
-    for l in sys.stdin:
-        l = l.strip()
+    fd = sys.stdin.fileno()
+    buf = bytearray()
+    def fill(need=1):
+        while len(buf) < need:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return False
+            buf.extend(chunk)
+        return True
+    while True:
+        nl = buf.find(b"\n")
+        while nl < 0:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            nl = buf.find(b"\n")
+        if nl >= 0:
+            raw = bytes(buf[:nl + 1])
+            del buf[:nl + 1]
+        elif buf:
+            raw = bytes(buf)
+            buf.clear()
+        else:
+            break
+        l = raw.rstrip(b"\r\n").decode("latin1")
+        if not BINTOK:
+            l = l.strip()
         if l == "STOP":
             stop.set()
-        else:
-            lines.put(l)
+            continue
+        if BINTOK and l.startswith(("GEN ", "BGEN ", "GENI ", "BGENI ", "BCO ")):
+            sp = l.rfind(" ")
+            if sp != -1 and l[sp + 1:].startswith("bin=") and l[sp + 5:].isdigit():
+                n_tok = int(l[sp + 5:])
+                if n_tok >= 1:
+                    need = n_tok * 4
+                    if not fill(need):
+                        lines.put(f"SHORTBIN {len(buf)} {need}")
+                        break
+                    payload = bytes(buf[:need])
+                    del buf[:need]
+                    toks = struct.unpack(f"<{n_tok}i", payload)
+                    l = l[:sp] + " " + ",".join(str(t) for t in toks)
+        lines.put(l)
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else "") +
       (" slot_read=1" if SR else "") +
+      (" bin_tok=1" if BINTOK else "") +
       (" pinned_tokens=0 pinned_slots=0" if "--pins" in args else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
@@ -594,7 +638,7 @@ class FakeEngineCase(unittest.TestCase):
     """The real StrataEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, reuse=False, says_groups=0,
-              more=(), stage_plan=False, batch_sample=False, stage_sample=False):
+              more=(), stage_plan=False, batch_sample=False, stage_sample=False, bin_tok=False):
         import serve.server as server
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_strata.py"
@@ -603,6 +647,7 @@ class FakeEngineCase(unittest.TestCase):
         real = server.subprocess.Popen
         extra = ["--batch", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
         extra += ["--slotcache"] if slot_cache else []
+        extra += ["--bintok"] if bin_tok else []
         extra += ["--fail-window"] if fail else []
         extra += ["--reuse"] if reuse else []
         extra += ["--says-groups", str(says_groups)] if says_groups else []
@@ -773,6 +818,114 @@ class BatchLegAccounting(FakeEngineCase):
         self.assertEqual((reply["timings"]["predicted_n"], reply["timings"]["predicted_ms"]), (55, expected_ms))
         row = max(self.get("/metrics")["requests"], key=lambda item: item["output_tokens"])
         self.assertEqual((row["engine_generated"], row["decode_ms"]), (55, expected_ms))
+
+    def test_solo_batch_bounce_with_bin_tok_preserves_frame_length(self):
+        """A request bouncing solo -> batch -> solo -> batch -> solo under slot_cache=1 + bin_tok=1 must encode only
+        newly appended tokens on the 2nd solo->batch promotion (never duplicating prompt_bytes and corrupting stdin)."""
+        self.start(2, slot_cache=True, bin_tok=True)
+        self.assertEqual(self.engine.info.get("slot_cache"), 1)
+        self.assertEqual(self.engine.info.get("bin_tok"), 1)
+        expected_long = "ok, " + "la " * 15 + "done."
+
+        def wait_log_count(prefix, count, timeout=10.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self.log.exists():
+                    lines = self.log.read_text().splitlines()
+                    if sum(1 for l in lines if l.startswith(prefix)) >= count:
+                        return lines
+                time.sleep(0.01)
+            self.fail(f"timed out waiting for {count} {prefix!r} lines; got: "
+                      f"{self.log.read_text().splitlines() if self.log.exists() else []}")
+
+        real_send_tokens = self.engine._send_tokens
+        payload_checks = []
+
+        def checked_send_tokens(header, prompt, payload_bytes=None, *a, **kw):
+            payload_checks.append((header, len(prompt), payload_bytes, self.engine._encode_bin_tokens(prompt)))
+            return real_send_tokens(header, prompt, payload_bytes=payload_bytes, *a, **kw)
+
+        with (mock.patch.dict("os.environ", {"STRATA_BIN_TOK": "1"}),
+              mock.patch.object(server, "EOS_IDS", {257}),
+              mock.patch.object(self.engine, "_send_tokens", side_effect=checked_send_tokens)):
+            self.assertTrue(self.engine._can_bin_tok())
+            long_out, errors = {}, []
+
+            def run_long():
+                try:
+                    long_out["reply"] = self.chat("LONGREPLY double bounce", max_tokens=200)
+                except Exception as exc:
+                    errors.append(repr(exc))
+
+            t_long = threading.Thread(target=run_long)
+            t_long.start()
+
+            # Leg 1 (solo): let it emit a few tokens before peer 1 forces solo -> batch #1.
+            wait_log_count("GEN ", 1)
+            time.sleep(0.08)
+            peer1 = self.chat("peer one", max_tokens=16)
+            self.assertEqual(peer1["choices"][0]["message"]["content"], "ok, done.")
+
+            # Leg 2 (solo again via slot_cache=1): wait for batch -> solo #1, emit tokens, then peer 2 forces solo -> batch #2.
+            wait_log_count("GEN ", 2)
+            time.sleep(0.08)
+            peer2 = self.chat("peer two", max_tokens=16)
+            self.assertEqual(peer2["choices"][0]["message"]["content"], "ok, done.")
+
+            t_long.join(30)
+            self.assertFalse(t_long.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(long_out["reply"]["choices"][0]["message"]["content"], expected_long)
+
+            lines = [line.split() for line in self.log.read_text().splitlines()]
+            gens = [line for line in lines if line[0] == "GEN"]
+            bgens = [line for line in lines if line[0] == "BGEN"]
+            bstops = [line for line in lines if line[0] == "BSTOP"]
+            self.assertEqual(len(gens), 3, lines)
+            self.assertEqual(len(bgens), 4, lines)
+            self.assertEqual(len(bstops), 2, lines)
+            # Prompt lengths across the long request's 3 solo legs must advance strictly monotonically.
+            self.assertLess(int(gens[0][2]), int(gens[1][2]), lines)
+            self.assertLess(int(gens[1][2]), int(gens[2][2]), lines)
+
+            # Follow-up request proves stdin framing remained completely uncorrupted.
+            after = self.chat("after double bounce", max_tokens=16)
+            self.assertEqual(after["choices"][0]["message"]["content"], "ok, done.")
+
+            # Every GEN/BGEN caller must have supplied byte-exact prompt_bytes (never relying on fallback).
+            self.assertEqual(len(payload_checks), 8)
+            for header, n_tok, got_bytes, want_bytes in payload_checks:
+                self.assertEqual(got_bytes, want_bytes, f"mismatched prompt_bytes on {header} (len={n_tok})")
+
+    def test_send_tokens_guards_mismatched_binary_payload_length(self):
+        """_send_tokens() must never emit a binary frame whose payload byte length disagrees with bin=<N>."""
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.info = {"bin_tok": 1}
+        eng.wlock = threading.Lock()
+        eng.closing = False
+
+        class FakeStdin:
+            def __init__(self):
+                self.buffer = io.BytesIO()
+                self.flushed = 0
+
+            def flush(self):
+                self.flushed += 1
+
+        prompt = [10, 20, 30]
+        expected = b"BGEN 0 10 bin=3\n" + struct.pack("<3i", *prompt)
+        with mock.patch.dict("os.environ", {"STRATA_BIN_TOK": "1"}):
+            for bad_payload in (
+                b"\x01" * 16,               # too long (the 2nd solo->batch bounce bug)
+                b"\x01" * 8,                # too short
+                b"\x01" * 11,               # misaligned
+                None,                       # missing
+                struct.pack("<3i", *prompt),  # exact match
+            ):
+                stdin = FakeStdin()
+                eng.proc = types.SimpleNamespace(stdin=stdin)
+                eng._send_tokens("BGEN 0 10", prompt, payload_bytes=bad_payload)
+                self.assertEqual(stdin.buffer.getvalue(), expected, f"failed for payload len={None if bad_payload is None else len(bad_payload)}")
 
 
 class ParallelService(FakeEngineCase):

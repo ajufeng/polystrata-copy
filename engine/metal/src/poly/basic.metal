@@ -367,7 +367,7 @@ kernel void poly_likeliest(constant BasicArgs& a [[buffer(0)]], uint row [[threa
     at = a.n;
     for (uint g = 0; g < groups; ++g) { sum += ts[g]; at = min(at, ta[g]); }
     reinterpret_cast<device int*>(out)[0] = at < a.n ? at : 0;
-    out[1] = 1.0f / sum;
+    out[1] = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
 }
 
 // The global scales of NVFP4 experts (ExpertScales; mirrors ExpertArgs in basic.cpp), as CUDA's activations put them
