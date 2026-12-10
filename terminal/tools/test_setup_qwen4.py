@@ -181,7 +181,11 @@ class Qwen4CatalogAndPins(unittest.TestCase):
 
         self.assertEqual(
             setup.HF_REVISIONS["unsloth/Qwen4-35B-A3B-GGUF"],
-            "85a51187d937d87d799be9a10fa30732ee31432c",
+            "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        )
+        self.assertEqual(
+            setup.HF_REVISIONS[setup.QWEN4_GSQ_REPO],
+            "5ad37d0645bfce69cab202c1077fad1243e25bed",
         )
         self.assertEqual(
             setup.HF_REVISIONS["LiquidAI/LFM2.5-24B-A2B-GGUF"],
@@ -210,7 +214,10 @@ class Qwen4CatalogAndPins(unittest.TestCase):
 
         qwen4_doc = (ROOT.parent / "docs" / "models" / "qwen4.md").read_text(encoding="utf-8")
         self.assertIn(setup.HF_REVISIONS[setup.QWEN4_REPO], qwen4_doc)
+        self.assertIn(setup.HF_REVISIONS[setup.QWEN4_GSQ_REPO], qwen4_doc)
         self.assertNotIn("742bc191ff171a5678cc369d5d82436612426e23", qwen4_doc)
+        self.assertNotIn("85a51187d937d87d799be9a10fa30732ee31432c", qwen4_doc)
+        self.assertNotIn("59927ab1c064e8e822557d052bc92023ec7e26c3", qwen4_doc)
 
     @unittest.skipUnless(
         os.environ.get("STRATA_LIVE_HF_CHECK") == "1",
@@ -682,6 +689,44 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             urls = [u for u, _ in dl]
             self.assertTrue(any(u.endswith("Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf") for u in urls), urls)
+
+    def test_install_qwen4_leaves_unmarked_pinned_shards_for_download_verification(self):
+        """#4088 parity: install_qwen4 uses mark_whole_unless_pinned so pre-existing unmarked pinned shards
+        (both qwen4 and qwen4-gsq, including the shared ngram/ shard 2) go through download()'s SHA-256 check."""
+        for family, model in (("qwen4", "UD-Q4_K_XL"), ("qwen4-gsq", "IQ3_XXS")):
+            with self.subTest(family=family, model=model), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                fam = setup.QWEN4_FAMILIES[family]
+                folder = t / "models" / (fam["tag"] + model)
+                folder.mkdir(parents=True)
+                shards = [folder / fam["file"].format(q=model, i=i) for i in (1, 2)]
+                for s in shards:
+                    s.write_bytes(b"existing-unmarked-shard")
+                a = self._base_args(t, family=family, model=model, vision="no")
+                with mock.patch.object(setup, "whole_shard", return_value=True):
+                    rc, out, _eng, _cmds, dl = self._run_install(t, a)
+                self.assertEqual(rc, 0, out)
+                downloaded_paths = [dst for _, dst in dl]
+                self.assertEqual(downloaded_paths, shards, "unmarked pinned shards must not be skipped via whole mark")
+
+    def test_install_qwen4_marks_whole_for_gguf_dir_own_files(self):
+        """User-supplied --gguf-dir files keep their whole mark and are not downloaded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fam = setup.QWEN4_FAMILIES["qwen4"]
+            folder = t / "own-qwen4"
+            folder.mkdir()
+            shards = [folder / fam["file"].format(q="UD-Q4_K_XL", i=i) for i in (1, 2)]
+            for s in shards:
+                s.write_bytes(b"own-gguf")
+            a = self._base_args(t, family="qwen4", model="UD-Q4_K_XL", gguf_dir=str(folder), vision="no")
+            with mock.patch.object(setup, "whole_shard", return_value=True):
+                rc, out, _eng, _cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(dl, [])
+            for s in shards:
+                self.assertTrue(setup.done(s))
+                self.assertIn("whole", s.with_name(s.name + ".done").read_text(encoding="utf-8"))
 
     def test_choices_from_config_prefers_longest_tag_without_shadowing_feed_models(self):
         with tempfile.TemporaryDirectory() as tmp:
