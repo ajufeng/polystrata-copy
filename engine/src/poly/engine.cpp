@@ -1250,9 +1250,72 @@ struct Engine::AsyncRank {
     std::vector<SwapPair> main_pairs;
 };
 
+namespace {
+
+struct StepWayEntry {
+    struct Arm {
+        double ms = 0.0;
+        int n = 0;
+    };
+    Arm way[2][4] = {};   // [0=whole, 1=halves][R in 0..3]
+    int calls[4] = {};
+    int backoff[4] = {};
+    bool last_choice[4] = {};
+};
+
+std::mutex g_step_way_mu;
+std::unordered_map<const Engine*, StepWayEntry> g_step_ways;
+
+void step_way_forget(const Engine* e) {
+    std::lock_guard<std::mutex> lk(g_step_way_mu);
+    g_step_ways.erase(e);
+}
+
+bool step_way_pick(const Engine* e, int r, bool frozen) {
+    if (r < 2 || r > 3) return false;
+    std::lock_guard<std::mutex> lk(g_step_way_mu);
+    StepWayEntry& st = g_step_ways[e];
+    if (frozen && (st.way[0][r].n > 0 || st.way[1][r].n > 0)) return st.last_choice[r];
+    constexpr int kFirst = 4, kAgain = 16, kAgainMost = 256;
+    const auto& whole = st.way[0][r];
+    const auto& split = st.way[1][r];
+    bool halves = false;
+    if (split.n < kFirst || whole.n < kFirst) {
+        halves = split.n < whole.n;
+    } else {
+        halves = split.ms < whole.ms;
+        if (++st.calls[r] >= std::min(kAgain << st.backoff[r], kAgainMost)) {
+            st.calls[r] = 0;
+            if ((kAgain << st.backoff[r]) < kAgainMost) ++st.backoff[r];
+            halves = !halves;
+        }
+    }
+    st.last_choice[r] = halves;
+    return halves;
+}
+
+void step_way_took(const Engine* e, int r, bool halves, double ms) {
+    if (r < 2 || r > 3) return;
+    constexpr int kFirst = 4;
+    constexpr double kWeight = 0.125, kBehind = 0.5;
+    std::lock_guard<std::mutex> lk(g_step_way_mu);
+    StepWayEntry& st = g_step_ways[e];
+    auto& w = st.way[halves ? 1 : 0][r];
+    const auto& other = st.way[halves ? 0 : 1][r];
+    const bool behind = other.n >= kFirst && w.ms > other.ms;
+    w.ms = w.n < kFirst ? (w.ms * w.n + ms) / (w.n + 1) : w.ms + (behind ? kBehind : kWeight) * (ms - w.ms);
+    ++w.n;
+    if (behind && w.ms < other.ms) st.calls[r] = st.backoff[r] = 0;
+    st.last_choice[r] =
+        (st.way[1][r].n >= kFirst && st.way[0][r].n >= kFirst) ? (st.way[1][r].ms < st.way[0][r].ms) : halves;
+}
+
+}  // namespace
+
 Engine::Engine() = default;
 
 Engine::~Engine() {
+    step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
         std::fprintf(stderr,
                      "strata-poly: pass-graph stats: cap=%zu hits=%lld captures=%lld (%.2f ms) "
@@ -3469,8 +3532,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kAuto)
             throw std::runtime_error("--basinkv uses its own FP16 hot slab + quantized host tier; omit --kv (use "
                                      "--basinkv-kv-quant int8|wht_int4)");
-        if (o.batch > 0)
-            throw std::runtime_error("--basinkv does not support --batch > 0 in v1");
+        if (o.batch < 0)
+            throw std::runtime_error("--basinkv requires --batch >= 0");
         if (inkling && !o.draft_model.empty())
             throw std::runtime_error("--basinkv does not yet support --draft-model on Inkling 2");
         if (o.basinkv_resident < 256 || (o.basinkv_resident % 256) != 0)
@@ -9471,8 +9534,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             int* ids = ids_of[t];
             float* w = w_of[t];
             if (step_ids_) {   // step()'s rows or a window's: the card's picks and weights (step_ids_)
-                const size_t from = (size_t) (at + t) * n_used_;
-                std::copy(step_ids_ + from, step_ids_ + from + n_used_, ids);
+                const size_t from = (size_t) (step_ids_ - h_ids_) + (size_t) (at + t) * n_used_;
+                std::copy(h_ids_ + from, h_ids_ + from + n_used_, ids);
                 std::copy(h_wts_ + from, h_wts_ + from + n_used_, w);
                 return;
             }
@@ -9898,8 +9961,8 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         int* ids = ids_of[t];
         float* w = w_of[t];
         if (step_ids_) {
-            const size_t from = (size_t) t * n_used_;
-            std::copy(step_ids_ + from, step_ids_ + from + n_used_, ids);
+            const size_t from = (size_t) (step_ids_ - h_ids_) + (size_t) t * n_used_;
+            std::copy(h_ids_ + from, h_ids_ + from + n_used_, ids);
             std::copy(h_wts_ + from, h_wts_ + from + n_used_, w);
             return;
         }
@@ -12047,9 +12110,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // stream once the half is free and multiplied once it has arrived, so that the copy of a round goes on under the
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
     int ring_n = 0;
-    const bool ring = opt_.stage_ring && ahead && ring_plan(&ring_n);
+#if defined(STRATA_GPU_METAL)
+    const bool split_ok = false;
+#else
+    const bool split_ok = Mmq::split_exact((int) L.gu_type, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_) &&
+                          (!L.mixed() || Mmq::split_exact((int) L.u_type, n_ff_exp_)) &&
+                          Mmq::split_exact((int) L.d_type, n_embd_);
+#endif
+    const bool ring = opt_.stage_ring && (ahead || split_ok) && ring_plan(&ring_n);
     unsigned ring_base = ring_seq_;   // (a call that finds its experts in the halves keeps their places: below)
-    const auto ring_copy = [&](Layer& LL, const int32_t* ex, int m, unsigned slot) {
+    const auto ring_copy = [&](Layer& LL, const int32_t* ex, int m, unsigned slot, bool alone) {
         if (ring_next_il_ >= 0) {
             for (int k = 0; k < ring_next_rounds_; ++k) {
                 if (slot == ((ring_next_base_ + (unsigned) k) & 1u)) {
@@ -12058,9 +12128,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 }
             }
         }
+        if (!ahead && ev_free_) ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
         ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_slot_free_[slot], 0), "expert staging");
         ring_staging_ = true;
-        stage(LL, ex, m, up_, false, (size_t) slot * ring_stride_);
+        stage(LL, ex, m, up_, alone, (size_t) slot * ring_stride_);
         ring_staging_ = false;
         ck(cudaEventRecord((cudaEvent_t) ev_slot_ready_[slot], cs(up_)), "expert staging");
     };
@@ -12170,7 +12241,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         for (int c = 0; c * ring_n < n_ahead; ++c, ++n_early)
             if (!ring_have)
                 ring_copy(L, L.ahead.data() + (size_t) c * ring_n, std::min(ring_n, n_ahead - c * ring_n),
-                          (ring_base + (unsigned) c) & 1u);
+                          (ring_base + (unsigned) c) & 1u, false);
     } else if (early) {
         const Clock::time_point t = Clock::now();
         // the buffer is free once the layer before has read it
@@ -12447,6 +12518,18 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
+        std::vector<char> ring_sent;
+        const auto round_rows = [&](int r) { return round_row_[(size_t) r + 1] - round_row_[(size_t) r]; };
+        if (ring) {
+            ring_sent.assign((size_t) n_round, 0);
+            for (int c = 0; c < n_early && c < n_round; ++c) ring_sent[(size_t) c] = 1;
+            for (int c = n_early; c < std::min(2, n_round); ++c)
+                if (round_rows(c) > 0) {
+                    ring_copy(L, group_.data() + round_[(size_t) c], round_[(size_t) c + 1] - round_[(size_t) c],
+                              (ring_base + (unsigned) c) & 1u, n_cpu > 0);
+                    ring_sent[(size_t) c] = 1;
+                }
+        }
         if (n_cpu > 0) ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         const bool mxfp8_cached =
@@ -12587,10 +12670,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         const int from = mine && kept < 0 ? 1 : 0;
         holds = ring ? -1 : early ? 0 : kept;
         // The ring: the rounds whose copy is enqueued.  Those of the first two rounds that were not copied before the
-        // routing go now (the layer before is done with both halves), and each round's multiplications are followed
-        // by the copy of the round two on, into the half it has just left.
-        std::vector<char> ring_sent;
-        const auto round_rows = [&](int r) { return round_row_[(size_t) r + 1] - round_row_[(size_t) r]; };
+        // routing went at the top of card() so up_ overlaps with the cached experts' launches on st_, and each round's
+        // multiplications are followed by the copy of the round two on, into the half it has just left.
         // STRATA_POLY_STAGE_NEXT: the last call of this layer in a read goes on into the next MoE layer's rounds, the
         // ones copied ahead of its routing (plan_ahead() does not depend on it): round k of that layer is "round
         // n_round + k" of this one, copied into the half this call's round n_round + k - 2 leaves, or at once where
@@ -12620,7 +12701,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         const auto next_copy = [&](int k) {   // the next layer's round k
             const int a = k * ring_n;
-            ring_copy(*LN, LN->ahead.data() + a, std::min(ring_n, nx_n - a), (ring_base + (unsigned) (n_round + k)) & 1u);
+            ring_copy(*LN, LN->ahead.data() + a, std::min(ring_n, nx_n - a),
+                      (ring_base + (unsigned) (n_round + k)) & 1u, n_cpu > 0);
         };
         const auto ring_after = [&](int r) {
             if (round_rows(r) > 0)
@@ -12628,23 +12710,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             const int nx = r + 2;
             if (nx < n_round && round_rows(nx) > 0 && !ring_sent[(size_t) nx]) {
                 ring_copy(L, group_.data() + round_[(size_t) nx], round_[(size_t) nx + 1] - round_[(size_t) nx],
-                          (ring_base + (unsigned) nx) & 1u);
+                          (ring_base + (unsigned) nx) & 1u, n_cpu > 0);
                 ring_sent[(size_t) nx] = 1;
             }
             if (LN && nx >= n_round && nx - n_round < nx_rounds) next_copy(nx - n_round);
         };
         if (LN)   // the next layer's rounds whose half no round of this call takes
             for (int k = 0; k < nx_rounds && n_round + k - 2 < 0; ++k) next_copy(k);
-        if (ring) {
-            ring_sent.assign((size_t) n_round, 0);
-            for (int c = 0; c < n_early && c < n_round; ++c) ring_sent[(size_t) c] = 1;
-            for (int c = n_early; c < std::min(2, n_round); ++c)
-                if (round_rows(c) > 0) {
-                    ring_copy(L, group_.data() + round_[(size_t) c], round_[(size_t) c + 1] - round_[(size_t) c],
-                              (ring_base + (unsigned) c) & 1u);
-                    ring_sent[(size_t) c] = 1;
-                }
-        }
         for (int turn = 0; turn < n_round; ++turn) {
             const int r = kept < 0 ? (turn + from) % n_round : turn == 0 ? kept : turn - (turn <= kept ? 1 : 0);
             const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
@@ -12722,10 +12794,6 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             ring_next_base_ = ring_base + (unsigned) n_round;
             ring_next_rounds_ = nx_rounds;
         }
-        ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
-    };
-    if (n_cpu == 0) {
-        card();
         if (ring) {   // whatever the call copied is in before anything else reads or writes the buffer
             const bool all_ahead = n_ahead > 0 && n_round == n_early;
             // (with the next layer's rounds on their way into a half of this one's, the halves are not this layer's)
@@ -12733,17 +12801,23 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 ring_il_ = il;
                 ring_ahead_.assign(L.ahead.begin(), L.ahead.begin() + n_ahead);
                 ring_held_base_ = ring_base;
-            } else {
+            } else if (n_round > 0 || n_ahead > 0) {
                 ring_il_ = -1;
             }
             ring_seq_ = ring_base + (unsigned) n_round;
-            for (int h = 0; h < 2; ++h) {   // (not the next layer's halves: its call waits for them, STRATA_POLY_STAGE_NEXT)
-                bool next = false;
-                for (int k = 0; k < (ring_next_il_ >= 0 ? ring_next_rounds_ : 0); ++k)
-                    next = next || (unsigned) h == ((ring_next_base_ + (unsigned) k) & 1u);
-                if (!next) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
+            if (n_round > 0 || ring_have || LN) {
+                for (int h = 0; h < 2; ++h) {   // (not the next layer's halves: its call waits for them, STRATA_POLY_STAGE_NEXT)
+                    bool next = false;
+                    for (int k = 0; k < (ring_next_il_ >= 0 ? ring_next_rounds_ : 0); ++k)
+                        next = next || (unsigned) h == ((ring_next_base_ + (unsigned) k) & 1u);
+                    if (!next) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
+                }
             }
         }
+        ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
+    };
+    if (n_cpu == 0) {
+        card();
     } else {   // the card's part on a thread of its own, and the CPU's on the workers
         if (!stagers_) stagers_ = std::make_unique<Workers>(4);   // one thread copied slower than the bus
         Clock::time_point done;
@@ -13007,6 +13081,7 @@ bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vecto
         ++step_unrecorded_;
         return false;
     }
+    on_graph_launch();
     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "layer graph");
     step_used_[g] = step_no_;
     return true;
@@ -13031,16 +13106,19 @@ void* Engine::record_step(const std::function<void()>& work) {
         return v ? std::max(0, std::atoi(v)) : 0;
     }();
     cudaGraph_t g = nullptr;
+    on_before_capture();
     ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
     recording_ = recorded_ = true;
     try {
         work();
     } catch (...) {
         recording_ = false;
+        try { on_end_capture(); } catch (...) {}
         if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
         cudaGetLastError();
         throw;
     }
+    on_end_capture();
     recording_ = false;
     ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     const bool forced = fail_every > 0 && ++step_tries_ % (uint64_t) fail_every == 0;
@@ -13699,7 +13777,15 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     OnCard here(device_, split_);
-    end_read();
+    // Keep prompt_map_/work_map_ mapped when step() runs inside a BYIELD between() callback during a multi-piece
+    // prompt read (avoiding synchronous VMM unmap/remap + ~200 MiB PCIe cache re-upload churn every 512-token piece;
+    // main.cpp calls end_read() as soon as the prompt completes).
+    for (Engine* e = this; e; e = e->next_.get()) {
+        OnCard ec(e->device_, e->split_);
+        if (e->stage_lent_ || e->stage_cut_ > 0) e->narrow_stage();
+        if (e->carry_lent_ || e->carry_cut_ > 0) e->carry_give();
+        if (e->two_scratch_ && e->prompt_scratch_) e->use_scratch(false);
+    }
     mind_card_vram(/*allow_grow=*/false);
     // Validate sequence IDs, context bounds, and aggregate multi-seq KV headroom before mutating any state.
     for (int i = 0; i < n; ++i) {
@@ -13712,7 +13798,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     }
     const size_t total_kv_more = projected_step_kv_bytes(seqs, n, guesses);
     if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true)) {
-        throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
+        end_read();
+        if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true))
+            throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
     }
     const int home = bound_;
     const auto use = [&](int s) { hold(s); };
@@ -13798,11 +13886,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
-    const bool replay = opt_.graphs && !opt_.dump && !prompt_scratch_;
+    const bool replay = opt_.graphs && can_record(guesses ? 2 : 1) && !opt_.dump && !prompt_scratch_;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
         if (made[key]) {
+            on_graph_launch();
             ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");   // null: run
             return true;
         }
@@ -13941,6 +14030,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             void*& pass = step_passes_[wkey];
             if (!pass) pass = record(whole_work);
             if (pass) {
+                on_graph_launch();
                 ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
                 if (bell_) bell_pending_ = true;
             }
@@ -13955,17 +14045,25 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     // the card its cached experts hands it first the other half's sum, the rest of its layer and the next layer up to
     // its router.  The card's layer and the CPU's experts overlap instead of taking turns.  A half's recordings are
     // its own (its rows' place in the buffers is in them).  STRATA_POLY_STEP_HALVES=0 keeps the rows together.
-    static const bool halves_on = [] {
+    const int halves_mode = [] {
         const char* v = std::getenv("STRATA_POLY_STEP_HALVES");
-        return !(v && v[0] == '0');
+        if (!v || !v[0]) return -1;   // default: R >= 4 always, R in {2, 3} adaptive timed bandit
+        if (v[0] == '0') return 0;    // off
+        if (v[0] == '4') return 4;    // R >= 4 only
+        return 1;                     // force R >= 2
     }();
     int mid = R / 2;
     while (mid < R && mid > 0 && rseq[(size_t) mid] == rseq[(size_t) mid - 1]) ++mid;
     // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence)
-    const bool halved = !defer_call && halves_on && !card && batch_heads() && !tail_by_rows() && !all_cached() &&
-                        R >= 4 && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
+    const bool can_halve = !whole && !defer_call && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
+                           !all_cached() && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
+    const bool timed_step_way = can_halve && halves_mode < 0 && R >= 2 && R < 4 && !next_;
+    const bool prev_recorded = std::exchange(recorded_, false);
+    const Clock::time_point step_way_t0 = Clock::now();
+    const bool halved = can_halve && (R >= 4 || halves_mode == 1 || (timed_step_way && step_way_pick(this, R, freeze_experts_)));
     if (halved) {
         const int first[3] = {0, mid, R};
+        bool half_picks[2] = {false, false};
         int at0 = 0;
         const auto half = [&](int k) {
             shift_rows(first[k] - at0);
@@ -13990,7 +14088,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             if (replay && L.fixed) {
                 void*& made = L.rows_heads[hkey];
                 if (!made) made = record([&] { layer_head(L, il, m); });
-                if (made) ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                if (made) {
+                    on_graph_launch();
+                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                }
             } else {
                 layer_head(L, il, m);
             }
@@ -14012,6 +14113,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 Layer& J = layers_[(size_t) j];
                 head_half(J, j, k);
                 if (!J.moe) continue;
+                const int off = first[k] * n_used_;
+                half_picks[k] = !card && like_alone && picks_like_alone(J) && route_card(j, m, d_ids_ + off, d_wts_ + off);
+                if (half_picks[k])
+                    copy2(d_ids_ + off, h_ids_ + off, m * n_used_, d_wts_ + off, h_wts_ + off, m * n_used_, st_);
                 ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
                 if (replay && shared_recorded()) replayed(J.shared, rk, [&] { moe_shared(J, j, m); });
                 else moe_shared(J, j, m);
@@ -14049,6 +14154,11 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                         }
                     };
                     const int m = half(k);
+                    struct Picks {
+                        const int32_t*& ids;
+                        ~Picks() { ids = nullptr; }
+                    } picks_off{step_ids_};
+                    step_ids_ = half_picks[k] ? (h_ids_ + first[k] * n_used_) : nullptr;
                     const bool add = moe(L, il, m, late.k >= 0 ? &other : nullptr);
                     if (failed) std::rethrow_exception(failed);
                     late = {k, il, add};
@@ -14089,7 +14199,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             } else if (replay && L.fixed) {
                 void*& made = L.rows_heads[key];
                 if (!made) made = record([&] { layer_head(L, il, R); });
-                if (made) ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                if (made) {
+                    on_graph_launch();
+                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                }
             } else {
                 layer_head(L, il, R);
             }
@@ -14225,7 +14338,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     } else {
         if (!(out_done[0] && out_done[1])) logits_rows(0, R);
         sync_st("step");
+        if (timed_step_way && !recorded_ && !freeze_experts_) step_way_took(this, R, halved, ms_since(step_way_t0));
     }
+    recorded_ = recorded_ || prev_recorded;
     if (guesses) {   // keep_step() settles the positions
         step_seqs_.assign(seqs, seqs + n);
         step_rows_.assign((size_t) n, 1);
@@ -14299,6 +14414,8 @@ void Engine::keep_step(const int* kept) {
             ck(cudaMemcpyAsync(state_, step_snap_ + (size_t) step_seqs_[i] * rec_n_, rec_n_ * sizeof(float),
                                cudaMemcpyDeviceToDevice, cs(st_)),
                "keep_step");
+        if (k < m) on_keep_truncate(pos_ + k, k, m);
+        on_after_keep(pos_ + k);
         // the output the next token pairs with
         if (draft_) copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
         pos_ += k;
@@ -14374,7 +14491,12 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
         throw std::logic_error("draft_many: guesses need --batch-mtp and a draft block");
     if (!step_seqs_.empty()) throw std::logic_error("draft_many: the rows of the step before are not kept yet");
     OnCard here(device_, split_);
-    end_read();
+    for (Engine* e = this; e; e = e->next_.get()) {
+        OnCard ec(e->device_, e->split_);
+        if (e->stage_lent_ || e->stage_cut_ > 0) e->narrow_stage();
+        if (e->carry_lent_ || e->carry_cut_ > 0) e->carry_give();
+        if (e->two_scratch_ && e->prompt_scratch_) e->use_scratch(false);
+    }
     const int home = bound_;
     const size_t dh = (size_t) draft_h_floats();
     // a sequence with no room for its token and a guess after it gets no guess

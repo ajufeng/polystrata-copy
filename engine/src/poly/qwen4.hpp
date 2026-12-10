@@ -524,8 +524,12 @@ private:
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
 
-    // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv)
-    std::unique_ptr<BasinKvPool> basinkv_;
+    // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv)
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     uint16_t* basin_stage_k_ = nullptr;
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;

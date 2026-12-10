@@ -1408,16 +1408,12 @@ q4_split_2d_kernel(const float* __restrict__ in, float* __restrict__ out_a, floa
 // ---- 5. Fused GDN Decode Kernels ----
 
 // Fused conv4+SiLU + Q/K L2 norm + alpha/beta gates directly from strided qkv_gate & beta_alpha.
-// Grid: conv_heads + 1 blocks, Block: s_dim (128) threads.
-__global__ void __launch_bounds__(128)
-q4_gdn_conv_l2_gates_kernel(const float* qkv_gate, const float* beta_alpha,
-                            const float* __restrict__ conv_w, float* past,
-                            float* qkv_out, float* alpha_out, float* beta_out,
-                            const float* __restrict__ dt, const float* __restrict__ a,
-                            int s_dim, int k_heads, int v_heads, int rows, float eps,
-                            float* snap_past, size_t stride, unsigned snaps) {
-    pdl_trigger();
-    pdl_wait();
+// Grid: (conv_heads + 1[, n_seq]) blocks, Block: s_dim (128) threads.
+__device__ __forceinline__ void q4_gdn_conv_l2_gates_body(
+        const float* qkv_gate, const float* beta_alpha, const float* __restrict__ conv_w, float* past,
+        float* qkv_out, float* alpha_out, float* beta_out, const float* __restrict__ dt, const float* __restrict__ a,
+        int s_dim, int k_heads, int v_heads, int rows, float eps,
+        float* snap_past, size_t stride, unsigned snaps) {
     const int conv_heads = 2 * k_heads + v_heads;
     const int b = blockIdx.x;
     const int d = threadIdx.x;
@@ -1477,18 +1473,47 @@ q4_gdn_conv_l2_gates_kernel(const float* qkv_gate, const float* beta_alpha,
     st[2] = s2;
 }
 
+__global__ void __launch_bounds__(128)
+q4_gdn_conv_l2_gates_kernel(const float* qkv_gate, const float* beta_alpha,
+                            const float* __restrict__ conv_w, float* past,
+                            float* qkv_out, float* alpha_out, float* beta_out,
+                            const float* __restrict__ dt, const float* __restrict__ a,
+                            int s_dim, int k_heads, int v_heads, int rows, float eps,
+                            float* snap_past, size_t stride, unsigned snaps) {
+    pdl_trigger();
+    pdl_wait();
+    q4_gdn_conv_l2_gates_body(qkv_gate, beta_alpha, conv_w, past, qkv_out, alpha_out, beta_out, dt, a,
+                              s_dim, k_heads, v_heads, rows, eps, snap_past, stride, snaps);
+}
+
+__global__ void __launch_bounds__(128)
+q4_gdn_conv_l2_gates_seqs_kernel(const float* qkv_gate, const float* beta_alpha,
+                                 const float* __restrict__ conv_w, const SeqStates seqs,
+                                 float* qkv_out, float* alpha_out, float* beta_out,
+                                 const float* __restrict__ dt, const float* __restrict__ a,
+                                 int s_dim, int k_heads, int v_heads, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    const int k = blockIdx.y;
+    const size_t row0 = (size_t) seqs.first[k];
+    const int seq_rows = seqs.rows[k];
+    const size_t conv_dim = (size_t) (2 * k_heads + v_heads) * s_dim;
+    const size_t qg_stride = conv_dim + (size_t) v_heads * s_dim;
+    q4_gdn_conv_l2_gates_body(qkv_gate + row0 * qg_stride, beta_alpha + row0 * (size_t) (2 * v_heads),
+                              conv_w, seqs.state[k], qkv_out + row0 * conv_dim,
+                              alpha_out + row0 * (size_t) v_heads, beta_out + row0 * (size_t) v_heads,
+                              dt, a, s_dim, k_heads, v_heads, seq_rows, eps,
+                              seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u);
+}
+
 // Register-resident double-buffered GDN state update (exact same state layout & math as poly gdn_state_reg_kernel).
 // 128 threads/block (4 warps/block -> 1024 blocks for v_heads=32, s_dim=128): 99.8% wave efficiency on 114-SM 4090 D
 // and 99.6% on 170-SM 5090 (eliminating the 128-block wave-tail penalty).  Streaming stores (__stcs) for snapshots keep
 // write-only snapshot traffic (up to 441 MB/step at window=8) from evicting hot weights out of L2 cache.
 template <int PER>
-__global__ void __launch_bounds__(128)
-q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
-                        const float* share, float* s, float* out,
-                        int dim, int n_head, int k_heads, int rows,
-                        float* snap, size_t stride, unsigned snaps) {
-    pdl_trigger();
-    pdl_wait();
+__device__ __forceinline__ void q4_gdn_state_reg_body(
+        const float* qkv, const float* decay, const float* share, float* s, float* out,
+        int dim, int n_head, int k_heads, int rows, float* snap, size_t stride, unsigned snaps) {
     const int per_head = dim / int(blockDim.x / WARP);
     const int h = blockIdx.x / per_head, hk = h % k_heads;
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
@@ -1549,6 +1574,33 @@ q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
     }
 #pragma unroll
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
+}
+
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
+                        const float* share, float* s, float* out,
+                        int dim, int n_head, int k_heads, int rows,
+                        float* snap, size_t stride, unsigned snaps) {
+    pdl_trigger();
+    pdl_wait();
+    q4_gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps);
+}
+
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_state_reg_seqs_kernel(const float* qkv, const float* decay,
+                             const float* share, const SeqStates seqs, float* out,
+                             int dim, int n_head, int k_heads) {
+    pdl_trigger();
+    pdl_wait();
+    const int k = blockIdx.y;
+    const size_t row0 = (size_t) seqs.first[k];
+    const size_t row_n = (2 * (size_t) k_heads + n_head) * dim;
+    const size_t d_inner = (size_t) dim * n_head;
+    q4_gdn_state_reg_body<PER>(qkv + row0 * row_n, decay + row0 * (size_t) n_head, share + row0 * (size_t) n_head,
+                               seqs.state[k], out + row0 * d_inner, dim, n_head, k_heads, seqs.rows[k],
+                               seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u);
 }
 
 // Fused per-head RMSNorm + strided sigmoid(z) gate + optional Q8_1 quantization directly into out_xq for B.wo.
@@ -3148,6 +3200,42 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
     else
         launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
                    out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
+    launched("q4_gdn_out_sigmoid_quant");
+}
+
+void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                              const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
+                              const float* dt, const float* a, const SeqStates& seqs_gdn, const float* o_norm,
+                              float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                              float eps, void* stream) {
+    if (rows <= 0) return;
+    if (s_dim != 128)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires s_dim == 128");
+    if (seqs_conv.n < 1 || seqs_conv.n > SeqStates::kMax || seqs_gdn.n != seqs_conv.n)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs: 1 to 32 sequences");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+
+    launch_pdl(q4_gdn_conv_l2_gates_seqs_kernel, dim3((unsigned) (conv_heads + 1), (unsigned) seqs_conv.n),
+               dim3((unsigned) s_dim), 0, cs(stream),
+               qkv_gate, beta_alpha, conv_w, seqs_conv, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
+               s_dim, k_heads, v_heads, eps);
+    launched("q4_gdn_conv_l2_gates_seqs");
+
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int threads = columns * WARP;
+    launch_pdl(q4_gdn_state_reg_seqs_kernel<4>, dim3((unsigned) blocks, (unsigned) seqs_gdn.n),
+               dim3((unsigned) threads), 0, cs(stream),
+               qkv_tmp, alpha_tmp, beta_tmp, seqs_gdn, out, s_dim, v_heads, k_heads);
+    launched("q4_gdn_state_reg_seqs");
+
+    if (out_xq)
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<true>, dim3((unsigned) (rows * v_heads)), dim3((unsigned) s_dim),
+                   0, cs(stream), out, qkv_gate, o_norm, (QB*) out_xq, s_dim, v_heads, conv_dim, eps);
+    else
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3((unsigned) (rows * v_heads)), dim3((unsigned) s_dim),
+                   0, cs(stream), out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
     launched("q4_gdn_out_sigmoid_quant");
 }
 

@@ -220,6 +220,12 @@ void BasinKvPool::export_rows_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t
 void BasinKvPool::import_rows_f16(int32_t, const uint16_t*, const uint16_t*, int32_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::pad_zeros_to(int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::copy_from(const BasinKvPool&, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::score_layer_f32(int32_t, const float*, float*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }

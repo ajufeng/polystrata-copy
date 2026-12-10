@@ -57,6 +57,7 @@ protected:
     int streams() const override { return 1; }
     void reset_call() override;
     void on_reset() override;
+    void on_copy_seq(int from, int to) override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     bool can_record(int n) const override;
     void on_before_capture() override;
@@ -368,9 +369,13 @@ private:
     DeferScope defer_scope_ = DeferScope::kSamePass;
     bool defer_inject_fo_ = false;
     float* defer_target(int cur_il, int cur_pass) const;
-    // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv) for global full-attention slots
+    // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv) for global full-attention slots
     bool basinkv_on() const noexcept { return opt_.basinkv; }
-    std::unique_ptr<BasinKvPool> basinkv_;
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     std::vector<int32_t> basin_layer_of_;   ///< slots_ index -> BasinKvPool layer index (-1 for SWA slots)
     uint16_t* basin_stage_k_ = nullptr;     ///< fixed-size F16 NHD chunk stage for BasinKV long prefill
     uint16_t* basin_stage_v_ = nullptr;

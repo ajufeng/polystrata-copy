@@ -263,6 +263,15 @@ public:
     void import_rows_f16(int32_t layer, const uint16_t* src_k_host, const uint16_t* src_v_host,
                          int32_t first, int32_t count, void* main_stream = nullptr);
 
+    /// Zero-pad `layer` from its current `seq_len` up to `target_seq_len` (no-op if `seq_len >= target_seq_len`).
+    /// Used when batched `Engine::step()` advances main attention layers without running an embedded MTP draft layer,
+    /// matching native flat KV caches where unwritten draft-layer rows in `[old_seq_len, target_seq_len)` are zeros.
+    void pad_zeros_to(int32_t layer, int32_t target_seq_len, void* main_stream = nullptr);
+
+    /// Clone all managed layers' hot slabs, GPU block indices, page tables, scalars, and flushed
+    /// pinned-host KV blocks from `src` into this pool (for multi-sequence `Engine::copy_seq()`).
+    void copy_from(const BasinKvPool& src, void* main_stream = nullptr);
+
     // ---- Test & diagnostic helpers ----
     void score_layer_f32(int32_t layer, const float* q_f32, float* scores_out_dev, void* stream = nullptr);
     void run_select_from_scores(int32_t layer, const float* scores_dev,

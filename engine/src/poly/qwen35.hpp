@@ -59,6 +59,7 @@ protected:
     int block_mask() const override { return mask_; }
     void route_block(int il, float* scores, int n) override;
     void on_reset() override;
+    void on_copy_seq(int from, int to) override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -195,8 +196,12 @@ private:
     block_q4_0* q4_stage_k_ = nullptr;   ///< q4_0 rows written in one step, then dequantized into the ring
     block_q4_0* q4_stage_v_ = nullptr;
     int q4_stage_srows_ = 0;     ///< the rows those staging buffers hold
-    // --basinkv: sparse KV offload & lookahead prefetch pool + shared FP16 staging buffer for exact prefill
-    std::unique_ptr<BasinKvPool> basinkv_;
+    // --basinkv: per-sequence sparse KV offload & lookahead prefetch pools + shared FP16 staging buffer for exact prefill
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     uint16_t* basin_stage_k_ = nullptr;
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;
