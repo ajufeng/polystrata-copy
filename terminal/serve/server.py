@@ -11941,13 +11941,10 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         pw_cap = _configured_pool_workers(cfg)
         if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
             vcfg["threads"] = pw_cap
-        if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg):
-            # the turns around the encoder ask for a reserve of 0: the whole cache for the Strata project's engine,
-            # strata-poly's smallest reserve (256 MiB, under the one it started with)
-            print('[strata] the vision section\'s "elastic" does not start a GPU encoder on demand with strata-poly: '
-                  "the encoder starts with the model (an encoder on the CPU starts with the first picture)", flush=True)
-            vcfg["elastic"] = False
-        elif vcfg.get("elastic") is True and layer_split_of(cfg):
+        # strata-poly: an elastic GPU encoder works as with the Strata project's engine.  Its image turns ask the
+        # VRAM command for the startup reserve plus elastic_mib and give it back with a bare VRAM (Service._vision_up,
+        # _engine_reserve, _poly_startup_reserve), so the reserve of 0 that once kept it off is not asked any more.
+        if vcfg.get("elastic") is True and layer_split_of(cfg):
             # the engine turns --vram-elastic off on a layer split (a cache per GPU): the encoder still starts
             # with the first picture and stops when idle, but its VRAM has to be free already
             print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
