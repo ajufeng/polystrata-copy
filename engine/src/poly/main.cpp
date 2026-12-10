@@ -156,6 +156,9 @@ void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const str
     const int64_t htod_b = std::max<int64_t>(0, cur.htod_bytes - prev.htod_bytes);
     const int64_t htod_n = std::max<int64_t>(0, cur.htod_count - prev.htod_count);
     const double cpu_ms = std::max(0.0, cur.cpu_ms - prev.cpu_ms);
+    char warm[64] = {};
+    if (cur.warm_pin_swaps != prev.warm_pin_swaps)
+        std::snprintf(warm, sizeof(warm), ",\"warm_pin_swaps\":%lld", (long long) (cur.warm_pin_swaps - prev.warm_pin_swaps));
     const double rw_ms = std::max(0.0, cur.route_wait_ms - prev.route_wait_ms);
     const double sw_ms = std::max(0.0, cur.stage_wait_ms - prev.stage_wait_ms);
     std::printf(
@@ -163,10 +166,10 @@ void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const str
         "\"gpu_experts\":%lld,\"cpu_experts\":%lld,\"tmac_cpu_experts\":%lld,"
         "\"batch_cached\":%lld,\"batch_staged\":%lld,\"swapped_experts\":%lld,"
         "\"ahead_sent\":%lld,\"ahead_used\":%lld,\"htod_bytes\":%lld,\"htod_count\":%lld,"
-        "\"cpu_ms\":%.2f,\"route_wait_ms\":%.2f,\"stage_wait_ms\":%.2f%s%s}\n",
+        "\"cpu_ms\":%.2f,\"route_wait_ms\":%.2f,\"stage_wait_ms\":%.2f%s%s%s}\n",
         kind, (long long) ts_ms, dur_ms, (long long) gpu_exp, (long long) cpu_exp, (long long) tmac_exp,
         (long long) b_cached, (long long) b_staged, (long long) swapped, (long long) a_sent, (long long) a_used,
-        (long long) htod_b, (long long) htod_n, cpu_ms, rw_ms, sw_ms,
+        (long long) htod_b, (long long) htod_n, cpu_ms, rw_ms, sw_ms, warm,
         (extra_fields && *extra_fields) ? "," : "", extra_fields ? extra_fields : "");
 }
 

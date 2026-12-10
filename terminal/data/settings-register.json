@@ -38173,6 +38173,96 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_WARM_PIN_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5409,
+     "backend": "cuda",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/qwen4.md:195"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Windows CUDA Qwen4 batch decode only. Reserve up to 65536 MiB of the mapped expert RAM budget left after the cold pool for direct uploads from packed, pinned experts. Default 0 disables the reservation.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WARM_SWAP_HALF",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5407,
+     "backend": "cuda",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/qwen4.md:191"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1–4096. Default 128.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WARM_SWAP_TRADES",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5408,
+     "backend": "cuda",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/qwen4.md:192"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POOL_CORES",
    "backends": [
     "cuda-hip",

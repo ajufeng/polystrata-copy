@@ -319,6 +319,7 @@ struct Stats {
     int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
     int64_t deferred_experts = 0;  ///< CPU-missed experts deferred to the next MoE step by Options::defer_rank
     int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
+    int64_t warm_pin_swaps = 0;   ///< promotions uploaded directly from the bounded pinned subset
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
     int64_t htod_bytes = 0;        ///< expert weight bytes transferred host-to-device (staging, ahead, swaps)
     int64_t htod_count = 0;        ///< number of expert HtoD transfer batches/uploads
@@ -1975,6 +1976,13 @@ protected:
     void* swap_st_ = nullptr;        ///< the stream of their uploads
     std::atomic<int64_t> swap_htod_bytes_{0};
     std::atomic<int64_t> swap_htod_count_{0};
+    // A fixed, packed host subset. Entries are immutable until the follower has joined.
+    std::vector<const uint8_t*> warm_pin_;
+    size_t warm_pin_bytes_ = 0;
+    std::atomic<int64_t> warm_pin_swaps_{0};
+    int warm_half_ = 0, warm_trades_ = 0;   ///< zero keeps the model defaults
+    void init_warm_swaps();
+    friend struct WarmPinTestAccess;
     std::thread follower_;
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())

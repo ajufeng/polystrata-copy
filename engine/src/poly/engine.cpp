@@ -5322,7 +5322,9 @@ void Engine::follow_loop() {
         const int32_t from = s->from;
         const bool mapped = s->mapped;
         const int64_t takes = s->takes;
-        const uint8_t* const mirrored = s->mirror;
+        const uint8_t* const warm = warm_pin_.empty() ? nullptr : warm_pin_[(size_t) s->il * n_expert_ + s->e];
+        const bool from_warm = !s->mirror && warm;
+        const uint8_t* const mirrored = from_warm ? warm : s->mirror;
         uint8_t* const spare = s->spare;
         const bool wait_freed = std::exchange(s->wait_freed, false);
         lk.unlock();
@@ -5339,6 +5341,7 @@ void Engine::follow_loop() {
             if (err == cudaSuccess) {
                 swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
                 swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+                if (from_warm) warm_pin_swaps_.fetch_add(1, std::memory_order_relaxed);
             }
         } else if (err == cudaSuccess && (err = cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[b])) == cudaSuccess) {
             // h's last upload has left it
@@ -5389,7 +5392,73 @@ void Engine::follow_loop() {
     }
 }
 
-int Engine::swap_half() const { return kSwapHalf; }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+// Copy only experts outside the initial VRAM placement. Unlike the full mirror, each entry keeps its
+// host address after promotion. The follower can therefore read it without a second ownership protocol.
+void Engine::init_warm_swaps() {
+    const auto env_int = [](const char* name, int low, int high) {
+        const char* v = std::getenv(name);
+        if (!v || !*v) return 0;
+        char* end;
+        long n = std::strtol(v, &end, 10);
+        if (*end || n < low || n > high) throw std::invalid_argument(std::string("invalid ") + name);
+        return (int) n;
+    };
+    warm_half_ = env_int("STRATA_POLY_WARM_SWAP_HALF", 1, 4096);
+    warm_trades_ = env_int("STRATA_POLY_WARM_SWAP_TRADES", 1, kSwapTrades);
+    const int mib = env_int("STRATA_POLY_WARM_PIN_MIB", 0, 65536);
+    if (!mib || !opt_.expert_swaps || opt_.ram_experts_mib <= 0 || pool_uncached_ || bounded_pinned_ ||
+        split_ || ecard_ || !slot_max_ || all_cached()) return;
+    // The cold pool is allocated first. Only the remaining mapped-expert budget is available for packed copies.
+    const size_t room = size_t(opt_.ram_experts_mib) << 20;
+    const size_t asked = std::min(size_t(mib) << 20, room - std::min(room, pool_bytes_));
+    const auto budget = compute_pinned_ram_budget(asked, ram_available(), cached_file_bytes(), true);
+    if (!budget.avail_known || !budget.budget_bytes) return;
+    std::vector<ColdExpertCand> candidates;
+    for (int il = 0; il < (int) layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const size_t bytes = (L.gu2() + L.d_bytes + 63) & ~size_t(63);
+        for (int e = 0; e < n_expert_; ++e) {
+            if (L.slot[e]) continue;
+            const size_t i = (size_t) il * n_expert_ + e;
+            candidates.push_back({il, e, bytes, 0, 0.f, use_[i] + (prior_.empty() ? 0 : prior_[i])});
+        }
+    }
+    sort_cold_experts_by_hotness(candidates);
+    size_t count = 0, bytes = 0;
+    for (const auto& c : candidates) {
+        if (c.raw_bytes > budget.budget_bytes - bytes) break;
+        bytes += c.raw_bytes;
+        ++count;
+    }
+    if (!count) return;
+    std::vector<const uint8_t*> table(layers_.size() * n_expert_, nullptr);
+    host_allocs_.reserve(host_allocs_.size() + 1);
+    uint8_t* dst = nullptr;
+    if (auto err = cudaMallocHost((void**) &dst, bytes); err != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata-poly: warm pinned promotions disabled: %s\n", cudaGetErrorString(err));
+        return;
+    }
+    host_allocs_.push_back(dst);
+    for (size_t j = 0; j < count; ++j) {
+        const auto& c = candidates[j];
+        const Layer& L = layers_[c.layer];
+        const size_t e = (size_t) c.expert;
+        std::memcpy(dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+        std::memcpy(dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+        std::memcpy(dst + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+        table[(size_t) c.layer * n_expert_ + e] = dst;
+        dst += c.raw_bytes;
+    }
+    warm_pin_ = std::move(table);
+    warm_pin_bytes_ = bytes;
+    std::fprintf(stderr, "strata-poly: warm experts: %zu pinned (%zu bytes charged to mapped hot budget)\n", count, bytes);
+}
+#endif
+
+int Engine::swap_half() const { return warm_half_ > 0 ? warm_half_ : kSwapHalf; }
 
 // The cache follows what is written.  Called at the start of an eval, where nothing queued reads the cache, with
 // the number of tokens the eval writes (0 for a prompt batch).  The experts whose upload has arrived get their
@@ -5542,8 +5611,9 @@ void Engine::follow(int written) {
     const int actual_free = n_free;
     // Trades take a mirror spare each for the expert that goes out (build_mirror() keeps about kSwapTrades): more
     // uploads at a time (Inkling 2's default_swaps()) only fill a read's empty slots sooner, trades stay as many.
-    n_free = std::min(n_free, kSwapTrades);
+    n_free = std::min(n_free, warm_trades_ > 0 ? warm_trades_ : kSwapTrades);
     if (opt_.swap_adaptive && n_free > 0) {
+        // The host-RAM limit also counts uploads already in flight.
         const Clock::time_point now = Clock::now();
         if (!swap_avail_valid_ || (now - swap_avail_at_) >= std::chrono::milliseconds(250)) {
             swap_avail_cached_ = strata::core::available_host_bytes();
@@ -6489,7 +6559,7 @@ void Engine::load(const Options& o) {
     } else if (opt_.lock_experts) {
         lut_budget_bytes = compute_unbounded_lock_cap(ram_available(), cached_file_bytes(), kIsWindows);
     }
-    const std::vector<uint8_t> keep =
+    std::vector<uint8_t> keep =
         bounded_pinned_ ? std::vector<uint8_t>(layers_.size() * (size_t) n_expert_, 0) : ram_keep();
     if (opt_.ram_experts_mib >= 0) {
         kept_ = keep;
@@ -6499,12 +6569,6 @@ void Engine::load(const Options& o) {
             for (size_t i = 0; i < v.size(); ++i)
                 if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
         }
-    }
-    for (size_t il = 0; il < layers_.size(); ++il) {
-        const Layer& L = layers_[il];
-        if (!L.moe) continue;
-        const uint8_t* k = keep.data() + il * (size_t) n_expert_;
-        expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e] && k[e]; }, to(cpu));
     }
     if (!workers_) {   // a later card's engine has the first one's
         workers_ = std::make_shared<Workers>(threads);
@@ -6562,6 +6626,22 @@ void Engine::load(const Options& o) {
         }
     }
     build_mirror();
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+    // Reserve the checkpoint and the follower's required upload buffers before any optional pinned bytes.
+    if (const auto* arch = gg_->get("general.architecture"); arch && arch->s == "qwen4exp" && opt_.batch > 0) {
+        init_warm_swaps();
+        if (!warm_pin_.empty()) {
+            keep = ram_keep();
+            kept_ = keep;
+        }
+    }
+#endif
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const uint8_t* k = keep.data() + il * (size_t) n_expert_;
+        expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e] && k[e]; }, to(cpu));
+    }
     std::vector<std::pair<int, int>> outside;
     if (opt_.lock_experts && !bounded_pinned_ && mirror_of_.empty()) {   // the mirror's pages are pinned already
         locked_.assign(layers_.size() * (size_t) n_expert_, 0);
@@ -7858,6 +7938,7 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy) co
 
 const Stats& Engine::stats() const {
     all_stats_ = stats_;   // the tokens are counted once
+    all_stats_.warm_pin_swaps = warm_pin_swaps_.load(std::memory_order_relaxed);
     all_stats_.htod_bytes += swap_htod_bytes_.load(std::memory_order_relaxed);
     all_stats_.htod_count += swap_htod_count_.load(std::memory_order_relaxed);
     for (const Engine* e = next_.get(); e; e = e->next_.get()) {
@@ -8319,7 +8400,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
         if (!layers_[il].moe) continue;
         for (size_t e = 0; e < ne; ++e) {
             const size_t i = il * ne + e;
-            if (layers_[il].slot[e]) continue;
+            if (layers_[il].slot[e] || (!warm_pin_.empty() && warm_pin_[i])) continue;
             cands.push_back({lately ? (*lately)[i] : recent_.empty() ? 0.f : recent_[i],
                              (prior_.empty() ? 0 : prior_[i]) + use_[i], i});
         }
@@ -8329,6 +8410,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     });
     size_t room = (size_t) opt_.ram_experts_mib << 20;
     room -= std::min(room, pool_bytes_);
+    room -= std::min(room, warm_pin_bytes_);
     for (const Cand& c : cands) {
         size_t bytes = 0;
         expert_bytes(layers_[c.i / ne], 0, 1, [&](const uint8_t*, size_t n) { bytes += n; });

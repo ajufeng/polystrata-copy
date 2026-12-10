@@ -35,6 +35,37 @@
 #include <string>
 #include <vector>
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+namespace strata::poly {
+struct WarmPinTestAccess {
+    static bool packed(Engine& engine, int expected) {
+        // The fixed expert cap gives the fixture a deterministic partial placement and disables its follower.
+        // Exercise the production packing and RAM selection for that placement without moving any live slots.
+        if (!engine.warm_pin_.empty() || engine.opt_.expert_swaps != 0) return false;
+        engine.opt_.expert_swaps = 1;
+        engine.init_warm_swaps();
+        engine.opt_.expert_swaps = 0;
+        const auto keep = engine.ram_keep();
+        size_t count = 0, bytes = 0;
+        for (size_t i = 0; i < engine.warm_pin_.size(); ++i) {
+            const uint8_t* p = engine.warm_pin_[i];
+            if (!p) continue;
+            const Layer& L = engine.layers_[i / engine.n_expert_];
+            const size_t e = i % engine.n_expert_;
+            if (L.slot[e] || keep[i] ||
+                std::memcmp(p, L.exp_gate + e * L.gu_stride, L.gu_bytes) ||
+                std::memcmp(p + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes) ||
+                std::memcmp(p + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes)) return false;
+            ++count;
+            bytes += (L.gu2() + L.d_bytes + 63) & ~size_t(63);
+        }
+        return count == size_t(expected) && bytes == engine.warm_pin_bytes_ &&
+               (!bytes || bytes + engine.pool_bytes_ <= (size_t(engine.opt_.ram_experts_mib) << 20));
+    }
+};
+}
+#endif
+
 namespace {
 
 using namespace strata::poly;
@@ -1642,6 +1673,25 @@ int main() {
     {
         const fs::path qwen4_path = tmp.path / "qwen4.gguf";
         write_synthetic_qwen4_nvfp4(qwen4_path);
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+        {
+            ScopedEnv cap("STRATA_GPU_EXPERTS", "1"), pin("STRATA_POLY_WARM_PIN_MIB", "1");
+            Options o;
+            o.model = qwen4_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.batch = 2;
+            o.threads = 2;
+            for (int mib : {0, 16}) {
+                o.ram_experts_mib = mib;
+                auto eng = Engine::open(o);
+                expect(WarmPinTestAccess::packed(*eng, mib ? 7 : 0),
+                       mib ? "warm promotions: all packed gate/up/down bytes match the mapped source"
+                           : "warm promotions: a zero host budget disables the pinned subset");
+            }
+        }
+#endif
 
         // Fail-fast: non-Qwen4 models must reject --kv nvfp4 clearly.
         for (const auto& [label, path] : std::vector<std::pair<const char*, fs::path>>{

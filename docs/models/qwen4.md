@@ -184,6 +184,21 @@ sigmoid-gated GDN recurrence, embedded MTP, 64-K tiled `simdgroup_matrix` MMA fo
 native DFlash2 drafter (graph-captured with zero-copy target LM-head reuse). See
 [docs/BACKENDS.md](../BACKENDS.md) and [docs/MAC.md](../MAC.md) for `strata-poly` details.
 
+### Expert promotions on Windows CUDA
+
+With batch decoding, `--expert-swaps N` caps the number of experts being uploaded into the VRAM cache at once.
+An explicit cap skips the startup transfer-speed probe. Two optional environment settings control how the cache
+follows recent token choices. `STRATA_POLY_WARM_SWAP_HALF` sets the half-life in written tokens (1–4096,
+default 128). `STRATA_POLY_WARM_SWAP_TRADES` caps new trades per step (1–64, default 64). The number of
+free upload slots also limits new trades. With `--swap-adaptive`, available host RAM can lower the limit further.
+
+For a single GPU using a mapped RAM budget, `STRATA_POLY_WARM_PIN_MIB` sets aside part of
+`--ram-experts-mib` for packed copies of the highest-ranked experts outside VRAM (0–65536 MiB, default 0).
+This needs expert swaps enabled and a partial VRAM cache.
+A promotion can upload those bytes directly. Startup reports the bytes reserved, and decode traces count
+these promotions in `warm_pin_swaps`. The engine reserves required CUDA host buffers first and limits
+packed copies to the RAM budget left after the cold pool.
+
 ## Measured speeds
 
 All numbers below were measured directly on `strata-poly` with greedy decoding unless noted otherwise:
