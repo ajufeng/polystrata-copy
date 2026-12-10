@@ -34,6 +34,8 @@ struct Fake {
     static constexpr int64_t ctx = 1 << 16;
     uint64_t h = 1;
     int64_t at = 0, read = 0;
+    mutable int64_t save_rows_calls = 0;
+    int64_t load_rows_calls = 0;
     size_t state = 8;   // bytes a checkpoint takes; the hash is the first 8
     std::vector<uint64_t> a = std::vector<uint64_t>(ctx), b = std::vector<uint64_t>(ctx);
 
@@ -49,10 +51,12 @@ struct Fake {
     void load_state(const uint8_t* src, int64_t pos) { std::memcpy(&h, src, 8), at = pos; }
     size_t row_bytes() const { return 16; }
     void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+        ++save_rows_calls;
         std::memcpy(dst, &a[(size_t) first], (size_t) n * 8);
         std::memcpy(dst + n * 8, &b[(size_t) first], (size_t) n * 8);
     }
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        ++load_rows_calls;
         std::memcpy(&a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
         std::memcpy(&b[(size_t) first], src + count * 8 + (first - from) * 8, (size_t) n * 8);
     }
@@ -80,9 +84,11 @@ struct Chat {
 
     // A request as the server makes it: the prompt, where its last turn begins, then `reply` generated tokens.
     // Returns where the prompt was taken up, and leaves the tokens the engine then holds in `ids`.
-    int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1) {
+    int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1, int64_t prefix = -1,
+                bool auto_capture = false) {
         const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
         kept.turn_at(turn);
+        if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
         check(from >= 0 && from < n && e.at == from, "a prompt is taken up before its last token");
         for (int64_t i = from; i < n;) {
             const bool last = i == n - 1;
@@ -97,7 +103,7 @@ struct Chat {
                 e.h ^= 0x5EEDull;
                 const int64_t back = kept.rewind();
                 check(back <= i && e.at == back && e.holds(kept.seq()), "a read given up leaves the last checkpoint");
-                return ask(ids, reply, turn);
+                return ask(ids, reply, turn, prefix, auto_capture);
             }
             if (far > 0 && !last) {
                 kept.inside(i, m, due);
@@ -122,6 +128,7 @@ struct Chat {
             ids.push_back(t);
         }
         check(e.holds(ids) && kept.seq() == ids, "the engine holds the prompt and the reply");
+        if (auto_capture && prefix > 0 && prefix < n) (void) kept.pin_auto_prefix(prefix);
         kept.release();   // between requests, as the server does: what comes back is read from the file cache
         return from;
     }
@@ -942,6 +949,298 @@ void best_reach_cases() {
     }
 }
 
+void auto_shared_prefix() {
+    // 0. Strict byte-identical default: when auto_prefix_mib == 0, prefix_at() is a complete no-op
+    //    (takes no checkpoint, does not split reads, and pin_auto_prefix() rejects).
+    {
+        CacheOptions off = options(0, 0);
+        check(off.auto_prefix_mib == 0, "auto_prefix_mib defaults to 0");
+        Chat c(off);
+        const std::vector<int32_t> sys = text(299, 512);
+        std::vector<int32_t> p1 = sys + text(300, 120);
+        c.kept.resume(p1);
+        c.kept.prefix_at(512);
+        check(c.kept.until_checkpoint(0, 1000) == 1000, "prefix_at() is a no-op when auto_prefix_mib == 0");
+        c.ask(p1, 1, -1, 512, true);
+        check(c.kept.auto_prefix_count() == 0 && c.kept.auto_prefix_bytes() == 0,
+              "nothing auto-pinned when auto_prefix_mib == 0");
+        std::vector<int32_t> p2 = sys + text(298, 80);
+        check(c.kept.max_reach(p2) == 0, "no checkpoint was taken at 512 when auto_prefix_mib == 0");
+    }
+
+    // 1. Capture, idempotent re-capture, cross-request reuse after unrelated prompt wipes cur_,
+    //    and zero-copy reuse when cur_ still shares rows.
+    for (const int64_t f : {int64_t(0), int64_t(6000), int64_t(700)}) {
+        far = f;
+        CacheOptions o = options(0, 0);   // NO parked conversation cache at all!
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+
+        const std::vector<int32_t> sys = text(301, 512);
+        std::vector<int32_t> a = sys + text(302, 120);
+        check(c.ask(a, 1, 550, 512, true) == 0, "first shared-prefix prompt reads from 0");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 512 &&
+                  c.kept.auto_prefix_bytes() > 0,
+              "auto_prefix captured 512 tokens");
+        check(c.kept.pinned_count() == 0 && c.kept.pinned_tokens() == 0 && c.kept.pinned_bytes() == 0,
+              "auto_prefix is completely separate from explicit pinned_");
+
+        // Idempotent re-capture: zero extra save_rows calls, count stays 1
+        const int64_t saves_before = c.e.save_rows_calls;
+        check(c.kept.pin_auto_prefix(512) == Restored::ok, "idempotent pin_auto_prefix returns ok");
+        check(c.e.save_rows_calls == saves_before && c.kept.auto_prefix_count() == 1,
+              "idempotent pin_auto_prefix performs zero GPU row saves and adds no duplicate");
+
+        // Unrelated short prompt wipes cur_ completely
+        std::vector<int32_t> noise = text(303, 90);
+        check(c.ask(noise, 1) == 0, "unrelated prompt wipes cur_");
+
+        // Next request sharing `sys` resumes at 512 from auto_prefixes_ even with park_mib == 0
+        std::vector<int32_t> b = sys + text(304, 80);
+        check(c.kept.max_reach(b) == 512, "max_reach finds auto_prefixes_ match");
+        const int64_t read_before = c.e.read;
+        check(c.ask(b, 1, 550, 512, true) == 512, "second prompt resumes at 512 from auto_prefixes_");
+        check(c.e.read - read_before == 80 + 1, "only suffix and reply are read");
+        check(c.kept.auto_prefix_count() == 1, "re-capturing same prefix keeps count at 1");
+
+        // Zero-copy reuse when cur_ shares blobs with auto_prefixes_ even if cur_ dropped the checkpoint at 512
+        {
+            CacheOptions o1 = options(0, 0);
+            o1.checkpoints = 3;
+            o1.every = 300;
+            o1.auto_prefix_mib = 16;
+            o1.auto_prefix_slots = 4;
+            o1.auto_prefix_min = 256;
+            Chat zc(o1);
+            std::vector<int32_t> z1 = sys + text(305, 500);
+            check(zc.ask(z1, 1, -1, 512, true) == 0, "zero-copy setup captures 512");
+            check(zc.kept.auto_prefix_count() == 1, "zero-copy setup stored 512 in auto_prefixes_");
+            std::vector<int32_t> z2 = z1 + text(306, 1200);
+            check(zc.ask(z2, 1, -1, -1, false) == (int64_t) z1.size(), "continuation keeps shared blob [0..512)");
+            const int64_t loads_before = zc.e.load_rows_calls;
+            std::vector<int32_t> z3 = sys + text(307, 60);
+            check(zc.ask(z3, 1, -1, 512, true) == 512, "auto_prefix hit when cur_ dropped checkpoint at 512");
+            check(zc.e.load_rows_calls == loads_before, "zero-copy reuse performs zero load_rows copies");
+        }
+
+        // Long prompt (> checkpoints * every): drop_of protects active prefix_ so pin_auto_prefix succeeds
+        {
+            CacheOptions ol = options(0, 0);
+            ol.checkpoints = 4;
+            ol.every = 500;
+            ol.auto_prefix_mib = 16;
+            ol.auto_prefix_slots = 4;
+            ol.auto_prefix_min = 256;
+            Chat lc(ol);
+            std::vector<int32_t> big = sys + text(308, 4000);
+            check(lc.ask(big, 1, 4400, 512, true) == 0, "long prompt with prefix_at=512");
+            check(lc.kept.auto_prefix_count() == 1 && lc.kept.auto_prefix_tokens() == 512,
+                  "prefix_at checkpoint protected through long prompt");
+            std::vector<int32_t> noise2 = text(309, 60);
+            lc.ask(noise2, 1);
+            std::vector<int32_t> follow = sys + text(310, 40);
+            check(lc.ask(follow, 1) == 512, "protected prefix resumes cleanly after wipe");
+        }
+
+        // prefix_at == turn_at and prefix_at % every == 0 deduplication
+        {
+            CacheOptions od = options(0, 0);
+            od.every = 512;
+            od.auto_prefix_mib = 16;
+            od.auto_prefix_slots = 4;
+            od.auto_prefix_min = 256;
+            Chat dc(od);
+            std::vector<int32_t> p = sys + text(311, 100);
+            check(dc.ask(p, 1, 512, 512, true) == 0, "prefix_at == turn_at == every deduplicates cleanly");
+            check(dc.kept.auto_prefix_count() == 1 && dc.kept.auto_prefix_tokens() == 512,
+                  "deduplicated checkpoint captures cleanly");
+        }
+    }
+    far = 0;
+
+    // 2. auto_prefix_admit gate: rejection must neither allocate/save rows nor evict/mutate existing auto_prefixes_.
+    {
+        bool allow_admit = true;
+        size_t last_need = 0;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 1;
+        o.auto_prefix_slots = 1;
+        o.auto_prefix_min = 256;
+        o.auto_prefix_admit = [&](size_t need) {
+            last_need = need;
+            return allow_admit;
+        };
+        Chat c(o);
+        const std::vector<int32_t> s1 = text(350, 300), s2 = text(351, 300);
+        std::vector<int32_t> p1 = s1 + text(352, 20);
+        c.ask(p1, 1, -1, 300, true);
+        check(c.kept.auto_prefix_count() == 1 && last_need == 300 * 16,
+              "auto_prefix_admit called with tail_bytes and admitted first prefix");
+
+        // Now deny admission: even though auto_prefix_slots == 1, existing s1 must NOT be evicted and save_rows not called!
+        allow_admit = false;
+        const int64_t saves_before = c.e.save_rows_calls;
+        std::vector<int32_t> p2 = s2 + text(353, 20);
+        c.ask(p2, 1, -1, 300, false);
+        check(c.kept.pin_auto_prefix(300) == Restored::memory, "denied auto_prefix_admit returns Restored::memory");
+        check(c.e.save_rows_calls == saves_before, "denied auto_prefix_admit does zero row saves");
+        check(c.kept.auto_prefix_count() == 1, "denied auto_prefix_admit leaves existing auto_prefixes_ count intact");
+        std::vector<int32_t> wipe_admit = text(356, 40);
+        c.ask(wipe_admit, 1);   // wipe cur_ so max_reach inspects auto_prefixes_ only
+        std::vector<int32_t> q1 = s1 + text(354, 10), q2 = s2 + text(355, 10);
+        check(c.kept.max_reach(q1) == 300 && c.kept.max_reach(q2) == 0,
+              "denied auto_prefix_admit neither evicted s1 nor captured s2");
+
+        // Re-enable admission: s2 is now admitted and evicts LRU s1
+        allow_admit = true;
+        std::vector<int32_t> p2b = s2 + text(357, 20);
+        c.ask(p2b, 1, -1, 300, false);
+        check(c.kept.pin_auto_prefix(300) == Restored::ok, "re-enabled auto_prefix_admit captures s2");
+        c.ask(wipe_admit, 1);
+        check(c.kept.max_reach(q1) == 0 && c.kept.max_reach(q2) == 300, "s2 replaced s1 once admitted");
+    }
+
+    // 3. LRU eviction by auto_prefix_slots and auto_prefix_mib NEVER evicts explicit pinned_ entries
+    {
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 2;
+        o.auto_prefix_slots = 2;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+        c.e.state = 600 << 10;
+
+        const std::vector<int32_t> exp_sys = text(400, 300);
+        std::vector<int32_t> exp_p = exp_sys;
+        c.ask(exp_p, 0);
+        check(c.kept.pin_current("explicit", true) == Restored::ok, "explicit pin created");
+
+        const std::vector<int32_t> s1 = text(401, 300), s2 = text(402, 300), s3 = text(403, 300);
+        std::vector<int32_t> p1 = s1 + text(411, 20);
+        std::vector<int32_t> p2 = s2 + text(412, 20);
+        std::vector<int32_t> p3 = s3 + text(413, 20);
+        c.ask(p1, 1, -1, 300, true);
+        c.ask(p2, 1, -1, 300, true);
+        check(c.kept.auto_prefix_count() == 2, "two auto prefixes fit");
+        std::vector<int32_t> p1b = s1 + text(414, 20);
+        check(c.ask(p1b, 1, -1, 300, true) == 300, "s1 hits and updates LRU stamp");
+        c.ask(p3, 1, -1, 300, true);
+        check(c.kept.auto_prefix_count() == 2, "auto_prefix_slots=2 enforced");
+        check(c.kept.pinned_count() == 1 && c.kept.pinned_tokens("explicit") == 300,
+              "explicit pin untouched by auto_prefix slot eviction");
+        std::vector<int32_t> q_s1 = s1 + text(415, 10);
+        std::vector<int32_t> q_s2 = s2 + text(416, 10);
+        std::vector<int32_t> q_s3 = s3 + text(417, 10);
+        std::vector<int32_t> q_exp = exp_sys + text(418, 10);
+        check(c.kept.max_reach(q_s1) == 300, "MRU s1 kept");
+        check(c.kept.max_reach(q_s2) == 0, "LRU s2 evicted");
+        check(c.kept.max_reach(q_s3) == 300, "newest s3 kept");
+        check(c.kept.max_reach(q_exp) == 300, "explicit pin kept");
+
+        // Tight auto_prefix_mib eviction: 1 MiB budget with 700 KiB state -> only 1 auto prefix fits
+        CacheOptions ob = options(0, 0);
+        ob.auto_prefix_mib = 1;
+        ob.auto_prefix_slots = 4;
+        ob.auto_prefix_min = 256;
+        Chat cb(ob);
+        cb.e.state = 700 << 10;
+        std::vector<int32_t> ex = exp_sys;
+        cb.ask(ex, 0);
+        check(cb.kept.pin_current("exp2", true) == Restored::ok, "explicit pin in tight-budget chat");
+        std::vector<int32_t> b1 = s1 + text(421, 20);
+        std::vector<int32_t> b2 = s2 + text(422, 20);
+        cb.ask(b1, 1, -1, 300, true);
+        check(cb.kept.auto_prefix_count() == 1 && cb.kept.auto_prefix_bytes() <= (1u << 20), "b1 fits 1 MiB");
+        cb.ask(b2, 1, -1, 300, true);
+        check(cb.kept.auto_prefix_count() == 1 && cb.kept.auto_prefix_bytes() <= (1u << 20),
+              "b2 evicts b1 to stay within 1 MiB");
+        check(cb.kept.pinned_count() == 1 && cb.kept.pinned_tokens("exp2") == 300,
+              "explicit pin untouched by auto_prefix_mib eviction");
+        std::vector<int32_t> b1_q = s1 + text(423, 10);
+        std::vector<int32_t> b2_q = s2 + text(424, 10);
+        check(cb.kept.max_reach(b1_q) == 0 && cb.kept.max_reach(b2_q) == 300, "b1 evicted, b2 kept");
+
+        // Oversized prefix (> budget alone) returns Restored::memory WITHOUT evicting existing entry
+        cb.e.state = 2 << 20;
+        std::vector<int32_t> huge = s3 + text(425, 20);
+        cb.ask(huge, 1, -1, 300, false);
+        check(cb.kept.pin_auto_prefix(300) == Restored::memory, "oversized prefix returns memory");
+        check(cb.kept.auto_prefix_count() == 1 && cb.kept.max_reach(b2_q) == 300,
+              "failed oversized capture preserves existing auto_prefixes_");
+
+        // clear_auto_prefixes drops auto_prefixes_ only, never explicit pinned_
+        cb.kept.clear_auto_prefixes();
+        check(cb.kept.auto_prefix_count() == 0 && cb.kept.auto_prefix_bytes() == 0 && cb.kept.auto_prefix_tokens() == 0,
+              "clear_auto_prefixes empties auto_prefixes_");
+        check(cb.kept.pinned_count() == 1 && cb.kept.pinned_tokens("exp2") == 300,
+              "clear_auto_prefixes preserves explicit pinned_");
+    }
+
+    // 4. Negative vision token rejection, min-length rejection, and parked held() exclusion
+    {
+        CacheOptions o = options(64, 4);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+        c.e.state = 256 << 10;
+
+        std::vector<int32_t> vis = text(501, 300);
+        vis[100] = -42;
+        std::vector<int32_t> vis_p = vis + text(502, 20);
+        c.ask(vis_p, 1, -1, 300, false);
+        check(c.kept.pin_auto_prefix(300) == Restored::other && c.kept.auto_prefix_count() == 0,
+              "synthetic negative vision token IDs in prefix are rejected");
+
+        std::vector<int32_t> short_p = text(503, 300);
+        c.ask(short_p, 1, -1, 200, false);
+        check(c.kept.pin_auto_prefix(200) == Restored::other && c.kept.auto_prefix_count() == 0,
+              "prefix shorter than auto_prefix_min is rejected");
+
+        const std::vector<int32_t> sys = text(505, 1100);
+        std::vector<int32_t> a = sys + text(506, 20);
+        std::vector<int32_t> b = text(507, 1200);
+        c.ask(a, 1, -1, 1100, true);
+        check(c.kept.auto_prefix_count() == 1, "1100-token prefix auto-captured");
+        const size_t ap_bytes = c.kept.auto_prefix_bytes();
+        c.ask(b, 1);
+        check(c.kept.parked() == 1 && c.kept.parked_bytes() < ap_bytes + (300u << 10),
+              "parked conversation excludes blobs shared with auto_prefixes_");
+    }
+
+    // 5. Tie-breaking & max_reach across slots_, pinned_, and auto_prefixes_
+    {
+        CacheOptions o = options(64, 2);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+        const std::vector<int32_t> base = text(601, 300);
+        const std::vector<int32_t> longer = base + text(602, 200);
+
+        std::vector<int32_t> bp = base;
+        c.ask(bp, 0);
+        check(c.kept.pin_current("base_pin", true) == Restored::ok, "explicit 300-token pin");
+
+        std::vector<int32_t> lp = longer + text(603, 30);
+        c.ask(lp, 1, -1, 500, true);
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 500, "500-token auto prefix");
+
+        std::vector<int32_t> wipe = text(604, 50);
+        c.ask(wipe, 1);
+
+        std::vector<int32_t> q_long = longer + text(605, 10);
+        check(c.kept.max_reach(q_long) == 500, "max_reach picks longer auto_prefix over shorter explicit pin");
+        check(c.ask(q_long, 1) == 500, "resume picks longer auto_prefix (500) over shorter explicit pin (300)");
+
+        c.ask(wipe, 1);
+        std::vector<int32_t> q_base = base + text(606, 10);
+        check(c.kept.max_reach(q_base) == 300, "max_reach finds explicit 300-token pin");
+        check(c.ask(q_base, 1) == 300, "resume hits explicit 300-token pin");
+    }
+}
+
 int main() {
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -960,6 +1259,7 @@ int main() {
     resident_pin_skips_spill_and_respects_budget();
     evict_to_ram_budget_cases();
     best_reach_cases();
+    auto_shared_prefix();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;

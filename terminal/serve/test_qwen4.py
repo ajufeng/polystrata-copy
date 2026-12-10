@@ -950,6 +950,189 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         self.assertNotIn("--draft-model", off_args)
         self.assertIn("--no-draft", off_args)
 
+    def test_prefix_at_emitted_only_when_shared_prefix_enabled_and_spoof_stripped(self):
+        """Service emits PREFIX_AT_KEY ONLY when INFO has both `prefix_at=1` and `shared_prefix_mib > 0`,
+        never when default `shared_prefix_mib=0` / legacy INFO / Hy4 / images / user-only / short system prompt,
+        strips client-spoofed keys without mutating caller dicts, and StrataEngine emits `prefix_at=<POS>` on
+        both solo GEN and batch BGEN."""
+        import threading
+        from serve.server import PREFIX_AT_KEY, StrataEngine
+
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=8192)
+        seen: list[dict] = []
+        orig_gen = eng.generate
+
+        def spy_gen(ids, max_new, sampling, cancel, embeddings=None):
+            seen.append(dict(sampling or {}))
+            return orig_gen(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        eng.generate = spy_gen
+        svc = Service(eng, tok, ChatTemplate(QWEN4_TPL), model_name="qwen4-35b-a3b")
+
+        long_sys = "System rules: " + ("alpha beta gamma " * 30)   # > 256 tokens
+        long_msgs = [{"role": "system", "content": long_sys}, {"role": "user", "content": "Hello?"}]
+        long_ids = svc.encode_prompt(long_msgs, None, {"reasoning_effort": "off"})
+        want_end = svc._system_turn_end(long_ids)
+        self.assertIsNotNone(want_end)
+        self.assertGreaterEqual(want_end, 256)
+        self.assertLess(want_end, len(long_ids) - 1)
+        self.assertTrue(tok.decode(long_ids[want_end:]).startswith("<|im_start|>user\nHello?"))
+
+        short_msgs = [{"role": "system", "content": "Short"}, {"role": "user", "content": "Hello?"}]
+        short_ids = svc.encode_prompt(short_msgs, None, {"reasoning_effort": "off"})
+        self.assertLess(svc._system_turn_end(short_ids), 256)
+
+        # User-only Qwen4 prompt without leading system turn returns None
+        raw_user_only = tok.encode("<|im_start|>user\n" + ("u" * 300) + "<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
+        self.assertIsNone(svc._system_turn_end(raw_user_only))
+
+        # 1) Default INFO (shared_prefix_mib=0, prefix_at=0) AND (prefix_at=1, shared_prefix_mib=0) -> NEVER sent
+        for info in ({"sessions": 1}, {"sessions": 1, "shared_prefix_mib": 0, "prefix_at": 0},
+                     {"sessions": 1, "shared_prefix_mib": 0, "prefix_at": 1}):
+            eng.info = info
+            seen.clear()
+            caller = {"temperature": 0.0, PREFIX_AT_KEY: 999}
+            list(svc.run(long_ids, False, None, 16, caller, threading.Event()))
+            self.assertNotIn(PREFIX_AT_KEY, seen[-1], info)
+            self.assertEqual(caller[PREFIX_AT_KEY], 999)
+
+        # 2) Opt-in INFO (shared_prefix_mib=64, prefix_at=1) -> attaches exact multi-turn system boundary
+        eng.info = {"sessions": 1, "shared_prefix_mib": 64, "prefix_at": 1}
+        seen.clear()
+        list(svc.run(long_ids, False, None, 16, {"temperature": 0.0}, threading.Event()))
+        self.assertEqual(seen[-1].get(PREFIX_AT_KEY), want_end)
+
+        # 3) Short system prefix (< 256 tokens) -> omitted even with spoofed key
+        seen.clear()
+        spoof = {"temperature": 0.0, PREFIX_AT_KEY: 400}
+        list(svc.run(short_ids, False, None, 16, spoof, threading.Event()))
+        self.assertNotIn(PREFIX_AT_KEY, seen[-1])
+        self.assertEqual(spoof[PREFIX_AT_KEY], 400)
+
+        # 4) Hy4 engine -> omitted
+        eng.hy4_engine = True
+        seen.clear()
+        list(svc.run(long_ids, False, None, 16, {"temperature": 0.0}, threading.Event()))
+        self.assertNotIn(PREFIX_AT_KEY, seen[-1])
+        eng.hy4_engine = False
+
+        # 5) Image request -> omitted
+        seen.clear()
+        svc.embeddings.path = "/tmp/fake.emb"
+        svc.embeddings.pad = 1
+        list(svc.run(long_ids, False, None, 16, {"temperature": 0.0, PREFIX_AT_KEY: want_end}, threading.Event()))
+        self.assertNotIn(PREFIX_AT_KEY, seen[-1])
+
+        # 6) Real StrataEngine wire lines for solo GEN and batch BGEN (+ strict default-off omission)
+        stub = (
+            "import sys\n"
+            "info = sys.argv[1]\n"
+            "log = open(sys.argv[2], 'w', encoding='utf-8')\n"
+            "print('INFO ' + info, flush=True)\n"
+            "print('READY 4096 stop', flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line or line == 'QUIT': break\n"
+            "    log.write(line + '\\n'); log.flush()\n"
+            "    f = line.split()\n"
+            "    if f[0] in ('GEN', 'GENI'):\n"
+            "        print('RESUME 0', flush=True)\n"
+            "        print('T 42', flush=True)\n"
+            "        print('DONE 1 10 1.0 1.0 stop 0 0 0 0 0 0 0 0.0 10 0', flush=True)\n"
+            "    elif f[0] in ('BGEN', 'BGENI'):\n"
+            "        slot = f[1]\n"
+            "        print('RESUME 0', flush=True)\n"
+            "        print('T 42', flush=True)\n"
+            "        print('DONE 1 10 1.0 1.0 length 0 0 0 0 0 0 0 0.0 10 0', flush=True)\n"
+            "        print(f'BADM {slot} 0', flush=True)\n"
+            "log.close()\n"
+        )
+
+        def run_wire(info_str: str, max_new: int, emb_path: str | None = None) -> str:
+            with tempfile.TemporaryDirectory() as td:
+                script = Path(td) / "stub.py"
+                log_path = Path(td) / "wire.log"
+                script.write_text(stub, encoding="utf-8")
+                real_popen = S.subprocess.Popen
+                with mock.patch.object(
+                    S.subprocess, "Popen",
+                    lambda cmd, **kw: real_popen([sys.executable, "-u", str(script), info_str, str(log_path)], **kw),
+                ):
+                    se = StrataEngine("strata-poly", [])
+                se.turn_ids = set(svc.turn_ids)
+                try:
+                    sampling = {PREFIX_AT_KEY: want_end}
+                    if emb_path:
+                        sampling["image_pad"] = 1
+                    toks = [t for t in se.generate(long_ids, max_new, sampling, threading.Event(), embeddings=emb_path)
+                            if t is not None]
+                    self.assertEqual(toks, [42])
+                finally:
+                    se.close()
+                return log_path.read_text(encoding="utf-8").strip()
+
+        # Solo GEN: opt-in emits prefix_at; default shared_prefix_mib=0 omits; images omit
+        line = run_wire("batch_slots=0 shared_prefix_mib=64 prefix_at=1", 4)
+        self.assertTrue(line.startswith("GEN 4 "), line)
+        self.assertIn(f" prefix_at={want_end} ", line)
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=0 shared_prefix_mib=0 prefix_at=0", 4))
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=0 shared_prefix_mib=0 prefix_at=1", 4))
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=0 shared_prefix_mib=64 prefix_at=1", 4, emb_path="/tmp/e"))
+
+        # Batch BGEN: opt-in emits prefix_at; default shared_prefix_mib=0 omits; images omit
+        line = run_wire("batch_slots=2 shared_prefix_mib=64 prefix_at=1", 1)
+        self.assertTrue(line.startswith("BGEN 0 1 "), line)
+        self.assertIn(f" prefix_at={want_end} ", line)
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=2 shared_prefix_mib=0 prefix_at=0", 1))
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=2 shared_prefix_mib=0 prefix_at=1", 1))
+        self.assertNotIn("prefix_at=", run_wire("batch_slots=2 shared_prefix_mib=64 prefix_at=1", 1, emb_path="/tmp/e"))
+
+    def test_reasoning_loop_recovery_recomputes_prefix_at_on_retry(self):
+        """Finding 6: when reasoning_loop_recovery='recover' splices focused_recovery_prompt(), the retry pass
+        recomputes PREFIX_AT_KEY from the rebuilt prompt instead of reusing the stale pass-1 index."""
+        import threading
+        from serve.server import HIGH_EFFORT, LOW_EFFORT, PREFIX_AT_KEY
+
+        class ByteTokWithBytes(ByteTokenizer):
+            def token_bytes(self, token):
+                return self.SPECIALS[token - 256].encode() if token >= 256 else bytes([token])
+
+        tok = ByteTokWithBytes()
+        self.assertNotEqual(len(tok.encode(HIGH_EFFORT)), len(tok.encode(LOW_EFFORT)))
+        loop_text = "Need maybe Agent support agent seven b. " * 700
+        seen: list[tuple[list[int], dict]] = []
+
+        class SpyEngine(MockEngine):
+            def __init__(self):
+                super().__init__(tok, [loop_text, "Done.\n</think>\nFinal answer."], max_context=100000)
+                self.info = {"sessions": 1, "shared_prefix_mib": 64, "prefix_at": 1}
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                seen.append((list(ids), dict(sampling or {})))
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        eng = SpyEngine()
+        svc = Service(eng, tok, None)
+        svc.answer_room = False
+        svc.reasoning_loop_recovery = "recover"
+        pad_sys = "Static system instructions padding. " * 10
+        ids = tok.encode(
+            "<|im_start|>system\n" + pad_sys + HIGH_EFFORT
+            + "<|im_end|>\n<|im_start|>user\nSolve this task<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            parse_special=True,
+        )
+        list(svc.run(ids, True, [], 40000, {"temperature": 0.2}, threading.Event()))
+        self.assertEqual(len(seen), 2)
+        p1, s1 = seen[0]
+        p2, s2 = seen[1]
+        end1, end2 = svc._system_turn_end(p1), svc._system_turn_end(p2)
+        self.assertIsNotNone(end1)
+        self.assertIsNotNone(end2)
+        self.assertNotEqual(end1, end2)
+        self.assertEqual(s1.get(PREFIX_AT_KEY), end1)
+        self.assertEqual(s2.get(PREFIX_AT_KEY), end2)
+
 
 if __name__ == "__main__":
     unittest.main()

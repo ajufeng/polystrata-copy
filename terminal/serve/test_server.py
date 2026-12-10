@@ -2192,6 +2192,138 @@ class WarmStart(unittest.TestCase):
         self.started(self.service(engine))
         self.assertEqual(([n for _, n, _ in engine.calls], engine.sessions), ([1], []))
 
+    def test_pinned_start_in_batch_mode_atomic_and_cancel_safe(self):
+        """A single --batch engine with named pin support runs prefill_only + PIN_CUR atomically under ctl, reloads
+        via PIN_LOAD when idle, skips when slots are busy, and never calls PIN_CUR when interrupted by warm_stop."""
+        self.ask(self.prompt("S" * 3000))
+        kept = json.loads(self.path.read_text(encoding="utf-8"))
+        stale = self.dir / "strata-m.warm-start-0123456789abcdef.bin"
+        stale.write_bytes(b"stale")
+
+        engine = BatchPinningEngine(self.tok, "ok", max_context=1 << 20)
+        out = self.started(self.service(engine))
+        files = sorted(self.dir.glob("strata-m.warm-start-*.bin"))
+        self.assertEqual(len(files), 1)
+        self.assertNotEqual(files[0], stale)
+        self.assertFalse(stale.exists())
+        # Prefill + PIN_CUR both ran while holding ctl continuously (zero TOCTOU window)
+        self.assertEqual(engine.prefills, [(kept, True)])
+        self.assertEqual(engine.ctl_locked_log, ["prefill", "pin_cur"])
+        self.assertEqual(engine.pin_calls, [("pin_cur", "_warm_start", "ram", str(files[0]), True)])
+        self.assertFalse(engine.ctl.locked())
+        self.assertIn(f"the {len(kept)}-token prompt start is pinned", out)
+
+        # Next start: file exists -> reloads via pin_load under ctl without prefilling
+        engine.prefills.clear()
+        engine.pin_calls.clear()
+        engine.ctl_locked_log.clear()
+        self.started(self.service(engine))
+        self.assertEqual(engine.prefills, [])
+        self.assertEqual(engine.ctl_locked_log, ["pin_load"])
+        self.assertEqual(engine.pin_calls, [("pin_load", "_warm_start", str(files[0]))])
+        self.assertFalse(engine.ctl.locked())
+
+        # Busy batch slot -> pin_start() skips cleanly without calling pin_load or pin_cur
+        engine.pin_calls.clear()
+        engine.slot_busy = [True, False]
+        svc = self.service(engine)
+        svc.warm_ids = kept
+        self.assertFalse(svc.pin_start())
+        self.assertFalse(svc.pin_start(make=True))
+        self.assertEqual(engine.pin_calls, [])
+        engine.slot_busy = [False, False]
+
+        # Interrupted mid-prefill (user request sets warm_stop): must abort without calling pin_cur
+        files[0].unlink()
+        engine.prefills.clear()
+        engine.pin_calls.clear()
+        engine.ctl_locked_log.clear()
+        engine.cancel_during_prefill = True
+        out_cancel = self.started(self.service(engine))
+        self.assertEqual(engine.prefills, [(kept, True)])
+        self.assertEqual(engine.pin_calls, [])
+        self.assertEqual(list(self.dir.glob("strata-m.warm-start-*.bin")), [])
+        self.assertFalse(engine.ctl.locked())
+        self.assertIn("stopped for a request", out_cancel)
+
+    def test_system_turn_end_across_all_template_formats(self):
+        """_system_turn_end() returns the leading system/tools boundary for ChatML/Gemma/GLM/Qwen4/DSML/Inkling
+        and returns None for user-only prompts and Laguna."""
+        # 1) ChatML (function): system turn vs user-only (raw prompt starting with <|im_start|>user)
+        sys_ids = self.svc.encode_prompt(
+            [{"role": "system", "content": "System rules"}, {"role": "user", "content": "Hi"}], None, {}
+        )
+        end = self.svc._system_turn_end(sys_ids)
+        self.assertIsNotNone(end)
+        self.assertTrue(self.tok.decode(sys_ids[end:]).startswith("<|im_start|>user\nHi"))
+        user_only = self.tok.encode("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
+        self.assertIsNone(self.svc._system_turn_end(user_only))
+
+        # 2) Gemma: <|turn>system vs <|turn>user
+        class FormatTok(ByteTokenizer):
+            SPECIALS = list(ByteTokenizer.SPECIALS) + [
+                "<bos>", "<|turn>", "<turn|>",
+                "<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>",
+                "<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>",
+                "<|message_system|>", "<|message_user|>", "<|message_model|>",
+                "<assistant>",
+            ]
+
+            def __init__(self, pre):
+                super().__init__()
+                self.pre = pre
+                self.special_ids = {"tokenizer.ggml.bos_token_id": self.encode("<｜begin▁of▁sentence｜>", parse_special=True)[0]}
+
+        gemma_tok = FormatTok("gemma4")
+        gemma_svc = Service(SamplingEngine(gemma_tok, "ok"), gemma_tok, None)
+        g_sys = gemma_tok.encode("<bos><|turn>system\nRules<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n", parse_special=True)
+        g_end = gemma_svc._system_turn_end(g_sys)
+        self.assertIsNotNone(g_end)
+        self.assertTrue(gemma_tok.decode(g_sys[g_end:]).startswith("<|turn>user\nHi"))
+        g_usr = gemma_tok.encode("<bos><|turn>user\nHi<turn|>\n<|turn>model\n", parse_special=True)
+        self.assertIsNone(gemma_svc._system_turn_end(g_usr))
+
+        # 3) GLM: <|system|> and <|developer|> vs <|user|>
+        glm_tok = FormatTok("glm5")
+        glm_svc = Service(SamplingEngine(glm_tok, "ok"), glm_tok, None)
+        gl_sys = glm_tok.encode("<|system|>\nRules<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertTrue(glm_tok.decode(gl_sys[glm_svc._system_turn_end(gl_sys):]).startswith("<|user|>"))
+        gl_dev = glm_tok.encode("<|developer|>\nDev rules<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertTrue(glm_tok.decode(gl_dev[glm_svc._system_turn_end(gl_dev):]).startswith("<|user|>"))
+        gl_usr = glm_tok.encode("<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertIsNone(glm_svc._system_turn_end(gl_usr))
+
+        # 4) DeepSeek V4 (dsml): system precedes <｜User｜>; BOS-only or user-at-0 returns None
+        dsml_tok = FormatTok("deepseek-v3")
+        dsml_svc = Service(SamplingEngine(dsml_tok, "ok"), dsml_tok, None)
+        d_sys = dsml_tok.encode("<｜begin▁of▁sentence｜>System instructions\n\n<｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        d_end = dsml_svc._system_turn_end(d_sys)
+        self.assertIsNotNone(d_end)
+        self.assertTrue(dsml_tok.decode(d_sys[d_end:]).startswith("<｜User｜>Hi"))
+        d_bos_only = dsml_tok.encode("<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        self.assertIsNone(dsml_svc._system_turn_end(d_bos_only))
+        d_no_bos = dsml_tok.encode("<｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        self.assertIsNone(dsml_svc._system_turn_end(d_no_bos))
+
+        # 5) Inkling 2: user-first returns None; system + effort returns effort boundary
+        ink_tok = FormatTok("inkling2")
+        ink_svc = Service(SamplingEngine(ink_tok, "ok"), ink_tok, None)
+        i_usr = ink_tok.encode("<|message_user|>Hi<|message_model|>", parse_special=True)
+        self.assertIsNone(ink_svc._system_turn_end(i_usr))
+        i_sys = ink_tok.encode(
+            "<|message_system|>Rules<|message_system|>Thinking effort level: high<|message_user|>Hi",
+            parse_special=True,
+        )
+        i_end = ink_svc._system_turn_end(i_sys)
+        self.assertIsNotNone(i_end)
+        self.assertTrue(ink_tok.decode(i_sys[i_end:]).startswith("<|message_system|>Thinking effort level:"))
+
+        # 6) Laguna: always None
+        lag_tok = FormatTok("laguna")
+        lag_svc = Service(SamplingEngine(lag_tok, "ok"), lag_tok, None)
+        l_ids = lag_tok.encode("<system>Rules<user>Hi<assistant>ok<assistant>", parse_special=True)
+        self.assertIsNone(lag_svc._system_turn_end(l_ids))
+
 
 class PinningEngine(SamplingEngine):
     """strata-poly's session files, as Service.pin_start uses them: SAVE writes the file, PIN takes one it wrote."""
@@ -2208,6 +2340,56 @@ class PinningEngine(SamplingEngine):
         if action == "save":
             Path(path).write_bytes(json.dumps(self.calls[-1][0]).encode())
         elif not Path(path).read_bytes().startswith(b"["):
+            raise SessionRefused("invalid", "the file was saved by another engine version")
+        return {"tokens": len(json.loads(Path(path).read_bytes())), "bytes": Path(path).stat().st_size, "ms": 1.0}
+
+
+class BatchPinningEngine(PinningEngine):
+    """Single --batch engine with named PIN_CUR/PIN_LOAD + ctl/slot_busy for atomic warm_start tests."""
+
+    batch = 2
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.info = {"sessions": 1, "pinned_tokens": 0, "pinned_slots": 0}
+        self.ctl = threading.Lock()
+        self._ctl_held = False
+        self.slot_cv = threading.Condition()
+        self.slot_busy = [False, False]
+        self.prefills = []
+        self.pin_calls = []
+        self.ctl_locked_log = []
+        self.cancel_during_prefill = False
+        self.last_prefill_ids = []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+        if prefill_only:
+            self.prefills.append((list(ids), prefill_only))
+            if self.ctl.locked() and self._ctl_held:
+                self.ctl_locked_log.append("prefill")
+            self.last_prefill_ids = list(ids)
+            if self.cancel_during_prefill:
+                cancel.set()
+                self.last = {"finish": "cancel"}
+                yield None
+                return
+            self.last = {"finish": "stop"}
+            return
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+    def pin_cur(self, name, resident="ram", path=None, save=None):
+        if self.ctl.locked() and self._ctl_held:
+            self.ctl_locked_log.append("pin_cur")
+        self.pin_calls.append(("pin_cur", name, resident, path, save))
+        if path and save:
+            Path(path).write_bytes(json.dumps(self.last_prefill_ids).encode())
+        return {"tokens": len(self.last_prefill_ids), "bytes": Path(path).stat().st_size if path else 0, "ms": 1.0}
+
+    def pin_load(self, name, path):
+        if self.ctl.locked() and self._ctl_held:
+            self.ctl_locked_log.append("pin_load")
+        self.pin_calls.append(("pin_load", name, path))
+        if not Path(path).read_bytes().startswith(b"["):
             raise SessionRefused("invalid", "the file was saved by another engine version")
         return {"tokens": len(json.loads(Path(path).read_bytes())), "bytes": Path(path).stat().st_size, "ms": 1.0}
 

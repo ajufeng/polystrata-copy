@@ -1659,6 +1659,63 @@ class StrataPinWithBatch(FakeEngineCase):
         self.assertIn("done.", out["a"]["choices"][0]["message"]["content"])
         self.assertIn("done.", out["b"]["choices"][0]["message"]["content"])
 
+    def test_batch_warm_start_atomic_prefill_pin_cur_and_reload(self):
+        """Real StrataEngine --batch warm_start runs prefill_only + PIN_CUR atomically, reloads via PIN_LOAD,
+        and never pins a user's prompt when preempted mid-prefill."""
+        self.start(2, more=("--pins",))
+        cfg_path = Path(self.tmp.name) / "cfg.json"
+        self.svc.config_path = str(cfg_path)
+        self.svc.warm_start = True
+        warm_ids = list(range(300, 300 + server.WARM_MIN_TOKENS + 16))
+        self.svc.warm_path().write_text(json.dumps(warm_ids), encoding="utf-8")
+
+        # 1) Cold start (no .bin yet): prefill=1 + PIN_CUR writes .bin and pins in RAM
+        self.svc.start_warm()
+        for t in list(threading.enumerate()):
+            if t.name == "warm-start":
+                t.join(10)
+        bins = sorted(Path(self.tmp.name).glob("cfg.warm-start-*.bin"))
+        self.assertEqual(len(bins), 1)
+        self.assertEqual(json.loads(bins[0].read_text(encoding="utf-8")), warm_ids)
+
+        # Next batched request starting with warm_ids hits RESUME len(warm_ids)
+        toks = [t for t in self.engine.generate_batched(warm_ids + [999, 998], 4, {}, threading.Event())
+                if t is not None]
+        self.assertTrue(toks)
+        self.assertEqual(self.engine.last["reused"], len(warm_ids))
+
+        # 2) Restarted engine with existing .bin: PIN_LOAD reloads without prefilling
+        self.engine.unpin_slot("_warm_start")
+        self.svc.start_warm()
+        for t in list(threading.enumerate()):
+            if t.name == "warm-start":
+                t.join(10)
+        toks2 = [t for t in self.engine.generate_batched(warm_ids + [997, 996], 4, {}, threading.Event())
+                 if t is not None]
+        self.assertTrue(toks2)
+        self.assertEqual(self.engine.last["reused"], len(warm_ids))
+
+        # 3) Preempted mid-prefill: user request sets warm_stop -> warm_start aborts without calling PIN_CUR
+        self.engine.unpin_slot("_warm_start")
+        bins[0].unlink()
+        self.tearDown()
+        self.start(2, more=("--pins", "--slow-prefill"))
+        cfg_path2 = Path(self.tmp.name) / "cfg.json"
+        self.svc.config_path = str(cfg_path2)
+        self.svc.warm_start = True
+        self.svc.warm_path().write_text(json.dumps(warm_ids), encoding="utf-8")
+        self.svc.start_warm()
+        deadline = time.monotonic() + 10.0
+        while self.engine.progress is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        real = self.chat("urgent interactive query", max_tokens=16)
+        self.assertEqual(real["choices"][0]["message"]["content"], "ok, done.")
+        for t in list(threading.enumerate()):
+            if t.name == "warm-start":
+                t.join(10)
+        # No .bin file created -> user's prompt was NEVER pinned as _warm_start!
+        self.assertEqual(list(Path(self.tmp.name).glob("cfg.warm-start-*.bin")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

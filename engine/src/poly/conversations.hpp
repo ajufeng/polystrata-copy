@@ -54,7 +54,11 @@ struct CacheOptions {
     int park_slots = 4;        ///< parked conversations at most
     int64_t park_min = 1024;   ///< a conversation with fewer tokens before its last checkpoint is not parked
     int64_t pin_mib = 0;       ///< host memory limit for pinned prefixes; 0: unlimited
+    int64_t auto_prefix_mib = 0;   ///< host memory / spill budget for automatically captured shared prefixes; 0: off
+    int auto_prefix_slots = 4;     ///< automatically captured shared prefixes at most
+    int64_t auto_prefix_min = 256; ///< minimum prefix length in tokens to auto-pin
     std::function<bool(size_t)> admit;                 ///< whether the host can spare this many bytes; unset: it can
+    std::function<bool(size_t)> auto_prefix_admit;     ///< host RAM admission gate for auto-prefix capture; unset: admit
     std::function<std::optional<uint64_t>()> available;///< live free host RAM sampler; unset: disabled
     FILE* log = nullptr;       ///< where parking is reported; the server reads these lines
     // Opt-in async disk-tier parking (.bcs-style 4096-cell content-addressed blocks). Empty disk_dir = disabled.
@@ -85,6 +89,7 @@ public:
     }
 
     /// The furthest position of `ids` that resume() can take up without copying from a batch slot.
+    /// Pure read-only query across slots_, pinned_, and auto_prefixes_.
     int64_t best_reach(const std::vector<int32_t>& ids) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
@@ -93,14 +98,20 @@ public:
             best = std::max(best, reach(i, common(slots_[i].seq, ids), n));
         for (const PinnedEntry& p : pinned_)
             best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
+        for (const PinnedEntry& p : auto_prefixes_)
+            best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
         return best;
     }
+
+    /// Same query under the shared-prefix name: furthest resume() would reach across all kept prefixes.
+    int64_t max_reach(const std::vector<int32_t>& ids) const { return best_reach(ids); }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
     int64_t resume(const std::vector<int32_t>& ids) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
         turn_ = -1;
+        prefix_ = -1;
         size_t best = cur_;
         int64_t at = 0, same = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
@@ -126,6 +137,28 @@ public:
                 best_same = c;
             }
         }
+        // Auto-captured shared prefixes: longest match wins across slots_, pinned_, and auto_prefixes_;
+        // ties prefer slots_ / explicit pinned_ over auto_prefixes_, and more recent stamp within auto_prefixes_.
+        size_t best_auto = auto_prefixes_.size();
+        int64_t best_auto_far = best_far, best_auto_same = 0;
+        for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
+            const int64_t c = common(auto_prefixes_[i].slot.seq, ids);
+            const int64_t f = marked(auto_prefixes_[i].slot, c, n);
+            if (f > best_auto_far ||
+                (f == best_auto_far && best_auto < auto_prefixes_.size() &&
+                 (c > best_auto_same || (c == best_auto_same && auto_prefixes_[i].stamp > auto_prefixes_[best_auto].stamp)))) {
+                best_auto = i;
+                best_auto_far = f;
+                best_auto_same = c;
+            } else if (f == best_far && best_far > 0 && best_auto == auto_prefixes_.size()) {
+                best_auto = i;
+                best_auto_same = c;
+            }
+        }
+        if (best_auto < auto_prefixes_.size() && best_auto_far > best_far) {
+            auto_prefixes_[best_auto].stamp = clock_;
+            return from_pinned(auto_prefixes_[best_auto].slot, best_auto_far, " (shared prefix)");
+        }
         if (best_pin < pinned_.size() && best_far > at) {
 #if STRATA_POLY_HAVE_DISK_STORE
             if (disk_ && disk_->enabled()) {
@@ -137,9 +170,12 @@ public:
             }
 #endif
             pinned_[best_pin].stamp = clock_;
+            if (best_auto < auto_prefixes_.size() && best_auto_far == best_far && best_far > 0)
+                auto_prefixes_[best_auto].stamp = clock_;
             return from_pinned(pinned_[best_pin].slot, best_far);
         }
         if (best_pin < pinned_.size() && best_far == at && at > 0) pinned_[best_pin].stamp = clock_;
+        if (best_auto < auto_prefixes_.size() && best_auto_far == at && at > 0) auto_prefixes_[best_auto].stamp = clock_;
 #if STRATA_POLY_HAVE_DISK_STORE
         if (disk_ && disk_->enabled()) {
             const DiskMatch dm = disk_->best(ids.data(), ids.size());
@@ -175,12 +211,22 @@ public:
         turn_ = at;
     }
 
+    /// One more checkpoint of the prompt resume() took up: where its static system/tools prefix ends.
+    /// Strict no-op when auto_prefix_mib == 0 so the default path stays byte-identical.
+    void prefix_at(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.auto_prefix_mib < 1) return;
+        prefix_ = at;
+    }
+
     /// Of `want` tokens from position `at`, how many to read before the next checkpoint is due.
     int64_t until_checkpoint(int64_t at, int64_t want) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1) return want;
         if (o_.every > 0) want = std::min(want, (at / o_.every + 1) * o_.every - at);
-        return turn_ > at ? std::min(want, turn_ - at) : want;
+        if (turn_ > at) want = std::min(want, turn_ - at);
+        if (prefix_ > at) want = std::min(want, prefix_ - at);
+        return want;
     }
 
     /// Before the engine reads the token at `at`; `last` says it is the prompt's last.  Takes a checkpoint if one is
@@ -188,7 +234,9 @@ public:
     /// logits that come with it.
     void before(int64_t at, bool last) {
         std::lock_guard<std::recursive_mutex> lk(m_);
-        if (o_.checkpoints < 1 || at < 1 || (!last && at != turn_ && (o_.every < 1 || at % o_.every != 0))) return;
+        if (o_.checkpoints < 1 || at < 1 ||
+            (!last && at != turn_ && at != prefix_ && (o_.every < 1 || at % o_.every != 0)))
+            return;
         if (const BlobPtr b = mark(at)) e_.save_state(b->data());
     }
 
@@ -209,13 +257,18 @@ public:
         std::vector<int64_t> due;
         if (o_.every > 0)
             for (int64_t p = (at / o_.every + 1) * o_.every; p < at + n; p += o_.every) due.push_back(p);
-        if (turn_ > at && turn_ < at + n && (o_.every < 1 || turn_ % o_.every != 0))
-            due.insert(std::upper_bound(due.begin(), due.end(), turn_), turn_);
+        auto add_due = [&](int64_t pos) {
+            if (pos > at && pos < at + n && !std::binary_search(due.begin(), due.end(), pos))
+                due.insert(std::upper_bound(due.begin(), due.end(), pos), pos);
+        };
+        add_due(turn_);
+        add_due(prefix_);
         if (due.empty()) return;
         for (const Checkpoint& m : cur().marks) after_.push_back(m.pos);
         for (const int64_t p : due) {
             after_.push_back(p);
-            while (after_.size() > (size_t) o_.checkpoints) after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_));
+            while (after_.size() > (size_t) o_.checkpoints)
+                after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_, prefix_));
         }
         for (const int64_t p : due) {
             const bool stays = std::find(after_.begin(), after_.end(), p) != after_.end();
@@ -465,6 +518,93 @@ public:
         pinned_.push_back({name, resident, ++clock_, std::move(in)});
         return Restored::ok;
     }
+    /// Automatically capture the first `at` tokens of the current conversation as a Spill-backed shared prefix.
+    /// Explicit `pinned_` entries are never evicted; only `auto_prefixes_` is LRU-managed within `auto_prefix_mib`,
+    /// `auto_prefix_slots`, and `auto_prefix_admit`.
+    Restored pin_auto_prefix(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || at < o_.auto_prefix_min) return Restored::other;
+        Slot& s = cur();
+        if (len(s) < at) return Restored::other;
+        for (int64_t i = 0; i < at; ++i)
+            if (s.seq[(size_t) i] < 0) return Restored::other;
+        auto same_prefix = [&](PinnedEntry& entry) {
+            if (len(entry.slot) != at) return false;
+            if (!std::equal(entry.slot.seq.begin(), entry.slot.seq.end(), s.seq.begin())) return false;
+            if (!has_mark(entry.slot, at)) return false;
+            entry.stamp = ++clock_;
+            return true;
+        };
+        for (PinnedEntry& p : pinned_)
+            if (same_prefix(p)) return Restored::ok;
+        for (PinnedEntry& p : auto_prefixes_)
+            if (same_prefix(p)) return Restored::ok;
+        if (!has_mark(s, at)) return Restored::other;
+
+        const size_t row = e_.row_bytes();
+        const int64_t saved_from = saved(s);
+        const size_t tail_bytes = saved_from < at ? (size_t) (at - saved_from) * row : 0;
+        const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+        if (tail_bytes > budget) return Restored::memory;
+        const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
+        if (auto_admit && !auto_admit(tail_bytes)) return Restored::memory;
+
+        std::vector<const Blob*> cur_blobs;
+        for (const Checkpoint& m : s.marks)
+            if (m.pos <= at) cur_blobs.push_back(m.state.get());
+        for (const Rows& r : s.rows)
+            if (r.first < at) cur_blobs.push_back(r.blob.get());
+        std::sort(cur_blobs.begin(), cur_blobs.end());
+        cur_blobs.erase(std::unique(cur_blobs.begin(), cur_blobs.end()), cur_blobs.end());
+
+        if (!fit_auto_pins(cur_blobs, tail_bytes)) return Restored::memory;
+
+        const BlobPtr tail = saved_from < at ? blob(tail_bytes) : nullptr;
+        if (saved_from < at && !tail) return Restored::memory;
+
+        if (tail) {
+            e_.save_rows(saved_from, at - saved_from, tail->data());
+            s.rows.push_back({tail, saved_from, at - saved_from, at - saved_from});
+        }
+        Slot in;
+        in.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
+        in.prompt = at;
+        for (const Checkpoint& m : s.marks)
+            if (m.pos <= at) in.marks.push_back(m);
+        for (const Rows& r : s.rows)
+            if (r.first < at) in.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first)});
+        const size_t entry_bytes = slot_bytes(in);
+        auto_prefixes_.push_back({"", /*resident=*/false, ++clock_, std::move(in)});
+        if (o_.log) {
+            std::fprintf(o_.log,
+                         "strata-poly: shared prefix cache: captured %lld tokens (%zu MiB); slots=%zu bytes=%zu MiB\n",
+                         (long long) at, entry_bytes >> 20, auto_prefixes_.size(), auto_prefix_bytes_locked() >> 20);
+        }
+        return Restored::ok;
+    }
+    size_t auto_prefix_count() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return auto_prefixes_.size();
+    }
+    int64_t auto_prefix_tokens() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        int64_t total = 0;
+        for (const PinnedEntry& p : auto_prefixes_) total += len(p.slot);
+        return total;
+    }
+    size_t auto_prefix_bytes() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return auto_prefix_bytes_locked();
+    }
+    void clear_auto_prefixes() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (auto_prefixes_.empty()) return;
+        const size_t n = auto_prefixes_.size();
+        const size_t bytes = auto_prefix_bytes_locked();
+        auto_prefixes_.clear();
+        if (o_.log)
+            std::fprintf(o_.log, "strata-poly: shared prefix cache: cleared %zu entries (%zu MiB)\n", n, bytes >> 20);
+    }
     void unpin() {
         std::lock_guard<std::recursive_mutex> lk(m_);
         unpin_named("");
@@ -538,6 +678,12 @@ public:
         }
         for (const PinnedEntry& p : pinned_) {
             if (p.resident) continue;
+            for (const Checkpoint& m : p.slot.marks)
+                if (!is_resident_pinned(m.state.get())) m.state->release();
+            for (const Rows& r : p.slot.rows)
+                if (!is_resident_pinned(r.blob.get())) r.blob->release();
+        }
+        for (const PinnedEntry& p : auto_prefixes_) {
             for (const Checkpoint& m : p.slot.marks)
                 if (!is_resident_pinned(m.state.get())) m.state->release();
             for (const Rows& r : p.slot.rows)
@@ -659,6 +805,67 @@ private:
         for (const Checkpoint& m : s.marks) bytes += m.state->bytes();
         for (const Rows& r : s.rows) bytes += r.blob->bytes();
         return bytes;
+    }
+    bool is_pinned_blob(const Blob* b) const {
+        for (const PinnedEntry& p : pinned_) {
+            for (const Checkpoint& m : p.slot.marks)
+                if (m.state.get() == b) return true;
+            for (const Rows& r : p.slot.rows)
+                if (r.blob.get() == b) return true;
+        }
+        return false;
+    }
+    bool is_auto_prefix_blob(const Blob* b) const {
+        for (const PinnedEntry& p : auto_prefixes_) {
+            for (const Checkpoint& m : p.slot.marks)
+                if (m.state.get() == b) return true;
+            for (const Rows& r : p.slot.rows)
+                if (r.blob.get() == b) return true;
+        }
+        return false;
+    }
+    size_t auto_prefix_bytes_locked() const {
+        std::vector<const Blob*> seen;
+        for (const PinnedEntry& p : auto_prefixes_) {
+            for (const Checkpoint& m : p.slot.marks) seen.push_back(m.state.get());
+            for (const Rows& r : p.slot.rows) seen.push_back(r.blob.get());
+        }
+        std::sort(seen.begin(), seen.end());
+        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+        size_t total = 0;
+        for (const Blob* b : seen)
+            if (!is_pinned_blob(b)) total += b->bytes();
+        return total;
+    }
+    bool fit_auto_pins(const std::vector<const Blob*>& cur_blobs, size_t tail_bytes) {
+        if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1) return false;
+        const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+        size_t alone = tail_bytes;
+        for (const Blob* b : cur_blobs)
+            if (!is_pinned_blob(b)) alone += b->bytes();
+        if (alone > budget) return false;
+
+        auto projected = [&]() {
+            std::vector<const Blob*> seen = cur_blobs;
+            for (const PinnedEntry& p : auto_prefixes_) {
+                for (const Checkpoint& m : p.slot.marks) seen.push_back(m.state.get());
+                for (const Rows& r : p.slot.rows) seen.push_back(r.blob.get());
+            }
+            std::sort(seen.begin(), seen.end());
+            seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+            size_t total = tail_bytes;
+            for (const Blob* b : seen)
+                if (!is_pinned_blob(b)) total += b->bytes();
+            return total;
+        };
+        while (auto_prefixes_.size() >= (size_t) o_.auto_prefix_slots || projected() > budget) {
+            if (auto_prefixes_.empty()) return false;
+            size_t victim = 0;
+            for (size_t i = 1; i < auto_prefixes_.size(); ++i)
+                if (auto_prefixes_[i].stamp < auto_prefixes_[victim].stamp) victim = i;
+            auto_prefixes_.erase(auto_prefixes_.begin() + (std::ptrdiff_t) victim);
+        }
+        return true;
     }
     bool is_pinned_excluding(const Blob* b, const std::string& exclude) const {
         for (const PinnedEntry& p : pinned_) {
@@ -787,7 +994,7 @@ private:
     // The engine takes a copy of the pinned conversation's first `at` tokens, a checkpoint of it, and the pinned one
     // stays as it is.  The conversation that leaves is parked if it can be.  The rows it has from the pinned one's
     // blobs are in the caches already: a chat that began as such a copy gives way to the next one without a copy.
-    int64_t from_pinned(const Slot& p, int64_t at) {
+    int64_t from_pinned(const Slot& p, int64_t at, const char* note = " (pinned)") {
         const Clock::time_point t0 = Clock::now();
         int64_t have = 0;
         for (size_t k = 0; k < p.rows.size() && k < cur().rows.size() && p.rows[k].blob == cur().rows[k].blob; ++k) {
@@ -810,8 +1017,14 @@ private:
         while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
         c.stamp = clock_;
         slots_[cur_] = std::move(c);
-        say("restored", at, t0, slots_.size(), " (pinned)");
+        say("restored", at, t0, slots_.size(), note);
         return at;
+    }
+
+    static bool has_mark(const Slot& s, int64_t at) {
+        for (const Checkpoint& m : s.marks)
+            if (m.pos == at && m.state) return true;
+        return false;
     }
 
     static const uint8_t* state_at(const Slot& s, int64_t at) {
@@ -836,19 +1049,27 @@ private:
         while (s.marks.size() > (size_t) o_.checkpoints) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
-            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos, prefix_));
         }
         return b;
     }
 
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
     // last two stay, the end of this prompt and of the one before being where a client most often comes back to.
-    static size_t drop_of(const std::vector<int64_t>& pos) {
+    // An active `protect` position (prefix_at) is spared whenever another droppable intermediate checkpoint exists.
+    static size_t drop_of(const std::vector<int64_t>& pos, int64_t protect = -1) {
         size_t drop = 0;
         int64_t gap = INT64_MAX;
         for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            if (protect > 0 && pos[k] == protect) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
+        }
+        if (gap == INT64_MAX) {
+            for (size_t k = 0; k + 2 < pos.size(); ++k) {
+                const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
+                if (g < gap) gap = g, drop = k;
+            }
         }
         return drop;
     }
@@ -878,18 +1099,9 @@ private:
         }
         std::sort(seen.begin(), seen.end());
         seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-        // what a conversation shares with any pinned one is the pinned one's, outside the budget
-        const auto pinned = [this](const Blob* b) {
-            for (const PinnedEntry& p : pinned_) {
-                for (const Checkpoint& m : p.slot.marks)
-                    if (m.state.get() == b) return true;
-                for (const Rows& r : p.slot.rows)
-                    if (r.blob.get() == b) return true;
-            }
-            return false;
-        };
+        // what a conversation shares with any pinned or auto-captured prefix is outside the parked budget
         for (const Blob* b : seen)
-            if (!pinned(b)) h.bytes += b->bytes();
+            if (!is_pinned_blob(b) && !is_auto_prefix_blob(b)) h.bytes += b->bytes();
         return h;
     }
 
@@ -1503,6 +1715,7 @@ private:
     mutable std::recursive_mutex m_;
     std::vector<Slot> slots_;           // the current conversation and the parked ones
     std::vector<PinnedEntry> pinned_;   // named & anonymous pinned prefixes beside them, never pushed out by chats
+    std::vector<PinnedEntry> auto_prefixes_;   // Spill-backed auto-captured shared prefixes, LRU-managed independently
     size_t cur_ = 0;
     uint64_t clock_ = 0;
     size_t evictions_ = 0;
@@ -1513,6 +1726,7 @@ private:
     std::unique_ptr<DiskConversationStore> disk_;
     std::unique_ptr<PrefaultPool> prefault_;
 #endif
+    int64_t prefix_ = -1;           // prefix_at()'s place in the prompt being read; -1: none
 };
 
 }  // namespace strata::poly

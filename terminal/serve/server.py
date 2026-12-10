@@ -105,6 +105,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     PP_CHUNK_MAX,
     PP_FLOOR_TOK_S,
     PP_SLACK,
+    PREFIX_AT_KEY,
     RATE_MIN_SPAN_S,
     RATE_WINDOW_S,
     REASONING_CLOSE,
@@ -2043,6 +2044,20 @@ class StrataEngine:
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
         return f" turn_at={at}" if at is not None else ""
 
+    def prefix_key(self, sampling, ids=None) -> str:
+        """`prefix_at=POS`: where the prompt's static system/tools prefix ends.  Emitted only when the engine
+        advertised `prefix_at=1` and `shared_prefix_mib > 0` in INFO, and never to Hy4."""
+        info = getattr(self, "info", None)
+        if (getattr(self, "hy4_engine", False) or not isinstance(info, dict)
+                or info.get("prefix_at") != 1 or int(info.get("shared_prefix_mib") or 0) <= 0):
+            return ""
+        at = (sampling or {}).get(PREFIX_AT_KEY)
+        if not isinstance(at, int) or isinstance(at, bool) or at < 1:
+            return ""
+        if ids is not None and at >= len(ids) - 1:
+            return ""
+        return f" prefix_at={at}"
+
     def _send(self, text: str, proc0=None):
         btrace("send>", text[:60])
         wlock = getattr(self, "wlock", None)
@@ -2716,10 +2731,14 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}, hy4=getattr(self, "hy4_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        keys0 = self.sampling_keys(
+            {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY)},
+            hy4=getattr(self, "hy4_engine", False),
+        )   # (the hold's key goes on per leg: leg_keys below)
         # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
         # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
         keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
+        keys0 += "" if embeddings else self.prefix_key(sampling, ids)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3335,7 +3354,9 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         hy4 = getattr(self, 'hy4_engine', False)
-        keys = self.sampling_keys(sampling or {}, hy4=hy4) + ("" if hy4 else self.turn_key(ids))
+        keys = (self.sampling_keys(sampling or {}, hy4=hy4)
+                + ("" if hy4 else self.turn_key(ids))
+                + ("" if embeddings else self.prefix_key(sampling, ids)))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -5764,22 +5785,60 @@ class Service:
 
     def _system_turn_end(self, ids) -> int | None:
         """Index in `ids` where leading system/tools turns end (before `Thinking effort level:` on Inkling 2 and
-        before the first non-system turn)."""
+        before the first non-system turn).  Returns None when the prompt has no leading system/developer turn."""
+        if getattr(self.tok, "pre", "") == "laguna":
+            return None
         opens = [i for i, t in enumerate(ids) if t in self.turn_ids]
         if not opens:
             return None
-        if self.call_format != "inkling":
-            return opens[1] if len(opens) > 1 else None
-        sys_id = self.tok.encode("<|message_system|>", parse_special=True)
-        sys_tok = sys_id[0] if len(sys_id) == 1 else None
-        for idx, p in enumerate(opens):
-            if sys_tok is not None and ids[p] != sys_tok:
-                return p
-            nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
-            head = self.tok.decode(ids[p:min(nxt, p + 64)])
-            if "Thinking effort level:" in head:
-                return p
-        return None
+        if self.call_format == "inkling":
+            sys_id = self.tok.encode("<|message_system|>", parse_special=True)
+            sys_tok = sys_id[0] if len(sys_id) == 1 else None
+            if sys_tok is not None and ids[opens[0]] != sys_tok:
+                return None
+            for idx, p in enumerate(opens):
+                if sys_tok is not None and ids[p] != sys_tok:
+                    return p
+                nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
+                head = self.tok.decode(ids[p:min(nxt, p + 64)])
+                if "Thinking effort level:" in head:
+                    return p
+            return None
+        if self.call_format == "dsml":
+            p = opens[0]
+            if p <= 0:
+                return None
+            special = getattr(self.tok, "special_ids", None) or {}
+            bos_ids = {special[k] for k in ("tokenizer.ggml.bos_token_id", "bos") if k in special}
+            body = [t for t in ids[:p] if t not in bos_ids]
+            if not body:
+                return None
+            txt = self.tok.decode(body)
+            for mark in ("<｜begin▁of▁sentence｜>", "<|begin_of_sentence|>", "<bos>", "<s>"):
+                txt = txt.replace(mark, "")
+            return p if txt.strip() else None
+        if self.qwen4:
+            # Qwen4 emits `<|im_start|>system\nReasoning effort is set to ...` (+ tools) as its first turn, followed
+            # by separate `<|im_start|>system\n...` turns for leading system/developer messages before the first
+            # non-system turn.
+            def _is_qwen4_system(pos: int, nxt: int) -> bool:
+                role_head = self.tok.decode(ids[pos + 1:min(nxt, pos + 16)])
+                return role_head.startswith("system\n")
+            if len(opens) < 2 or not _is_qwen4_system(opens[0], opens[1]):
+                return None
+            for idx in range(1, len(opens)):
+                p = opens[idx]
+                nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
+                if not _is_qwen4_system(p, nxt):
+                    return p
+            return None
+        if len(opens) < 2:
+            return None
+        head = self.tok.decode(ids[opens[0]:min(opens[1], opens[0] + 16)])
+        header_line = head.split("\n", 1)[0].lower()
+        if "system" not in header_line and "developer" not in header_line:
+            return None
+        return opens[1]
 
     def keep_start(self, ids, seed: bool = False) -> None:
         """"warm_start": keep the prompt's static system/tools prefix for start_warm(), when it is long and not the one
@@ -5813,14 +5872,76 @@ class Service:
         path = self.warm_path()
         return path.with_name(f"{path.name}-{hashlib.sha256(json.dumps(self.warm_ids).encode()).hexdigest()[:16]}.bin")
 
-    def pin_start(self, make: bool = False) -> bool:
-        """"warm_start" with an engine that pins (strata-poly's INFO pinned_tokens, one conversation at a time): the
-        kept start is pinned from its session file, and a chat that begins with it goes on from there whatever the
-        engine read in between.  `make`: the engine has just read the kept start (start_warm(): there was no file, or
-        the engine refused it - another engine version's, another model file's), and the file is written from that
-        first.  The caller holds self.fifo.  False: nothing is pinned, and requests read the start as before."""
+    def _can_batch_pin_start(self) -> bool:
+        """True when a single `--batch` engine supports named `PIN_CUR`/`PIN_LOAD` warm-start pinning."""
         info = getattr(self.engine, "info", None) or {}
-        if not self.warm_ids or "pinned_tokens" not in info or getattr(self.engine, "batch", False):
+        return (
+            bool(getattr(self.engine, "batch", False))
+            and not hasattr(self.engine, "engines")
+            and "pinned_tokens" in info
+            and "pinned_slots" in info
+            and hasattr(self.engine, "pin_cur")
+            and hasattr(self.engine, "pin_load")
+        )
+
+    def _batch_slots_busy(self) -> bool:
+        slot_cv = getattr(self.engine, "slot_cv", None)
+        if slot_cv is not None:
+            with slot_cv:
+                return any(getattr(self.engine, "slot_busy", ()))
+        return any(getattr(self.engine, "slot_busy", ()))
+
+    @contextlib.contextmanager
+    def _hold_batch_ctl(self):
+        ctl = getattr(self.engine, "ctl", None)
+        if ctl is None or getattr(self.engine, "_ctl_held", False):
+            yield True
+            return
+        if not ctl.acquire(timeout=min(5.0, getattr(self.engine, "CONTROL_WAIT_S", 5.0))):
+            yield False
+            return
+        self.engine._ctl_held = True
+        try:
+            yield True
+        finally:
+            self.engine._ctl_held = False
+            ctl.release()
+
+    def pin_start(self, make: bool = False) -> bool:
+        """"warm_start" with an engine that pins (strata-poly's INFO pinned_tokens): the kept start is pinned from
+        its session file, and a chat that begins with it goes on from there whatever the engine read in between.
+        `make`: the engine has just read the kept start (start_warm(): there was no file, or the engine refused it -
+        another engine version's, another model file's), and the file is written from that first.  The caller holds
+        self.fifo.  False: nothing is pinned, and requests read the start as before."""
+        info = getattr(self.engine, "info", None) or {}
+        if not self.warm_ids or "pinned_tokens" not in info or hasattr(self.engine, "engines"):
+            return False
+        if getattr(self.engine, "batch", False):
+            if not self._can_batch_pin_start():
+                return False
+            path = self.pin_path()
+            with self._hold_batch_ctl() as got_ctl:
+                if not got_ctl or self._batch_slots_busy():
+                    return False
+                try:
+                    if make:
+                        r = self.engine.pin_cur("_warm_start", resident="ram", path=str(path), save=True)
+                        for old in path.parent.glob(f"{self.warm_path().name}-*.bin"):
+                            if old != path:                     # an earlier start's
+                                with contextlib.suppress(OSError):
+                                    old.unlink()
+                    else:
+                        if not path.is_file():
+                            return False
+                        r = self.engine.pin_load("_warm_start", str(path))
+                except (SessionRefused, EngineDied, ValueError, OSError) as e:
+                    print(f"[strata] warm start: the kept prompt start is not pinned from {path.name} ({e})",
+                          flush=True)
+                    return False
+            print(f"[strata] warm start: the {r['tokens']}-token prompt start is pinned from {path.name} "
+                  f"({r['bytes'] >> 20} MiB, {r['ms'] / 1000:.1f} s)", flush=True)
+            return True
+        if not hasattr(self.engine, "session_file"):
             return False
         path = self.pin_path()
         try:
@@ -5921,6 +6042,32 @@ class Service:
             try:
                 with self.fifo:
                     if self.pin_start():                # no read: also after a request that came first
+                        return
+                    if self._can_batch_pin_start():
+                        # Hold ctl atomically across prefill_only + PIN_CUR so no concurrent --batch request can
+                        # overwrite sequence 0 between prompt prefill and pin capture (no TOCTOU).
+                        with self._hold_batch_ctl() as got_ctl:
+                            if not got_ctl or stop.is_set() or self._batch_slots_busy():
+                                took = time.perf_counter() - t0
+                                print(f"[strata] warm start: stopped for a request after {took:.1f} s", flush=True)
+                                return
+                            print(f"[strata] warm start: reading the {len(ids)}-token prompt start kept last time",
+                                  flush=True)
+                            gen = self.engine.generate(ids, 0, {}, stop, prefill_only=True)
+                            try:
+                                for _ in gen:
+                                    if stop.is_set():
+                                        break
+                            finally:
+                                gen.close()
+                            took = time.perf_counter() - t0
+                            last = getattr(self.engine, "last", None) or {}
+                            completed = (not stop.is_set() and last.get("finish") != "cancel"
+                                         and not self._batch_slots_busy())
+                            print(f"[strata] warm start: read {len(ids)} tokens in {took:.1f} s" if completed else
+                                  f"[strata] warm start: stopped for a request after {took:.1f} s", flush=True)
+                            if completed:
+                                self.pin_start(make=True)
                         return
                     if not stop.is_set():
                         print(f"[strata] warm start: reading the {len(ids)}-token prompt start kept last time",
@@ -8514,14 +8661,24 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                        prefix_at = None
+                        eng_info = getattr(self.engine, "info", None)
+                        if (not emb and isinstance(eng_info, dict)
+                                and eng_info.get("prefix_at") == 1
+                                and int(eng_info.get("shared_prefix_mib") or 0) > 0
+                                and getattr(self.engine, "hy4_engine", False) is not True):
+                            end = self._system_turn_end(prompt)
+                            if end is not None and 256 <= end < len(prompt) - 1:
+                                prefix_at = end
                         held = hold_end is not None and budget is not None
-                        if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
-                            pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
-                        elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
-                            pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
+                        if held or prefix_at is not None or (sampling and (HOLD_KEY in sampling or PREFIX_AT_KEY in sampling)):
+                            pass_sampling = {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY)}
+                            if held:
+                                pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                            if prefix_at is not None:
+                                pass_sampling[PREFIX_AT_KEY] = int(prefix_at)
                         else:
-                            pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                            pass_sampling = sampling   # no hold/prefix_at: the engine gets the caller's own sampler object, as before P2
                         if script_guard.on and engine_bias_ok and script_vocab is not None:
                             sb = script_vocab.bias_dict(script_guard.banned_mask, script_guard.hard_ban)
                             if sb:

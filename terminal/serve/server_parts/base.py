@@ -125,6 +125,10 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 # whole reasoning again from the checkpoint before it.  The server's own key in `sampling`, never a client's.
 HOLD_KEY = "_strata_hold"
 
+# Static system/tools prefix boundary (`GEN` / `BGEN` `prefix_at=POS`) for engines that advertise `prefix_at=1`
+# and `shared_prefix_mib > 0` in INFO.  The server's own key in `sampling`, never a client's.
+PREFIX_AT_KEY = "_strata_prefix_at"
+
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
