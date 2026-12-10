@@ -1900,6 +1900,13 @@ void Qwen4::assign_scratch() {
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
     gr_inj_ffn_ = fbuf(n * (size_t) hc_);
+    if (opt_.defer_rank >= 0) {
+        gr_inj_def_ = fbuf(n * (size_t) hc_);
+        d_def_ = fbuf(std::min<size_t>(n, (size_t) kStageRows) * (size_t) n_embd_);
+    } else {
+        gr_inj_def_ = nullptr;
+        d_def_ = nullptr;
+    }
 
     // PLE prefetched embeddings stay live from begin_step() through blk.1
     if (has_ple_ && runs(ple_layer_)) {
@@ -2081,6 +2088,7 @@ void Qwen4::on_copy_seq(int from, int to) {
 void Qwen4::shift_rows(ptrdiff_t by) {
     Engine::shift_rows(by);
     if (gr_inj_ffn_) gr_inj_ffn_ += by * (ptrdiff_t) hc_;
+    if (gr_inj_def_) gr_inj_def_ += by * (ptrdiff_t) hc_;
     if (ple_emb_) ple_emb_ += by * (ptrdiff_t) ple_dim_;
     if (sg_) sg_ += by;
     if (loop_anchor_) loop_anchor_ += by * (ptrdiff_t) hc_dim_;
@@ -4897,6 +4905,9 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                            !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
                              df2_tap_slot_[(size_t) il] >= 0);
     if (can_defer) {
+        if (opt_.defer_rank >= 0 && n <= kStageRows && gr_inj_def_ && can_defer_step(il)) {
+            copy2(gr_inj_ffn_, gr_inj_def_, n * hc_, nullptr, nullptr, 0, st_);
+        }
         gr_deferred_write_ = true;
         return;
     }
@@ -4922,6 +4933,9 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
     }
 #endif
+    if (opt_.defer_rank >= 0 && n <= kStageRows && gr_inj_def_ && can_defer_step(il)) {
+        copy2(gr_inj_ffn_, gr_inj_def_, n * hc_, nullptr, nullptr, 0, st_);
+    }
     dbg("l_last", il, r_, hc_dim_);
     if (loop_on() && il == loop_core_end_ - 1) {
         auto copy_hc = [&](const float* src, float* dst) {
@@ -4980,6 +4994,33 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         dmtp_record_prompt_tap(ao_, dmtp_l39_slot_, pos_, n);
     }
 }
+
+void Qwen4::apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) {
+    (void) prev_pass, (void) cur_il;
+    if (prev_il < 0 || !def || n <= 0) return;
+    if (gr_inj_def_ && d_def_ && n <= kStageRows) {
+        const size_t bytes = (size_t) n * (size_t) n_embd_ * sizeof(float);
+        ck(cudaMemcpyAsync(d_def_, def, bytes, cudaMemcpyHostToDevice, cs(st_)), "q4 apply_deferred");
+        q4_gr_write(r_, d_def_, gr_inj_def_, n_embd_, hc_, n, st_);
+        return;
+    }
+    Engine::apply_deferred(prev_il, prev_pass, cur_il, def, n);
+}
+
+#if !defined(STRATA_GPU_METAL)
+void Qwen4::bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) {
+    (void) prev_pass, (void) cur_il;
+#if !defined(STRATA_GPU_SYCL)
+    if (gr_inj_def_ || prev_il < 0) {
+        bell_add_q4_defer(h_bell_, d_bell_seq_, h_cpu_, fo_, h_cpu_def_[0], h_cpu_def_[1],
+                          prev_il >= 0 ? r_ : nullptr, prev_il >= 0 ? gr_inj_def_ : nullptr,
+                          n_embd_, hc_, n, st_);
+        return;
+    }
+#endif
+    Engine::bell_apply_deferred(prev_il, prev_pass, cur_il, n);
+}
+#endif
 
 void Qwen4::flush_df2_pending() {
     if (!df2_ || df2_pending_n_ <= 0) return;

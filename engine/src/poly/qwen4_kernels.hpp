@@ -23,6 +23,15 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Doorbell immediate + deferred merge for Qwen4 Hyper-Connections: adds immediate misses into fo_ (same layer)
+/// and scatters deferred previous-layer misses directly into r_ using prev_inj (that layer's saved hc_ffn weights),
+/// bypassing current-layer shared gating (sg_) and current-layer gr_inj_ffn_.
+void bell_add_q4_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* fo,
+                       const float* hy_def0, const float* hy_def1, float* r, const float* prev_inj,
+                       int n_embd, int hc, int rows, void* stream);
+#endif
+
 /// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1 quant.
 /// Updates r in place, writes xn [rows, hc * n_embd], and (when xq != nullptr) Q8_1 blocks of xn into xq.
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,

@@ -190,7 +190,8 @@ struct Options {
     int defer_rank = -1;          ///< opt-in Expert Deferral (--defer-rank, STRATA_DEFER_RANK): a routed expert outside
                                   ///< VRAM whose min rank across the decode/verify call is >= defer_rank is computed
                                   ///< asynchronously on the CPU while the card advances and merged at the next MoE step
-                                  ///< (-1: off, byte-identical; 0: defer all CPU misses; last MoE step never defers)
+                                  ///< (-1: off, byte-identical; >=0 approximate overlap, rank 0 defers all CPU misses
+                                  ///< which can affect strict JSON/tool formatting at low VRAM; last MoE step never defers)
     int route_top = 0;            ///< a token's routed experts from this place on (the router's first choice is 0) are
                                   ///< left out, in VRAM or not, where the host routes (--route-top); 0: none is
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
@@ -1526,6 +1527,7 @@ protected:
     uint8_t luid_[8] = {};
     VramBudgetRateLimiter vram_limiter_;
     int64_t vram_last_mid_poll_ms_ = -1;
+    DxgiReclaimTracker dxgi_reclaim_;
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for

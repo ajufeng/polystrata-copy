@@ -14325,11 +14325,16 @@ def main() -> int:
                  "change them: " + ("START-HERE.bat" if WIN else "./setup.sh") + " --setup --model NAME "
                  + " ".join(given) + " ...")
     if have and a.calibrate and not (a.setup or a.check):
+        matched = [c for c in have
+                   if (not a.model or choices_from_config(c)["model"] == a.model)
+                   and (not a.family or choices_from_config(c)["family"] == a.family)]
         targets = calibration_targets(have, a.model, a.family)
-        if not targets:                                # #2036: --model names a model that is not installed
-            names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in have}))
-            fail(f"--calibrate: {a.model or a.family} is not installed (installed: {names})",
-                 "calibrate an installed model, or set this one up first without --calibrate")
+        if not targets:
+            if (a.model or a.family) and not matched:    # #2036: --model/--family names a model that is not installed
+                names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in have}))
+                fail(f"--calibrate: {a.model or a.family} is not installed (installed: {names})",
+                     "calibrate an installed model, or set this one up first without --calibrate")
+            targets = matched
         have = targets
         engine_update_note()
         pick_cfg = have[0]
@@ -14338,8 +14343,12 @@ def main() -> int:
             for i, c in enumerate(have, 1):
                 say(f"  {i}) {json.loads(c.read_text(encoding='utf-8-sig')).get('model_name', c.stem)}")
             pick_cfg = have[int(ask("Tune which one?", [str(i) for i in range(1, len(have) + 1)], "1", a.yes)) - 1]
-        if poly_config(json.loads(pick_cfg.read_text(encoding="utf-8-sig"))):
+        pick_data = json.loads(pick_cfg.read_text(encoding="utf-8-sig"))
+        if poly_config(pick_data):
             warn("--calibrate measures settings of the Qwen engine: strata-poly has none of them, so nothing is "
+                 "tuned")
+        elif choices_from_config(pick_cfg)["family"] in (set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES)):
+            warn("--calibrate measures settings of the Qwen engine: this model family has none of them, so nothing is "
                  "tuned")
         elif not calibrate_config(pick_cfg):           # #447: said again where it is not lost above the start
             say()

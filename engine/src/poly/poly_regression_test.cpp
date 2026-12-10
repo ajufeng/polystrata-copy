@@ -3336,6 +3336,26 @@ int main() {
                            max_abs_diff(dref8, dp8) < 1e-4f,
                        "P2-B bell: Qwen4 doorbell + pool_ + --defer-rank 1 matches non-bell defer baseline");
             }
+            // 13d. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --defer-rank 0 vs non-bell --defer-rank 0
+            {
+                std::vector<float> d0ref1, d0ref2, d0ref8;
+                {
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "0");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "0");
+                    auto e = Engine::open(make_bell_opts(-1, 0, true));
+                    run_suite(*e, d0ref1, d0ref2, d0ref8);
+                }
+                ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                auto e = Engine::open(make_bell_opts(1, 0, true));
+                std::vector<float> d0p1, d0p2, d0p8;
+                run_suite(*e, d0p1, d0p2, d0p8);
+                expect(max_abs_diff(d0ref1, d0p1) < 1e-4f && max_abs_diff(d0ref2, d0p2) < 1e-4f &&
+                           max_abs_diff(d0ref8, d0p8) < 1e-4f &&
+                           argmax(d0ref1) == argmax(d0p1) && argmax(d0ref2) == argmax(d0p2) &&
+                           argmax(d0ref8) == argmax(d0p8),
+                       "P2-B bell: Qwen4 doorbell + pool_ + --defer-rank 0 (gr_inj_def_) matches non-bell defer");
+            }
             // 13d. STRATA_POLY_TRIM_STACK=1 + STRATA_POLY_PASS_GRAPHS=2 + STRATA_POLY_ASYNC_RETURN=1
             {
                 ScopedEnv e1("STRATA_QWEN4_BELL", "1");

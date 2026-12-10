@@ -282,6 +282,10 @@ def package_family(
 
     tables = ht.stage_tables(stage, archs, hlv, ROOT / "tools" / "hip") if hlv else []
     print(f"  [{fam}] hipBLASLt tuning tables: {', '.join(tables) or 'none'}")
+    prof = ROOT / "data" / "profiles" / "qwen4exp-40x256.prof"
+    if prof.is_file():
+        (stage / "profiles").mkdir(exist_ok=True)
+        shutil.copy2(prof, stage / "profiles" / "qwen4exp-40x256.prof")
 
     asset = f"strata-poly-windows-x64-hip-{fam}-{src}.zip"
     z = out / asset

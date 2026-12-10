@@ -133,6 +133,10 @@ protected:
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
+    void apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) override;
+#if !defined(STRATA_GPU_METAL)
+    void bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) override;
+#endif
     int next_layer(int il) override;
     int current_pass() const override { return pass_; }
     bool reads_by_layer() const override { return !loop_on(); }
@@ -484,7 +488,7 @@ private:
 
     // Device scratch
     float *gr_xn_ = nullptr, *gr_lo_inj_ = nullptr, *gr_lo_ = nullptr, *gr_gate_ = nullptr;
-    float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr;
+    float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr, *gr_inj_def_ = nullptr, *d_def_ = nullptr;
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;

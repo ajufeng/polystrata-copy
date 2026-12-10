@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -11,6 +12,13 @@ namespace strata::poly {
 inline constexpr uint64_t kDefaultWddmVramFloorBytes = uint64_t(1) << 30;      // 1 GiB WDDM safety floor
 inline constexpr uint64_t kDefaultArenaHysteresisBytes = uint64_t(64) << 20;  // 64 MiB hysteresis band
 inline constexpr int64_t kDefaultVramPollIntervalMs = 120;                    // rate-limit DXGI/CUDA polls
+
+// Match src/core/device.cu's STRATA_WDDM_MARGIN_MIB parsing so startup sizing and runtime guard enforce the same floor.
+inline uint64_t parse_wddm_vram_floor_bytes(const char* env_value) {
+    if (env_value == nullptr || *env_value == '\0') return kDefaultWddmVramFloorBytes;
+    const int mib = std::atoi(env_value);
+    return mib > 0 ? (static_cast<uint64_t>(mib) << 20) : 0;
+}
 
 inline uint64_t vram_saturating_add(uint64_t a, uint64_t b) {
     return std::numeric_limits<uint64_t>::max() - a < b ? std::numeric_limits<uint64_t>::max() : a + b;
@@ -43,6 +51,9 @@ struct VramBudgetSnapshot {
     uint64_t vpool_bytes = 0;
     uint64_t kv_step_bytes = 0;
     uint64_t extra_need_bytes = 0;
+    // VRAM already freed by recent shrinks that Windows WDDM/HIP DXGI CurrentUsage has not yet reflected.
+    // Credited against ShrinkAndFree only (never GrowCache) so stale DXGI does not trigger runaway re-shrinking.
+    uint64_t pending_dxgi_reclaim_bytes = 0;
 };
 
 enum class VramPressureAction {
@@ -77,8 +88,10 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
     const uint64_t from_vpool = std::min(snap.vpool_bytes, snap.extra_need_bytes);
     const uint64_t cuda_new_need = vram_saturating_sub(snap.extra_need_bytes, from_vpool);
 
+    const uint64_t effective_dxgi_usage =
+        vram_saturating_sub(snap.dxgi_usage_bytes, snap.pending_dxgi_reclaim_bytes);
     const uint64_t dxgi_req = vram_saturating_add(
-        snap.dxgi_usage_bytes, vram_saturating_add(base_margin, snap.extra_need_bytes));
+        effective_dxgi_usage, vram_saturating_add(base_margin, snap.extra_need_bytes));
     const uint64_t dxgi_over = use_dxgi ? vram_saturating_sub(dxgi_req, snap.dxgi_budget_bytes) : 0;
 
     const uint64_t cuda_req = vram_saturating_add(base_margin, cuda_new_need);
@@ -116,6 +129,25 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
         d.action = VramPressureAction::Hold;
     }
     return d;
+}
+
+inline uint64_t reclaimable_cache_headroom_bytes(const VramBudgetConfig& cfg,
+                                                 const VramBudgetSnapshot& snap,
+                                                 size_t slack_bytes) {
+    const uint64_t grow_base = cfg.grow_reserve_bytes > 0 ? cfg.grow_reserve_bytes : cfg.reserve_bytes;
+    const bool use_dxgi = snap.dxgi_valid && !cfg.ignore_dxgi_budget;
+    const uint64_t floor_base =
+        (cfg.wddm_active && use_dxgi) ? std::max(grow_base, cfg.wddm_floor_bytes) : grow_base;
+    const uint64_t floor = vram_saturating_add(floor_base, static_cast<uint64_t>(slack_bytes));
+    uint64_t room = vram_saturating_sub(snap.cuda_free_bytes, floor);
+    if (use_dxgi) {
+        // Prompt-reclaim growth must use raw DXGI usage (never pending_dxgi_reclaim_bytes) and honor
+        // grow_reserve_bytes so end_read()/narrow_stage() cannot re-grow into mind_card_vram()'s reserve band.
+        const uint64_t dxgi_free = vram_saturating_sub(snap.dxgi_budget_bytes, snap.dxgi_usage_bytes);
+        const uint64_t dxgi_room = vram_saturating_sub(dxgi_free, floor);
+        room = std::min(room, dxgi_room);
+    }
+    return room;
 }
 
 struct VpoolClaimStepInput {
@@ -182,6 +214,56 @@ private:
     int64_t last_poll_ms_ = -1;
     size_t last_kv_step_bytes_ = 0;
     VramBudgetSnapshot last_snapshot_{};
+};
+
+// Tracks VRAM freed by ShrinkAndFree when Windows WDDM/HIP DXGI CurrentUsage lags behind hipMemGetInfo.
+// Any drop in DXGI usage retires the reflected portion; any increase resets the credit immediately so real
+// new pressure is never masked.
+class DxgiReclaimTracker {
+public:
+    void note_reclaim(bool dxgi_valid, uint64_t dxgi_usage_bytes, uint64_t freed_bytes) {
+        if (!dxgi_valid || freed_bytes == 0) return;
+        if (!active_) {
+            baseline_usage_bytes_ = dxgi_usage_bytes;
+            active_ = true;
+        }
+        pending_bytes_ = vram_saturating_add(pending_bytes_, freed_bytes);
+    }
+
+    uint64_t observe(bool dxgi_valid, uint64_t dxgi_usage_bytes) {
+        if (!active_ || !dxgi_valid) {
+            reset();
+            return 0;
+        }
+        if (dxgi_usage_bytes < baseline_usage_bytes_) {
+            const uint64_t reflected = baseline_usage_bytes_ - dxgi_usage_bytes;
+            pending_bytes_ = vram_saturating_sub(pending_bytes_, reflected);
+            baseline_usage_bytes_ = dxgi_usage_bytes;
+            if (pending_bytes_ == 0) active_ = false;
+        } else if (dxgi_usage_bytes > baseline_usage_bytes_) {
+            reset();
+        }
+        return pending_bytes_;
+    }
+
+    void note_alloc(uint64_t alloc_bytes) {
+        if (!active_ || alloc_bytes == 0) return;
+        pending_bytes_ = vram_saturating_sub(pending_bytes_, alloc_bytes);
+        if (pending_bytes_ == 0) active_ = false;
+    }
+
+    void reset() {
+        active_ = false;
+        baseline_usage_bytes_ = 0;
+        pending_bytes_ = 0;
+    }
+
+    uint64_t pending_bytes() const { return pending_bytes_; }
+
+private:
+    bool active_ = false;
+    uint64_t baseline_usage_bytes_ = 0;
+    uint64_t pending_bytes_ = 0;
 };
 
 struct KvStepEntry {

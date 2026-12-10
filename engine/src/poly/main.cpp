@@ -2989,9 +2989,9 @@ void usage() {
                  "                         or later among its experts is left out: faster, and the answers move a\n"
                  "                         little (default 0 = none is; setup gives Qwen3.6 6)\n"
                  "  --defer-rank N         opt-in Expert Deferral: a CPU-missed expert whose min rank in a decode /\n"
-                 "                         verify call is >= N is computed asynchronously while the card runs the\n"
-                 "                         next layer and merged there (-1 = off, byte-identical; 0 = defer all\n"
-                 "                         CPU misses; last MoE layer never defers; STRATA_DEFER_RANK=N overrides)\n"
+                 "                         verify call is >= N overlaps asynchronously with the next layer (-1 = off,\n"
+                 "                         byte-identical; >= 0 is approximate overlap: N = 0 defers all CPU misses and at\n"
+                 "                         low VRAM may alter strict JSON/tool formatting; STRATA_DEFER_RANK=N overrides)\n"
                  "  --route-top N          a token's experts from place N+1 on are left out, in VRAM or not, where\n"
                  "                         the host routes (default 0 = none is)\n"
                  "  --attn-requant TYPE    Inkling 2: its attention's matrices quantized again to TYPE (q5_k, q6_k,\n"
@@ -3492,10 +3492,15 @@ int main(int argc, char** argv) {
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
                                  "it off\n",
                          o.tail_skip, o.tail_skip + 1);
-        if (o.defer_rank >= 0)
+        if (o.defer_rank >= 0) {
             std::fprintf(stderr, "strata-poly: expert deferral rank %d: CPU-missed experts ranked >= %d in decode/"
                                  "verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)\n",
                          o.defer_rank, o.defer_rank);
+            if (o.defer_rank == 0 && engine.cached_experts() < engine.total_experts())
+                std::fprintf(stderr, "strata-poly: note: --defer-rank 0 omits rank-0 CPU expert output until the "
+                                     "next layer; at low VRAM coverage this can alter strict tool/JSON formatting "
+                                     "(prefer --defer-rank 1 for exact rank-0 routing)\n");
+        }
         // Pages on another node than the threads are read at about two thirds of the speed.  The file cache puts a
         // page on the node of whatever read it first, so a file read back by something else lands on any.
         const bool far = engine.numa_share() > 0.0 && engine.numa_share() < 0.95;

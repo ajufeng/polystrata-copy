@@ -1887,8 +1887,10 @@ VramBudgetConfig Engine::vram_budget_config() const {
 #ifdef _WIN32
     cfg.wddm_active = true;
     // DXGI CurrentBudget already accounts for WDDM OS/DWM overhead; scale the WDDM shrink floor to
-    // the runtime shrink floor (capped at 1 GiB) so 8 GB cards do not double-count a 1 GiB reserve.
-    cfg.wddm_floor_bytes = std::min<uint64_t>(cfg.reserve_bytes, kDefaultWddmVramFloorBytes);
+    // the runtime shrink floor (capped by STRATA_WDDM_MARGIN_MIB, default 1 GiB) so 8 GB cards do not
+    // double-count a 1 GiB reserve and explicit STRATA_WDDM_MARGIN_MIB overrides align startup & runtime.
+    const uint64_t wddm_cap = parse_wddm_vram_floor_bytes(std::getenv("STRATA_WDDM_MARGIN_MIB"));
+    cfg.wddm_floor_bytes = std::min<uint64_t>(cfg.reserve_bytes, wddm_cap);
 #else
     cfg.wddm_active = false;
     cfg.wddm_floor_bytes = kDefaultWddmVramFloorBytes;
@@ -1905,6 +1907,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
         cached.vpool_bytes = vpool_bytes();
         cached.kv_step_bytes = cur_kv_step;
         cached.extra_need_bytes = extra_need_bytes;
+        cached.pending_dxgi_reclaim_bytes = dxgi_reclaim_.pending_bytes();
         return cached;
     }
     VramBudgetSnapshot snap{};
@@ -1922,6 +1925,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
             luid_, snap.dxgi_budget_bytes, snap.dxgi_usage_bytes, why);
     }
 #endif
+    snap.pending_dxgi_reclaim_bytes = dxgi_reclaim_.observe(snap.dxgi_valid, snap.dxgi_usage_bytes);
     vram_limiter_.record_poll(now_ms, cur_kv_step, snap);
     return snap;
 }
@@ -1955,7 +1959,9 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
                 const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
-                    vpool_release(rel_target);
+                    size_t rel = 0;
+                    vpool_release(rel_target, &rel);
+                    dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
                     refresh_pool_budget();
                 }
             }
@@ -2003,7 +2009,9 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
                 const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
-                    vpool_release(rel_target);
+                    size_t rel = 0;
+                    vpool_release(rel_target, &rel);
+                    dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
                     refresh_pool_budget();
                 }
             }
@@ -2016,11 +2024,13 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                     const size_t add = std::min(room, more - vpool_bytes());
                     if (add >= pg_) {
                         vpool_claim_to_budget(dec.effective_margin_bytes, vpool_bytes() + add, claimed);
+                        dxgi_reclaim_.note_alloc(claimed);
                         refresh_pool_budget();
                     }
                 } else {
                     const size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (more - vpool_bytes()));
                     vpool_claim_to_budget(dec.effective_margin_bytes, target_pool, claimed);
+                    dxgi_reclaim_.note_alloc(claimed);
                     refresh_pool_budget();
                 }
             }
@@ -2059,8 +2069,12 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         if (carry_lent_ && (over_budget || dec.action == VramPressureAction::ShrinkAndFree)) {
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
             sync_st("a read's rows");
+            const size_t had_carry = carry_map_.mapped;
             vmm_unmap(carry_map_, 0);
             carry_lent_ = false;
+            if (had_carry > carry_map_.mapped) {
+                dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, had_carry - carry_map_.mapped);
+            }
             budget_ += carry_cut_;
             carry_cut_ -= std::min(carry_cut_, more);
             snap = query_vram_snapshot(more, /*force=*/true);
@@ -2074,7 +2088,11 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             cut = std::max(cut, (size_t) dec.shrink_target_bytes);
         }
         if (exp_ && cut > 0 && arena_.mapped > 0) {
+            const size_t had_arena = arena_.mapped;
             shrink_cache(cut);
+            if (had_arena > arena_.mapped) {
+                dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, had_arena - arena_.mapped);
+            }
             snap = query_vram_snapshot(more, /*force=*/true);
             dec = evaluate_vram_budget(cfg, snap);
         }
@@ -2082,7 +2100,11 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
             sync_st("the expert staging buffer");
             drop_ring_next();
+            const size_t had_stage = stage_map_.mapped;
             vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
+            if (had_stage > stage_map_.mapped) {
+                dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, had_stage - stage_map_.mapped);
+            }
             stage_bytes_ = stage_narrow_;
             stage_two_ = false;
             staged_il_ = -1;
@@ -5288,8 +5310,9 @@ bool Engine::mind_card_vram(bool allow_grow) {
             uint64_t budget = 0, usage = 0;
             std::string why;
             if (strata::platform::gpu_local_memory_budget(luid_, budget, usage, why)) {
+                const uint64_t wddm_cap = parse_wddm_vram_floor_bytes(std::getenv("STRATA_WDDM_MARGIN_MIB"));
                 const uint64_t margin =
-                    std::min<uint64_t>((uint64_t) std::max(reserve_mib_ / 2, 64) << 20, kDefaultWddmVramFloorBytes);
+                    std::min<uint64_t>((uint64_t) std::max(reserve_mib_ / 2, 64) << 20, wddm_cap);
                 if (vram_saturating_add(usage, margin) > budget) pressure = true;
             }
         }
@@ -5310,6 +5333,7 @@ bool Engine::mind_card_vram(bool allow_grow) {
     const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
     if (dec.action == VramPressureAction::ShrinkAndFree) {
         const size_t target = (size_t) dec.shrink_target_bytes;
+        const size_t had_arena_before = arena_.mapped;
         size_t released = 0;
         if (pool_on_ && target > 0 && !vpool_.empty()) {
             size_t rel = 0;
@@ -5326,6 +5350,9 @@ bool Engine::mind_card_vram(bool allow_grow) {
                 released += rel;
             }
         }
+        const uint64_t freed_from_vram =
+            pool_on_ ? released : (had_arena_before > arena_.mapped ? had_arena_before - arena_.mapped : 0);
+        dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, freed_from_vram);
         held_is_budget();
         if (released > 0 || need_arena > 0) {
             std::fprintf(stderr,
@@ -5349,6 +5376,7 @@ bool Engine::mind_card_vram(bool allow_grow) {
                 const size_t add = std::min(room_cap, (size_t) dec.grow_budget_bytes - vpool_bytes());
                 if (add >= pg_) {
                     vpool_claim_to_budget((size_t) dec.grow_margin_bytes, vpool_bytes() + add, claimed);
+                    dxgi_reclaim_.note_alloc(claimed);
                 }
             }
             const size_t have = vpool_bytes(), slack = 2 * cur_kv_step;
@@ -5358,7 +5386,10 @@ bool Engine::mind_card_vram(bool allow_grow) {
             }
             return false;
         }
-        return grow_cache((size_t) dec.grow_budget_bytes) > 0;
+        const size_t before_grow = arena_.mapped;
+        const bool grew = grow_cache((size_t) dec.grow_budget_bytes) > 0;
+        if (arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+        return grew;
     }
     return false;
 }
@@ -5435,17 +5466,7 @@ size_t Engine::reclaimable_cache_headroom() {
     }
     const VramBudgetConfig cfg = vram_budget_config();
     const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
-    const bool use_dxgi = snap.dxgi_valid && !cfg.ignore_dxgi_budget;
-    const uint64_t floor_base =
-        (cfg.wddm_active && use_dxgi) ? std::max(cfg.reserve_bytes, cfg.wddm_floor_bytes) : cfg.reserve_bytes;
-    const uint64_t floor = vram_saturating_add(floor_base, (uint64_t) slack);
-    uint64_t room = snap.cuda_free_bytes > floor ? snap.cuda_free_bytes - floor : 0;
-    if (use_dxgi) {
-        const uint64_t dxgi_free =
-            snap.dxgi_budget_bytes > snap.dxgi_usage_bytes ? snap.dxgi_budget_bytes - snap.dxgi_usage_bytes : 0;
-        const uint64_t dxgi_room = dxgi_free > floor ? dxgi_free - floor : 0;
-        room = std::min(room, dxgi_room);
-    }
+    const uint64_t room = reclaimable_cache_headroom_bytes(cfg, snap, slack);
     return (size_t) std::min<uint64_t>(room, (uint64_t) SIZE_MAX);
 }
 
@@ -5540,8 +5561,11 @@ void Engine::lend_prompt() {
     }
     if (want_grow > 0) {
         const size_t grow = std::min(want_grow, reclaimable_cache_headroom());
-        if (grow > 0) grow_cache(grow, true);
-        else held_is_budget();
+        if (grow > 0) {
+            const size_t before_grow = arena_.mapped;
+            grow_cache(grow, true);
+            if (!pool_on_ && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+        } else held_is_budget();
     } else {
         held_is_budget();
     }
@@ -5622,8 +5646,11 @@ void Engine::narrow_stage() {
     }
     if (exp_ && stage_cut_ > 0) {
         const size_t grow = std::min(stage_cut_, reclaimable_cache_headroom());
-        if (grow > 0) grow_cache(grow, true);
-        else held_is_budget();
+        if (grow > 0) {
+            const size_t before_grow = arena_.mapped;
+            grow_cache(grow, true);
+            if (!pool_on_ && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+        } else held_is_budget();
     }
     stage_cut_ = 0;
 }
@@ -5692,8 +5719,11 @@ void Engine::end_read() {
         }
         if (exp_ && reclaim > 0) {
             const size_t grow = std::min(reclaim, reclaimable_cache_headroom());
-            if (grow > 0) grow_cache(grow, true);
-            else held_is_budget();
+            if (grow > 0) {
+                const size_t before_grow = arena_.mapped;
+                grow_cache(grow, true);
+                if (!pool_on_ && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+            } else held_is_budget();
         }
         if (next_) next_->end_read();
         return;
@@ -16130,8 +16160,11 @@ void Engine::carry_give() {
     }
     if (exp_ && carry_cut_ > 0) {
         const size_t grow = std::min(carry_cut_, reclaimable_cache_headroom());
-        if (grow > 0) grow_cache(grow, true);
-        else held_is_budget();
+        if (grow > 0) {
+            const size_t before_grow = arena_.mapped;
+            grow_cache(grow, true);
+            if (!pool_on_ && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+        } else held_is_budget();
     }
     carry_cut_ = 0;
 }

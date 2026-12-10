@@ -3,6 +3,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
+#include "bell.cuh"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -6380,6 +6381,63 @@ bool q4_seg_attend_generic(const float* q, const QsaSegSlot* d_slots, QsaSegRowM
     else return false;
     launched("q4_seg_attend_generic");
     return true;
+}
+
+__global__ void bell_add_q4_defer_kernel(const ExpertBell* bell, uint32_t* __restrict__ seq, const float* hy_imm,
+                                         float* __restrict__ fo, const float* hy_def0, const float* hy_def1,
+                                         float* __restrict__ r, const float* __restrict__ prev_inj,
+                                         int n_embd, int hc, int rows) {
+    const uint32_t s_imm = seq[1];
+    const uint32_t s_def = seq[2];
+    if (threadIdx.x == 0) {
+        if (s_def != 0) bell_wait_ge(&bell->ack_def, bell, s_def);
+        if (s_imm != 0) bell_wait_ge(&bell->ack, bell, s_imm);
+    }
+    __syncthreads();
+    if (s_def != 0 || s_imm != 0) {
+        __threadfence_system();
+        if (s_imm != 0) {
+            const int total = rows * n_embd;
+            for (int i = threadIdx.x; i < total; i += blockDim.x) fo[i] += *(volatile const float*) (hy_imm + i);
+        }
+        if (s_def != 0 && r != nullptr && prev_inj != nullptr) {
+            const float* const hd = (s_def & 1u) ? hy_def1 : hy_def0;
+            for (int t = 0; t < rows; ++t) {
+                float gw[8];
+                const int nh = hc <= 8 ? hc : 8;
+                for (int c = 0; c < nh; ++c) {
+                    gw[c] = 2.0f * q4_sigmoid(prev_inj[(size_t) t * hc + c] / float(hc));
+                }
+                const float* const bo = hd + (size_t) t * n_embd;
+                float* const r_base = r + (size_t) t * hc * n_embd;
+                for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+                    const float d = *(volatile const float*) (bo + i);
+                    for (int c = 0; c < nh; ++c) {
+                        r_base[(size_t) c * n_embd + i] = fmaf(d, gw[c], r_base[(size_t) c * n_embd + i]);
+                    }
+                    for (int c = nh; c < hc; ++c) {
+                        const float g = 2.0f * q4_sigmoid(prev_inj[(size_t) t * hc + c] / float(hc));
+                        r_base[(size_t) c * n_embd + i] = fmaf(d, g, r_base[(size_t) c * n_embd + i]);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        seq[2] = seq[3];
+        seq[3] = 0;
+        seq[1] = 0;
+    }
+}
+
+void bell_add_q4_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* fo,
+                       const float* hy_def0, const float* hy_def1, float* r, const float* prev_inj,
+                       int n_embd, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    bell_add_q4_defer_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy_imm, fo, hy_def0, hy_def1, r, prev_inj,
+                                                       n_embd, hc, rows);
+    launched("bell_add_q4_defer");
 }
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)

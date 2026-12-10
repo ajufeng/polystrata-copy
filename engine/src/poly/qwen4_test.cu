@@ -3338,6 +3338,109 @@ void test_batch_kv_f16(std::mt19937& rng, cudaStream_t st) {
     std::printf("PASS batch_kv_f16 (contiguous, device-at, ring+host mirror, multi-seq --batch: bitwise exact)\n");
 }
 #endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+void test_bell_add_q4_defer(std::mt19937& rng, cudaStream_t st) {
+    auto alloc_pinned = [](size_t bytes) -> void* {
+        void* p = nullptr;
+#if defined(STRATA_USE_HIP)
+        if (hipHostMalloc(&p, bytes, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) return nullptr;
+#else
+        if (cudaMallocHost(&p, bytes) != cudaSuccess) return nullptr;
+#endif
+        std::memset(p, 0, bytes);
+        return p;
+    };
+    const int n_embd = 256, hc = 4;
+    for (int rows : {1, 3}) {
+        const size_t n_fo = (size_t) rows * n_embd;
+        const size_t n_r = (size_t) rows * hc * n_embd;
+        const auto r0 = rand_vec(n_r, rng, 0.5f);
+        const auto fo0 = rand_vec(n_fo, rng, 0.5f);
+        const auto imm0 = rand_vec(n_fo, rng, 0.5f);
+        const auto def0 = rand_vec(n_fo, rng, 0.5f);
+        const auto def1 = rand_vec(n_fo, rng, 0.5f);
+        const auto prev_inj = rand_vec((size_t) rows * hc, rng, 2.0f);
+
+        auto* bell = (ExpertBell*) alloc_pinned(sizeof(ExpertBell));
+        auto* hy_imm = (float*) alloc_pinned(n_fo * sizeof(float));
+        auto* hy_def0 = (float*) alloc_pinned(n_fo * sizeof(float));
+        auto* hy_def1 = (float*) alloc_pinned(n_fo * sizeof(float));
+        if (!bell || !hy_imm || !hy_def0 || !hy_def1) {
+            std::fprintf(stderr, "FAIL test_bell_add_q4_defer pinned alloc\n");
+            std::exit(1);
+        }
+        std::memcpy(hy_imm, imm0.data(), n_fo * sizeof(float));
+        std::memcpy(hy_def0, def0.data(), n_fo * sizeof(float));
+        std::memcpy(hy_def1, def1.data(), n_fo * sizeof(float));
+
+        uint32_t* d_seq = nullptr;
+        float *d_r = nullptr, *d_fo = nullptr, *d_prev_inj = nullptr;
+        ck(cudaMalloc(&d_seq, 4 * sizeof(uint32_t)), "m");
+        ck(cudaMalloc(&d_r, n_r * sizeof(float)), "m");
+        ck(cudaMalloc(&d_fo, n_fo * sizeof(float)), "m");
+        ck(cudaMalloc(&d_prev_inj, (size_t) rows * hc * sizeof(float)), "m");
+        ck(cudaMemcpy(d_prev_inj, prev_inj.data(), (size_t) rows * hc * sizeof(float), cudaMemcpyHostToDevice), "c");
+
+        auto check_case = [&](uint32_t s_imm, uint32_t s_def, uint32_t s_next) {
+            bell->abort = 0;
+            bell->ack = s_imm;
+            bell->ack_def = s_def;
+            const uint32_t seq_in[4] = {std::max(s_imm, s_def), s_imm, s_def, s_next};
+            ck(cudaMemcpy(d_seq, seq_in, sizeof(seq_in), cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_r, r0.data(), n_r * sizeof(float), cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_fo, fo0.data(), n_fo * sizeof(float), cudaMemcpyHostToDevice), "c");
+
+            bell_add_q4_defer(bell, d_seq, hy_imm, d_fo, hy_def0, hy_def1, d_r, d_prev_inj, n_embd, hc, rows, st);
+            ck(cudaStreamSynchronize(st), "sync");
+
+            std::vector<float> r_got(n_r), fo_got(n_fo);
+            uint32_t seq_got[4] = {};
+            ck(cudaMemcpy(r_got.data(), d_r, n_r * sizeof(float), cudaMemcpyDeviceToHost), "c");
+            ck(cudaMemcpy(fo_got.data(), d_fo, n_fo * sizeof(float), cudaMemcpyDeviceToHost), "c");
+            ck(cudaMemcpy(seq_got, d_seq, sizeof(seq_got), cudaMemcpyDeviceToHost), "c");
+
+            std::vector<float> fo_ref = fo0;
+            if (s_imm != 0) {
+                for (size_t i = 0; i < n_fo; ++i) fo_ref[i] += imm0[i];
+            }
+            std::vector<float> r_ref = r0;
+            if (s_def != 0) {
+                const auto& src = (s_def & 1u) ? def1 : def0;
+                for (int t = 0; t < rows; ++t) {
+                    for (int c = 0; c < hc; ++c) {
+                        const float gw = 2.0f * (float) sig64((double) prev_inj[(size_t) t * hc + c] / hc);
+                        for (int i = 0; i < n_embd; ++i) {
+                            r_ref[((size_t) t * hc + c) * n_embd + i] += src[(size_t) t * n_embd + i] * gw;
+                        }
+                    }
+                }
+            }
+            if (max_diff(fo_ref, fo_got) > 1e-5f || max_diff(r_ref, r_got) > 1e-5f ||
+                seq_got[1] != 0 || seq_got[2] != s_next || seq_got[3] != 0) {
+                std::fprintf(stderr,
+                             "FAIL bell_add_q4_defer (rows=%d s_imm=%u s_def=%u) fo=%.2e r=%.2e seq=[%u,%u,%u,%u]\n",
+                             rows, s_imm, s_def, max_diff(fo_ref, fo_got), max_diff(r_ref, r_got), seq_got[0],
+                             seq_got[1], seq_got[2], seq_got[3]);
+                std::exit(1);
+            }
+        };
+
+        check_case(7u, 2u, 4u);  // even ping-pong slot -> hy_def0 + immediate hy_imm -> fo_
+        check_case(0u, 5u, 0u);  // odd ping-pong slot -> hy_def1, immediate skipped -> fo_ untouched
+
+        cudaFree(d_seq);
+        cudaFree(d_r);
+        cudaFree(d_fo);
+        cudaFree(d_prev_inj);
+        cudaFreeHost(bell);
+        cudaFreeHost(hy_imm);
+        cudaFreeHost(hy_def0);
+        cudaFreeHost(hy_def1);
+    }
+    std::printf("PASS bell_add_q4_defer (imm -> fo_, prev_inj ping-pong def -> r_, rows=1/3)\n");
+}
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3432,6 +3535,7 @@ int main(int argc, char** argv) {
     test_batch_kv_f16(rng, st);
 #if !defined(STRATA_GPU_SYCL)
     test_draft_head_q4_and_vocab(st);
+    test_bell_add_q4_defer(rng, st);
 #endif
 #endif
     test_route_rows_nan_safety(st);

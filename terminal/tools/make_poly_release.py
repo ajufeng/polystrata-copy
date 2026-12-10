@@ -62,18 +62,21 @@ def main(argv: list[str] | None = None) -> int:
     setup.cmake_build(setup.engine_src(), poly, "strata-poly", ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF",
                                                                 *setup.ggml_defs(setup.llama_override()), *defs], vcvars, poly / "build.bat")
     setup.cmake_build(ROOT / "tools" / "vision", vis, "strata-vision", ["-DSTRATA_VISION_CUDA=ON", *defs], vcvars, vis / "build.bat")
-    # Sanity-check that the built binary launches cleanly before packaging it for release.
+    # Sanity-check that the built binary launches cleanly before packaging it for release (strata-poly --help exits 2).
     chk = subprocess.run([str(poly / setup.POLY_EXE), "--help"], capture_output=True, text=True)
-    if chk.returncode != 0:
+    if chk.returncode not in (0, 2):
         sys.exit(f"{poly / setup.POLY_EXE} --help failed (exit {chk.returncode}):\n{chk.stderr}")
     src = setup.source_hash(setup.ENGINE_SOURCES)
     meta = {"source": "release", "version": setup.source_version(), "archs": ARCHS, "cuda": f"{cuda_v[0]}.{cuda_v[1]}",
             "src": src, "vision": "gpu", "vision_src": setup.source_hash(setup.VISION_SOURCES)}
     out.mkdir(parents=True, exist_ok=True)
     z = out / setup.poly_asset()
+    prof = ROOT / "data" / "profiles" / "qwen4exp-40x256.prof"
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
         f.write(poly / setup.POLY_EXE, setup.POLY_EXE)
         f.write(vis / "bin" / setup.VEXE, setup.VEXE)
+        if prof.is_file():
+            f.write(prof, "profiles/qwen4exp-40x256.prof")
         f.writestr("BUILD.json", json.dumps(meta, indent=1))
     print(f"{z}\n  {z.stat().st_size:,} bytes, sha256 {hashlib.sha256(z.read_bytes()).hexdigest()}")
     return 0

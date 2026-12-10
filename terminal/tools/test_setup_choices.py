@@ -915,5 +915,63 @@ class StartIgnoresSetupFlags(unittest.TestCase):
         self.assertNotIn("keeps its saved", out)
 
 
+class CalibratePolyModelTests(unittest.TestCase):
+    """#601: `--calibrate` and `--calibrate --model UD-Q4_K_XL` recognize installed non-calibratable models
+    (such as Qwen4 on strata-poly) instead of claiming `None` / `UD-Q4_K_XL is not installed`."""
+
+    def run_qwen4_calibrate(self, *argv):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = Path(tmp.name) / "strata-qwen4-ud-q4_k_xl.json"
+        cfg.write_text(json.dumps({
+            "exe": f"bin/{setup.POLY_EXE}",
+            "args": ["--max-context", "32768", "--kv", "nvfp4"],
+            "model_name": "Qwen4-35B-A3B UD-Q4_K_XL",
+        }))
+        tuned = []
+        with mock.patch.object(sys, "argv", ["setup.py", *argv]), \
+                mock.patch.object(setup, "installed_configs", lambda: [cfg]), \
+                mock.patch.object(setup, "update_installed_engine", lambda *a, **k: None), \
+                mock.patch.object(setup, "calibrate_config", lambda c: tuned.append(c.name) or True), \
+                mock.patch.object(setup, "data_folder_in_place", lambda: (Path(tmp.name), [])):
+            try:
+                code, out = quiet(setup.main)
+            except SystemExit as e:
+                code, out = int(e.code) if e.code is not None else 0, ""
+        return code, out, tuned
+
+    def test_calibrate_with_installed_qwen4_model_warns_not_not_installed(self):
+        code, out, tuned = self.run_qwen4_calibrate("--calibrate", "--model", "UD-Q4_K_XL", "--yes", "--no-start")
+        self.assertEqual((code, tuned), (0, []))
+        self.assertIn("strata-poly has none of them", out)
+        self.assertNotIn("is not installed", out)
+
+    def test_bare_calibrate_with_only_qwen4_installed_warns_not_none_installed(self):
+        code, out, tuned = self.run_qwen4_calibrate("--calibrate", "--yes", "--no-start")
+        self.assertEqual((code, tuned), (0, []))
+        self.assertIn("strata-poly has none of them", out)
+        self.assertNotIn("None is not installed", out)
+
+    def test_calibrate_missing_model_still_fails(self):
+        buf = io.StringIO()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = Path(tmp.name) / "strata-qwen4-ud-q4_k_xl.json"
+        cfg.write_text(json.dumps({
+            "exe": f"bin/{setup.POLY_EXE}",
+            "args": ["--max-context", "32768", "--kv", "nvfp4"],
+            "model_name": "Qwen4-35B-A3B UD-Q4_K_XL",
+        }))
+        with mock.patch.object(sys, "argv", ["setup.py", "--calibrate", "--model", "IQ3_S", "--yes", "--no-start"]), \
+                mock.patch.object(setup, "installed_configs", lambda: [cfg]), \
+                mock.patch.object(setup, "update_installed_engine", lambda *a, **k: None), \
+                mock.patch.object(setup, "data_folder_in_place", lambda: (Path(tmp.name), [])), \
+                contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                setup.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("IQ3_S is not installed", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
