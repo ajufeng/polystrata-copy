@@ -1090,7 +1090,11 @@ dim3 persistent_score_grid(Kernel kernel, int64_t tiles) {
     if (fit <= 0) {
         int sms = 0, occ = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+#if defined(__HIP__)
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*) kernel, 128, 0);
+#else
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 128, 0);
+#endif
         (void) cudaGetLastError();
         fit = (int64_t) std::max(1, sms) * (int64_t) std::max(1, occ);
         std::lock_guard<std::mutex> lk(mu);
