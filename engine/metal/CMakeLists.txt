@@ -261,7 +261,7 @@ target_link_libraries(window_probe PRIVATE strata_metal_kernels strata_metal_hos
 # The smaller-family engine keeps the shared line protocol, expert cache, CPU
 # experts, batching, conversations and speculative decoding.
 if(STRATA_METAL_POLY)
-  target_sources(strata_poly_metal_kernels PRIVATE src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/dflash2_poly.cpp src/poly/unported.cpp)
+  target_sources(strata_poly_metal_kernels PRIVATE src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/dflash2_poly.cpp src/poly/dmtp_poly.cpp src/poly/unported.cpp)
   if(NOT TARGET strata_quant)
     message(FATAL_ERROR "strata-poly on Metal needs the Strata quant layer (STRATA_OWN_CPU_QUANT=ON)")
   endif()
@@ -274,16 +274,18 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_INKLING_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling.metal"
     STRATA_POLY_INKLING_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_flash.metal"
     STRATA_POLY_QWEN4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal"
-    STRATA_POLY_DFLASH2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dflash2.metal")
+    STRATA_POLY_DFLASH2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dflash2.metal"
+    STRATA_POLY_DMTP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dmtp.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_quant)
   add_executable(strata-poly ${S}/poly/main.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
     ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
+    ${S}/poly/conversation_disk_store.cpp
     ${S}/core/conversation_memory.cpp ${S}/core/conversation_file.cpp ${S}/spec/draft_policy.cpp
     ${S}/spec/suffix_drafter.cpp)
   # the CPU experts' rows and the tensor types read on the host are the Strata quant layer's: no ggml
   target_link_libraries(strata-poly PRIVATE strata_poly_metal_kernels strata_quant)
-  target_compile_definitions(strata-poly PRIVATE STRATA_VERSION="0.1.63-metal-poly")
+  target_compile_definitions(strata-poly PRIVATE STRATA_VERSION="0.1.63-metal-poly" STRATA_POLY_HAVE_DISK_STORE=1)
   set_source_files_properties(${S}/poly/norm_q8_test.cu PROPERTIES LANGUAGE CXX)
   add_executable(poly_norm_q8_metal_test ${S}/poly/norm_q8_test.cu)
   target_link_libraries(poly_norm_q8_metal_test PRIVATE strata_poly_metal_kernels)
@@ -291,11 +293,17 @@ if(STRATA_METAL_POLY)
   add_executable(poly_dflash2_metal_test ${S}/poly/dflash2_poly_test.cu)
   target_include_directories(poly_dflash2_metal_test PRIVATE ${S}/poly)
   target_link_libraries(poly_dflash2_metal_test PRIVATE strata_poly_metal_kernels strata_quant)
+  set_source_files_properties(${S}/poly/dmtp_poly_test.cu PROPERTIES LANGUAGE CXX)
+  add_executable(poly_dmtp_metal_test ${S}/poly/dmtp_poly_test.cu)
+  target_include_directories(poly_dmtp_metal_test PRIVATE ${S}/poly)
+  target_link_libraries(poly_dmtp_metal_test PRIVATE strata_poly_metal_kernels strata_quant)
   if(BUILD_TESTING)
     add_test(NAME poly_norm_q8_metal_test COMMAND poly_norm_q8_metal_test)
     set_tests_properties(poly_norm_q8_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_test(NAME poly_dflash2_metal_test COMMAND poly_dflash2_metal_test)
     set_tests_properties(poly_dflash2_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    add_test(NAME poly_dmtp_metal_test COMMAND poly_dmtp_metal_test)
+    set_tests_properties(poly_dmtp_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 600)
   endif()
 endif()
 

@@ -10,9 +10,7 @@
 
 #include "basinkv.hpp"
 #include "dflash2_poly.hpp"
-#if !defined(STRATA_GPU_METAL)
 #include "dmtp_poly.hpp"
-#endif
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -66,8 +64,11 @@ protected:
     void clear_fused_draft() override;
 #endif
 #else
-    bool own_blocks() const override { return df2_ != nullptr; }
-    int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
+    bool own_blocks() const override { return df2_ != nullptr || dmtp_ != nullptr; }
+    int draft_block_cap() const override {
+        if (dmtp_) return std::min(opt_.window, dmtp_->block_size());
+        return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window;
+    }
 #endif
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
@@ -371,12 +372,10 @@ private:
     void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
-#if !defined(STRATA_GPU_METAL)
     bool load_dmtp_drafter(const std::string& dir);
     void dmtp_record_prompt_tap(const float* src_f32_dev, int slot, int64_t p0, int n);
     void flush_dmtp_pending();
     void upload_dmtp_ring(int64_t pos0, int64_t n);
-#endif
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
 
     std::vector<Block> blocks_;
@@ -555,7 +554,6 @@ private:
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
 
-#if !defined(STRATA_GPU_METAL)
     // Opt-in DMTP speculative drafter (STRATA_POLY_DMTP_DIR, co-loaded with native MTP)
     static constexpr int kDmtpStageRows = 256;
     static constexpr int kDmtpUploadRows = 64;
@@ -589,6 +587,7 @@ private:
     int32_t dmtp_last_toks_[DmtpDrafter::kMaxDrafts] = {};
     float dmtp_last_probs_[DmtpDrafter::kMaxDrafts] = {};
 
+#if !defined(STRATA_GPU_METAL)
     // W2-A: single shared 2-bit DraftHeadScreen table (shared across MTP, DMTP, and DFlash2 — 0 duplicate VRAM)
     // plus MTP Leviathan top-16 sampler scratch and opt-in STRATA_POLY_MEGA_GRAPH=1 verify->draft event chaining.
     bool mat_uses_q8_1(const Dev& d, int n) const noexcept;
