@@ -277,7 +277,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_DFLASH2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dflash2.metal"
     STRATA_POLY_BASINKV_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basinkv.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_quant)
-  add_executable(strata-poly ${S}/poly/main.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
+  add_executable(strata-poly ${S}/poly/cold_lut_cache.cpp ${S}/poly/main.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
     ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
     ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
@@ -367,6 +367,10 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
 endif()
 
 if(STRATA_METAL_POLY AND BUILD_TESTING)
+  add_executable(poly_cold_lut_cache_test ${S}/poly/cold_lut_cache_test.cpp ${S}/poly/cold_lut_cache.cpp ${S}/core/conversation_file.cpp)
+  target_link_libraries(poly_cold_lut_cache_test PRIVATE strata_quant)
+  add_test(NAME poly_cold_lut_cache_test COMMAND poly_cold_lut_cache_test)
+  set_tests_properties(poly_cold_lut_cache_test PROPERTIES LABELS "metal;poly;cpu")
   add_executable(poly_memory_test poly_tests/memory_test.cpp ${S}/core/conversation_memory.cpp)
   target_include_directories(poly_memory_test PRIVATE ${STRATA_ROOT}/include ${S}/poly ${_strata_ggml_root}/ggml/include ${_strata_ggml_root}/ggml/src)
   target_link_libraries(poly_memory_test PRIVATE strata_quant ggml-base)

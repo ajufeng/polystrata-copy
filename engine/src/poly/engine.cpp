@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
 #include "q4k_quant.hpp"
@@ -53,6 +54,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/core/conversation_file.hpp"
 
 #include "gguf_types.hpp"
 
@@ -497,6 +499,19 @@ void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 }
 #endif
+
+bool is_external_draft(const std::string& p) {
+    auto ends_ci = [&](const char* suf) {
+        const size_t sl = std::strlen(suf);
+        if (p.size() < sl) return false;
+        for (size_t i = 0; i < sl; ++i)
+            if (std::tolower((unsigned char) p[p.size() - sl + i]) != (unsigned char) suf[i]) return false;
+        return true;
+    };
+    if (ends_ci(".safetensors")) return true;
+    std::error_code ec;
+    return std::filesystem::is_directory(p, ec);
+}
 
 // A byte of every page of a span of the mapped files, read: its pages come into this process.
 void touch_pages(const uint8_t* p, size_t n) {
@@ -3120,7 +3135,10 @@ int64_t Engine::meta_u(const char* key, int64_t fallback) const {
 
 // A layer's tensor, under any of its names.  The draft block's are in the file it comes from.
 const TensorInfo* Engine::tensor(int il, const char* name) const {
-    const Shards& g = block_ && il >= n_layer_ ? *block_ : *gg_;
+    return tensor_in(block_ && il >= n_layer_ ? *block_ : *gg_, il, name);
+}
+
+const TensorInfo* Engine::tensor_in(const Shards& g, int il, const char* name) const {
     if (const TensorInfo* t = g.find(blk(il, name))) return t;
     if (const Names* n = tensor_alias(name))
         for (const char* other : n->other)
@@ -3202,6 +3220,46 @@ void Engine::load_shape() {
     }
 }
 
+void Engine::read_expert_weights(const Shards& g, int il, Layer& L) const {
+    auto exps = [&](const char* n, int64_t n_in, int64_t rows) -> const TensorInfo& {
+        const TensorInfo* t = tensor_in(g, il, n);
+        if (!t) throw std::runtime_error("the GGUF has no tensor " + blk(il, n));
+        if (t->shape.size() != 3 || (int64_t) t->shape[0] != n_in || (int64_t) t->shape[1] != rows ||
+            (int64_t) t->shape[2] != n_expert_)
+            throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
+                                     std::to_string(rows) + ", " + std::to_string(n_expert_) + "]");
+        return *t;
+    };
+    const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, n_embd_);
+    L.d_type = td.type;
+    L.d_bytes = g.payload(td) / (size_t) n_expert_;
+    L.exp_down = g.data(td);
+    if (tensor_in(g, il, "ffn_gate_up_exps.weight")) {
+        const TensorInfo& gu = exps("ffn_gate_up_exps.weight", n_embd_, 2 * n_ff_exp_);
+        L.gu_type = gu.type;
+        L.gu_stride = g.payload(gu) / (size_t) n_expert_;
+        L.gu_bytes = L.gu_stride / 2;
+        L.exp_gate = g.data(gu);
+        L.exp_up = L.exp_gate + L.gu_bytes;
+        L.u_type = L.gu_type;
+        L.u_bytes = L.gu_bytes;
+        L.u_stride = L.gu_stride;
+    } else {
+        const TensorInfo& tg = exps("ffn_gate_exps.weight", n_embd_, n_ff_exp_);
+        const TensorInfo& tu = exps("ffn_up_exps.weight", n_embd_, n_ff_exp_);
+        L.gu_type = tg.type;
+        L.gu_stride = L.gu_bytes = g.payload(tg) / (size_t) n_expert_;
+        L.u_type = tu.type;
+        L.u_stride = L.u_bytes = g.payload(tu) / (size_t) n_expert_;
+        L.exp_gate = g.data(tg);
+        L.exp_up = g.data(tu);
+        // up starts gu_bytes into a slot, which keeps every slot's blocks at 8 bytes (see the slot sizes)
+        if (L.mixed() && L.gu_bytes % 8 != 0)
+            throw std::runtime_error(tg.name + " and " + tu.name + " have different types and the gate of an expert is "
+                                     + std::to_string(L.gu_bytes) + " bytes, not a multiple of 8");
+    }
+}
+
 // A MoE layer: its router and shared expert to VRAM, and its routed experts' places in the file, where they
 // stay; fill_expert_cache() copies the ones VRAM has room for.  A file may keep an expert's gate and up in one
 // tensor, the gate's rows first.
@@ -3218,43 +3276,7 @@ void Engine::load_moe(int il, bool shared) {
         L.sh_down = mat("ffn_down_shexp.weight", n_ff_shexp_, n_embd_);
     }
 
-    auto exps = [&](const char* n, int64_t n_in, int64_t rows) -> const TensorInfo& {
-        const TensorInfo* t = tensor(il, n);
-        if (!t) throw std::runtime_error("the GGUF has no tensor " + blk(il, n));
-        if (t->shape.size() != 3 || (int64_t) t->shape[0] != n_in || (int64_t) t->shape[1] != rows ||
-            (int64_t) t->shape[2] != n_expert_)
-            throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
-                                     std::to_string(rows) + ", " + std::to_string(n_expert_) + "]");
-        return *t;
-    };
-    const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, n_embd_);
-    L.d_type = td.type;
-    L.d_bytes = home(td).payload(td) / (size_t) n_expert_;
-    L.exp_down = home(td).data(td);
-    if (tensor(il, "ffn_gate_up_exps.weight")) {
-        const TensorInfo& gu = exps("ffn_gate_up_exps.weight", n_embd_, 2 * n_ff_exp_);
-        L.gu_type = gu.type;
-        L.gu_stride = home(gu).payload(gu) / (size_t) n_expert_;
-        L.gu_bytes = L.gu_stride / 2;
-        L.exp_gate = home(gu).data(gu);
-        L.exp_up = L.exp_gate + L.gu_bytes;
-        L.u_type = L.gu_type;
-        L.u_bytes = L.gu_bytes;
-        L.u_stride = L.gu_stride;
-    } else {
-        const TensorInfo& tg = exps("ffn_gate_exps.weight", n_embd_, n_ff_exp_);
-        const TensorInfo& tu = exps("ffn_up_exps.weight", n_embd_, n_ff_exp_);
-        L.gu_type = tg.type;
-        L.gu_stride = L.gu_bytes = home(tg).payload(tg) / (size_t) n_expert_;
-        L.u_type = tu.type;
-        L.u_stride = L.u_bytes = home(tu).payload(tu) / (size_t) n_expert_;
-        L.exp_gate = home(tg).data(tg);
-        L.exp_up = home(tu).data(tu);
-        // up starts gu_bytes into a slot, which keeps every slot's blocks at 8 bytes (see the slot sizes)
-        if (L.mixed() && L.gu_bytes % 8 != 0)
-            throw std::runtime_error(tg.name + " and " + tu.name + " have different types and the gate of an expert is "
-                                     + std::to_string(L.gu_bytes) + " bytes, not a multiple of 8");
-    }
+    read_expert_weights(block_ && il >= n_layer_ ? *block_ : *gg_, il, L);
     L.gu_step = L.gu2();
     if (L.mixed() || L.gu_step % 16 != 0) {   // Flint NanoPlus: 335,872 + 270,336 bytes, whole blocks of neither IQ2_S (82) nor IQ2_XXS (66); 16B for cp.async
         const size_t unit = std::lcm(std::lcm(type_block_bytes(L.gu_type), type_block_bytes(L.u_type)),
@@ -3549,6 +3571,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         const bool last = k + 1 == starts.size();
         Options so = o;
         if (!last) {
+            if (o.draft && (o.cold_lut || o.cold_q2_lut)) e->cold_lut_split_draft_ = o.draft_model;
             so.draft = false;
             if (!inkling) so.draft_model.clear();
         }
@@ -5670,8 +5693,10 @@ void Engine::follow(int written) {
         if (pool_ && s->from >= 0 && (kept_.empty() || !kept_[xo])) s->gets = (int64_t) xo;
         if (pool_ && !kept_.empty() && kept_[xi]) {
             kept_[xi] = 0;
-            kept_[xo] = 1;
-            s->takes = (int64_t) xo;
+            if (!has_cold_lut(out.il, out.e)) {
+                kept_[xo] = 1;
+                s->takes = (int64_t) xo;
+            }
         }
         s->at.store(Swap::kAsked);
         asked = true;
@@ -5767,18 +5792,6 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
     gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
-    const auto is_external_draft = [](const std::string& p) {
-        auto ends_ci = [&](const char* suf) {
-            const size_t sl = std::strlen(suf);
-            if (p.size() < sl) return false;
-            for (size_t i = 0; i < sl; ++i)
-                if (std::tolower((unsigned char) p[p.size() - sl + i]) != (unsigned char) suf[i]) return false;
-            return true;
-        };
-        if (ends_ci(".safetensors")) return true;
-        std::error_code ec;
-        return std::filesystem::is_directory(p, ec);
-    };
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
         dg_ = std::make_unique<Shards>(opt_.draft_model);
 #if defined(STRATA_GPU_METAL)
@@ -6436,7 +6449,7 @@ void Engine::load(const Options& o) {
 #else
     constexpr bool kIsWindows = false;
 #endif
-    size_t lut_budget_bytes = SIZE_MAX;
+    size_t lut_budget_bytes = cold_lut_budget(opt_.ram_experts_mib);
     bool have_selected_lut = false;
     std::vector<std::pair<int, int>> selected_lut_experts;
     if (opt_.ram_experts_mib >= 0) {
@@ -6454,7 +6467,6 @@ void Engine::load(const Options& o) {
         if (bounded_pinned_) {
             const bool want_lut = opt_.cold_lut || opt_.cold_q2_lut;
             const bool force_q2 = opt_.cold_q2_lut;
-            auto align64 = [](size_t n) { return (n + 63u) & ~size_t(63); };
             std::vector<size_t> outside_cnt_cls(pool_sizes_.size(), 0);
             std::vector<ColdExpertCand> cands;
             for (int il = 0; il < (int) layers_.size(); ++il) {
@@ -6463,13 +6475,7 @@ void Engine::load(const Options& o) {
                 const size_t cls = pool_size_of_[(size_t) il];
                 size_t expert_lut_bytes = 0;
                 if (want_lut) {
-                    const auto g_fmt = strata::quant::tmac_format_for((strata::quant::Type) L.gu_type, force_q2);
-                    const auto u_fmt = strata::quant::tmac_format_for((strata::quant::Type) L.u_type, force_q2);
-                    const auto d_fmt = strata::quant::tmac_format_for((strata::quant::Type) L.d_type, force_q2);
-                    const size_t gb = strata::quant::tmac_packed_bytes(n_ff_exp_, n_embd_, g_fmt);
-                    const size_t ub = strata::quant::tmac_packed_bytes(n_ff_exp_, n_embd_, u_fmt);
-                    const size_t db = strata::quant::tmac_packed_bytes(n_embd_, n_ff_exp_, d_fmt);
-                    if (gb > 0 && ub > 0 && db > 0) expert_lut_bytes = align64(gb) + align64(ub) + align64(db);
+                    expert_lut_bytes = cold_lut_layer({L.gu_type, L.u_type, L.d_type}, n_embd_, n_ff_exp_, force_q2).packed();
                 }
                 for (int e = 0; e < n_expert_; ++e) {
                     if (L.slot[(size_t) e]) continue;
@@ -6490,14 +6496,16 @@ void Engine::load(const Options& o) {
             for (size_t c = 0; c < pool_sizes_.size(); ++c) {
                 specs.push_back({pool_sizes_[c].bytes, outside_cnt_cls[c]});
             }
-            const size_t asked_bytes = (size_t) opt_.ram_experts_mib << 20;
+            const size_t asked_bytes = lut_budget_bytes;
             const PinnedRamBudget ram_b =
                 compute_pinned_ram_budget(asked_bytes, ram_available(), cached_file_bytes(), kIsWindows);
             const BoundedPinnedPlan plan = compute_bounded_pinned_plan(
                 ram_b.budget_bytes, want_lut, specs, cands, (size_t) 2 * kCpuRows * kMaxUsed);
             pool_bytes_ = 0;
             activate_cold_pool(plan.pool_total_slots, plan.pool_alloc_bytes, &plan.pool_classes);
-            lut_budget_bytes = plan.cold_lut_budget_bytes;
+            // The plan selects experts using packed bytes. A mapped lock also needs room for
+            // its last partial page, up to the safe budget left after the pool.
+            lut_budget_bytes = ram_b.budget_bytes - plan.pool_alloc_bytes;
             have_selected_lut = want_lut;
             selected_lut_experts.reserve(plan.selected_lut_indices.size());
             for (const size_t idx : plan.selected_lut_indices) {
@@ -6510,31 +6518,11 @@ void Engine::load(const Options& o) {
                          plan.pinned_budget_bytes >> 20, ram_b.clamped ? " (clamped)" : "",
                          plan.pool_alloc_bytes >> 20, plan.pool_total_slots,
                          plan.cold_lut_alloc_bytes >> 20, selected_lut_experts.size(), cands.size());
-        } else {
+        } else if (!opt_.cold_lut && !opt_.cold_q2_lut) {
             init_unbounded_cold_pool(false);
-            if (opt_.lock_experts) {
-                lut_budget_bytes = compute_unbounded_lock_cap(ram_available(), cached_file_bytes(), kIsWindows);
-            }
         }
     } else if (opt_.lock_experts) {
         lut_budget_bytes = compute_unbounded_lock_cap(ram_available(), cached_file_bytes(), kIsWindows);
-    }
-    const std::vector<uint8_t> keep =
-        bounded_pinned_ ? std::vector<uint8_t>(layers_.size() * (size_t) n_expert_, 0) : ram_keep();
-    if (opt_.ram_experts_mib >= 0) {
-        kept_ = keep;
-        for (const Shards* sh : {gg_.get(), dg_.get()}) {
-            if (!sh) continue;
-            const auto v = sh->views();
-            for (size_t i = 0; i < v.size(); ++i)
-                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
-        }
-    }
-    for (size_t il = 0; il < layers_.size(); ++il) {
-        const Layer& L = layers_[il];
-        if (!L.moe) continue;
-        const uint8_t* k = keep.data() + il * (size_t) n_expert_;
-        expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e] && k[e]; }, to(cpu));
     }
     if (!workers_) {   // a later card's engine has the first one's
         workers_ = std::make_shared<Workers>(threads);
@@ -6557,6 +6545,27 @@ void Engine::load(const Options& o) {
                                      "no CPU to give them)\n", opt_.pin_workers.c_str());
         }
     }
+    if (opt_.ram_experts_mib >= 0 || opt_.cold_lut || opt_.cold_q2_lut) {
+        for (const Shards* sh : {gg_.get(), dg_.get()}) {
+            if (!sh) continue;
+            const auto v = sh->views();
+            for (size_t i = 0; i < v.size(); ++i)
+                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
+        }
+    }
+    build_cold_lut(lut_budget_bytes, have_selected_lut ? &selected_lut_experts : nullptr);
+    if (!bounded_pinned_ && (opt_.cold_lut || opt_.cold_q2_lut)) init_unbounded_cold_pool(false);
+    const std::vector<uint8_t> keep =
+        bounded_pinned_ ? std::vector<uint8_t>(layers_.size() * (size_t) n_expert_, 0) : ram_keep();
+    if (opt_.ram_experts_mib >= 0) {
+        kept_ = keep;
+    }
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const uint8_t* k = keep.data() + il * (size_t) n_expert_;
+        expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e] && k[e] && !has_cold_lut((int)il, e); }, to(cpu));
+    }
     if (!aside_) aside_ = std::make_unique<Aside>();
     if (opt_.defer_rank >= 0 && !defer_aside_) defer_aside_ = std::make_unique<Aside>();
     // save_state()'s pinned memory, and read()'s for the checkpoints inside a read, with the load: made at the
@@ -6572,25 +6581,7 @@ void Engine::load(const Options& o) {
     if (opt_.cache_bias > 0.f) bias_rl_.assign((size_t) n_expert_, 0.f);
     start_swaps();
     reset();
-    build_cold_lut(lut_budget_bytes, have_selected_lut ? &selected_lut_experts : nullptr);
-    if (opt_.lock_experts) {
-        std::vector<std::pair<void*, uint64_t>> lock_regions;
-        if (cold_lut_buf_ && cold_lut_bytes_ > 0) {
-            lock_regions.emplace_back(cold_lut_buf_.get(), (uint64_t) (cold_lut_bytes_ + 64u));
-        }
-        if (pool_ && pool_bytes_ > 0) {
-            lock_regions.emplace_back(pool_.get(), (uint64_t) pool_bytes_);
-        }
-        if (!lock_regions.empty()) {
-            uint64_t req_bytes = 0;
-            for (const auto& rg : lock_regions) req_bytes += rg.second;
-            const auto lr = strata::platform::lock_resident_ranges(lock_regions);
-            pinned_host_ranges_ = lr.locked_ranges;
-            std::fprintf(stderr, "strata-poly: pinned host cold buffers: %llu / %llu MiB (%s)\n",
-                         (unsigned long long) (lr.locked_bytes >> 20), (unsigned long long) (req_bytes >> 20),
-                         lr.note.c_str());
-        }
-    }
+    if (opt_.lock_experts) pin_cold_buffers();
     build_mirror();
     std::vector<std::pair<int, int>> outside;
     if (opt_.lock_experts && !bounded_pinned_ && mirror_of_.empty()) {   // the mirror's pages are pinned already
@@ -6615,7 +6606,7 @@ void Engine::load(const Options& o) {
                     const Layer& l = layers_[il];
                     if (!l.moe) continue;
                     for (int e = 0; e < n_expert_; ++e) {
-                        if (l.slot[(size_t) e]) continue;
+                        if (l.slot[(size_t) e] || has_cold_lut((int)il, e)) continue;
                         const size_t i = il * n_expert_ + size_t(e);
                         const int64_t used = (prior_.empty() ? 0 : prior_[i]) + use_[i];
                         cold.push_back({used, {l.exp_gate + size_t(e) * l.gu_stride, l.gu_bytes},
@@ -7544,6 +7535,12 @@ size_t Engine::host_ram_available() const { return ram_available(); }
 
 size_t Engine::pending_cold_expert_ram_bytes() const {
     size_t pending = 0;
+    // The preferred mapped LUT pages have not been faulted in at load, except for successful locks.
+    if (cold_lut_mapped_) {
+        for (size_t x = 0; x < cold_lut_preferred_.size(); ++x)
+            if (cold_lut_preferred_[x] && !cold_lut_locked_[x] && !cold_lut_touched_[x])
+                pending += up_to(cold_lut_layers_[x / size_t(n_expert_)].packed(), page_bytes());
+    }
     if (!all_cached() && mirror_of_.empty()) {
         if (pool_ && !opt_.lock_experts) pending = saturating_add_sz(pending, pool_bytes_);
         if (!bounded_pinned_) {
@@ -7695,6 +7692,16 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
     }
     const size_t ne = (size_t) n_expert_;
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+    if (cold_lut_mapped_ && freed < target_bytes) {
+        freed += shrink_cold_lut(cold_lut_touched_, cold_lut_preferred_, target_bytes - freed,
+            [&](size_t x) { return cold_lut_locked_[x] || (locks_ready && !locked_.empty() && locked_[x]); },
+            [&](size_t x) {
+                const size_t il = x / ne;
+                const size_t bytes = up_to(cold_lut_layers_[il].packed(), page_bytes());
+                drop_pages(cold_lut_mapped_->expert(il, x % ne), bytes);
+                return bytes;
+            });
+    }
     const auto hotness = [&](size_t x) {
         return (x < recent_.size() ? recent_[x] : 0.f) + 0.001f * (x < use_.size() ? float(use_[x]) : 0.f);
     };
@@ -7828,8 +7835,14 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
 // a prompt batch copies to the card: through the mapping they came back into the working set a fault at a time.
 bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy) const {
     const FileView* v = nullptr;
-    for (const FileView& f : views_)
-        if (src >= f.base && src + n <= f.base + f.bytes) v = &f;
+    const uintptr_t addr = (uintptr_t)src;
+    for (const FileView& f : views_) {
+        const uintptr_t base = (uintptr_t)f.base;
+        if (addr >= base && n <= f.bytes && addr - base <= f.bytes - n) {
+            v = &f;
+            break;
+        }
+    }
     if (!v) return false;
     const uint64_t off = (uint64_t) (src - v->base);
 #ifdef _WIN32
@@ -7861,10 +7874,9 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy) co
         }
     };
     thread_local Fds mine;
-    // Under a RAM budget (pool_) inside a cgroup's limit, the experts it leaves out are read past the file cache: the
-    // cgroup is charged for those pages too, so they took the budget's RAM a second time, and the system made room for
-    // them by dropping the pages of the ones it keeps.  With no such limit the cache is the machine's free RAM, not
-    // this process's: the pages it has room for stay there, and a miss found there is no disk read.
+    // Under a RAM budget (pool_), --pool-uncached and tight cgroup limits bypass the file cache for GGUF reads.
+    // A cgroup is also charged for file-cache pages, so a cached read can charge the same weights twice and
+    // displace the pages it keeps.  When direct reads are unavailable, fall back to the file cache.
     //
     // `copy`: the pinned copy of the experts outside VRAM (build_mirror(), lock_loop()), read past the file cache under
     // a cgroup's limit too.  Through it, the copy's pages were charged twice while it was made: on an RTX 5090 pod held
@@ -8341,7 +8353,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     std::vector<uint8_t> keep(layers_.size() * ne, 1);
     if (opt_.ram_experts_mib < 0) return keep;
     std::fill(keep.begin(), keep.end(), 0);
-    if (pool_uncached_) return keep;   // 100% of --ram-experts-mib belongs to pool_; keep no mmap residue in kept_
+    if (pool_uncached_) return keep;   // the budget left after LUT weights goes to the pool; keep no GGUF mmap pages
     struct Cand {
         float recent;
         int64_t used;
@@ -8352,7 +8364,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
         if (!layers_[il].moe) continue;
         for (size_t e = 0; e < ne; ++e) {
             const size_t i = il * ne + e;
-            if (layers_[il].slot[e]) continue;
+            if (layers_[il].slot[e] || has_cold_lut((int)il, (int)e)) continue;
             cands.push_back({lately ? (*lately)[i] : recent_.empty() ? 0.f : recent_[i],
                              (prior_.empty() ? 0 : prior_[i]) + use_[i], i});
         }
@@ -8360,7 +8372,8 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
     });
-    size_t room = (size_t) opt_.ram_experts_mib << 20;
+    size_t room = cold_lut_budget(opt_.ram_experts_mib);
+    room -= std::min(room, cold_lut_reserved_);
     room -= std::min(room, pool_bytes_);
     for (const Cand& c : cands) {
         size_t bytes = 0;
@@ -8553,7 +8566,7 @@ bool Engine::init_unbounded_cold_pool(bool lazy) {
         const size_t c = pool_size_of_[il];
         size_t layer_outside = 0;
         for (int e = 0; e < n_expert_; ++e) {
-            if (!L.slot[(size_t) e]) ++layer_outside;
+            if (!L.slot[(size_t)e] && !has_cold_lut((int)il, e)) ++layer_outside;
         }
         total_outside += layer_outside;
         // At load (lazy == false), weight classes by outside experts (matches existing behavior).
@@ -8572,9 +8585,11 @@ bool Engine::init_unbounded_cold_pool(bool lazy) {
     }
     std::vector<PoolClassPlan> planned;
     size_t slots = 0, alloc_bytes = 0;
-    plan_unbounded_cold_pool((size_t) opt_.ram_experts_mib, pool_uncached_, specs,
+    size_t room = cold_lut_budget(opt_.ram_experts_mib);
+    room -= std::min(room, cold_lut_reserved_);
+    plan_unbounded_cold_pool(room >> 20, pool_uncached_, specs,
                              (size_t) 2 * kCpuRows * kMaxUsed, planned, slots, alloc_bytes);
-    if (slots == 0 || alloc_bytes == 0) {
+    if (slots == 0 || alloc_bytes == 0 || ((opt_.cold_lut || opt_.cold_q2_lut) && alloc_bytes > room)) {
         pool_bytes_ = 0;
         return false;
     }
@@ -11208,6 +11223,251 @@ GatherPiece* Engine::gather_slot() {
     return gather_ring_ + (size_t) gather_at_ * per;
 }
 
+void Engine::pin_cold_buffers() {
+    std::vector<std::pair<void*, uint64_t>> lock_regions;
+    if (cold_lut_buf_ && cold_lut_bytes_ > 0) {
+        lock_regions.emplace_back(cold_lut_buf_.get(), cold_lut_reserved_);
+    }
+    if (cold_lut_mapped_) {
+        for (size_t x = 0; x < cold_lut_preferred_.size(); ++x) {
+            if (!cold_lut_preferred_[x]) continue;
+            const size_t il = x / size_t(n_expert_);
+            const auto* p = cold_lut_mapped_->expert(il, x % size_t(n_expert_));
+            lock_regions.emplace_back(const_cast<uint8_t*>(p), up_to(cold_lut_layers_[il].packed(), page_bytes()));
+        }
+    }
+    if (pool_ && pool_bytes_ > 0) {
+        lock_regions.emplace_back(pool_.get(), (uint64_t) pool_bytes_);
+    }
+    if (!lock_regions.empty()) {
+        uint64_t req_bytes = 0;
+        for (const auto& rg : lock_regions) req_bytes += rg.second;
+        const auto lr = strata::platform::lock_resident_ranges(lock_regions);
+        pinned_host_ranges_ = lr.locked_ranges;
+        if (cold_lut_mapped_) {
+            // A platform may return partially locked ranges. Protect every expert they overlap.
+            for (const auto& range : pinned_host_ranges_) {
+                const uintptr_t base = (uintptr_t)cold_lut_mapped_->data, p = (uintptr_t)range.first;
+                if (p < base || p - base >= cold_lut_mapped_->size) continue;
+                size_t off = p - base;
+                const auto& offsets = cold_lut_mapped_->offsets;
+                while (off < p - base + range.second) {
+                    const size_t il = size_t(std::upper_bound(offsets.begin(), offsets.end(), off) - offsets.begin() - 1);
+                    const size_t stride = cold_lut_mapped_->strides[il];
+                    const size_t e = (off - offsets[il]) / stride;
+                    cold_lut_locked_[il * size_t(n_expert_) + e] = 1;
+                    off = offsets[il] + (e + 1) * stride;
+                }
+            }
+        }
+        std::fprintf(stderr, "strata-poly: pinned host cold buffers: %llu / %llu MiB (%s)\n",
+                     (unsigned long long) (lr.locked_bytes >> 20), (unsigned long long) (req_bytes >> 20),
+                     lr.note.c_str());
+    }
+}
+
+void Engine::build_cold_lut(size_t budget_bytes, const std::vector<std::pair<int, int>>* only_experts) {
+    if (!opt_.cold_lut && !opt_.cold_q2_lut) return;
+    const Clock::time_point start = Clock::now();
+    const char* env = std::getenv("STRATA_COLD_LUT_CACHE");
+    const std::string option = opt_.cold_lut_cache.empty() ? (env && *env ? env : "auto") : opt_.cold_lut_cache;
+    const size_t ne = size_t(n_expert_), count = layers_.size() * ne;
+    ColdLutLayout layout{n_expert_, n_embd_, n_ff_exp_, opt_.cold_q2_lut, {}};
+    std::unique_ptr<Shards> split_draft;
+    if (option != "off" && opt_.window != 1 && !cold_lut_split_draft_.empty() && !is_external_draft(cold_lut_split_draft_))
+        split_draft = std::make_unique<Shards>(cold_lut_split_draft_);
+    const Shards* draft_file = dg_ ? dg_.get() : split_draft.get();
+    const Shards* extra = nullptr;
+    // Include routed MTP weights even on a card (or a load) that does not run that block.
+    if (option != "off" && layers_.size() == size_t(n_layer_)) {
+        const Shards* source = draft_file && draft_file->find(blk(n_layer_, "nextn.eh_proj.weight")) ? draft_file : gg_.get();
+        if (source->find(blk(n_layer_, "nextn.eh_proj.weight")) && tensor_in(*source, n_layer_, "ffn_down_exps.weight"))
+            extra = source;
+    }
+    const size_t num_layers = layers_.size() + (extra ? 1 : 0);
+    std::vector<Layer> other_layers;
+    if ((split_ && option != "off") || extra) other_layers.resize(num_layers);
+    std::vector<const Layer*> sources;
+    std::vector<ColdExpertCand> cands;
+    size_t all_experts = 0;
+    for (size_t il = 0; il < num_layers; ++il) {
+        const bool cache_only = il >= layers_.size();
+        const Layer* source = cache_only ? &other_layers[il] : &layers_[il];
+        if (cache_only || (!other_layers.empty() && !runs((int) il) && tensor((int) il, "ffn_down_exps.weight"))) {
+            // The file covers the entire model even when this GPU owns just part of it.
+            source = &other_layers[il];
+            read_expert_weights(cache_only ? *extra : *gg_, (int) il, other_layers[il]);
+        }
+        sources.push_back(source);
+        ColdLutLayer desc{};
+        if (source->exp_gate)
+            desc = cold_lut_layer({source->gu_type, source->u_type, source->d_type}, n_embd_, n_ff_exp_, layout.q2);
+        layout.layers.push_back(desc);
+        if (!desc.packed()) continue;
+        all_experts += ne;
+        if (cache_only || !layers_[il].moe) continue;
+        for (size_t e = 0; e < ne; ++e) {
+            if (source->slot[e]) continue;
+            const size_t x = il * ne + e;
+            cands.push_back({(int)il, (int)e, source->gu2() + source->d_bytes, desc.packed(),
+                             recent_.empty() ? 0.f : recent_[x], (prior_.empty() ? 0 : prior_[x]) + use_[x]});
+        }
+    }
+    if (!all_experts) return;
+    sort_cold_experts_by_hotness(cands);
+    auto pack = [&](size_t il, size_t e, uint8_t* dst) {
+        const Layer& L = *sources[il];
+        return layout.layers[il].pack(
+            {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes},
+            {L.gu_bytes / size_t(n_ff_exp_), L.u_bytes / size_t(n_ff_exp_), L.d_bytes / size_t(n_embd_)},
+            n_embd_, n_ff_exp_, dst);
+    };
+
+    std::filesystem::path path;
+    bool built = false;
+    if (option != "off") {
+        try {
+            std::vector<core::SessionModelFile> shards;
+            for (const Shards* sh : std::array<const Shards*, 2>{gg_.get(), draft_file}) {
+                if (!sh) continue;
+                for (const auto& p : sh->paths()) shards.push_back({sh == gg_.get() ? "model" : "draft", p});
+            }
+            std::string err;
+            uint64_t fingerprint;
+            if (!core::session_model_fingerprint(shards, fingerprint, err)) throw std::runtime_error(err);
+            cold_lut_mapped_ = open_cold_lut_cache(layout, fingerprint, option, opt_.model,
+                [&](size_t il, int first, int n, uint8_t* dst, size_t stride) {
+                    std::atomic<bool> ok{true};
+                    workers_->run(n, [&](int i) {
+                        if (!pack(il, size_t(first + i), dst + size_t(i) * stride)) ok.store(false);
+                    });
+                    return ok.load();
+                },
+                [&](size_t il) { expert_bytes(*sources[il], 0, n_expert_, drop_pages); }, path, built);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "strata-poly: cold LUT cache '%s': %s; using heap with the expert RAM budget\n",
+                         path.empty() ? option.c_str() : (const char*)path.u8string().c_str(), ex.what());
+        }
+    }
+
+    std::vector<ColdExpertCand> eligible;
+    if (only_experts) {
+        // Keep the pinned plan's choices and its pool allocation. A mapped lock costs whole pages.
+        std::vector<uint8_t> allowed(count);
+        for (auto [il, e] : *only_experts) allowed[size_t(il) * ne + size_t(e)] = 1;
+        for (const auto& c : cands)
+            if (allowed[size_t(c.layer) * ne + size_t(c.expert)]) eligible.push_back(c);
+    } else {
+        eligible = cands;
+    }
+    if (cold_lut_mapped_)
+        for (auto& c : eligible) c.lut_bytes = up_to(c.lut_bytes, page_bytes());
+    auto selected = cold_lut_selection(eligible, count, n_expert_, budget_bytes, !cold_lut_mapped_);
+    for (const auto& c : cands) {
+        const size_t x = size_t(c.layer) * ne + size_t(c.expert);
+        if (selected[x]) cold_lut_reserved_ += cold_lut_mapped_ ? up_to(c.lut_bytes, page_bytes()) : c.lut_bytes;
+        if (cold_lut_mapped_ || selected[x]) {
+            cold_lut_bytes_ += c.lut_bytes;
+            cold_lut_orig_bytes_ += c.raw_bytes;
+            ++cold_lut_count_;
+        }
+    }
+    const char* mode = layout.q2 ? "q2" : "native";
+    const char* isa = quant::tmac_isa_name(quant::tmac_best_isa());
+    if (cold_lut_mapped_) {
+        cold_lut_preferred_ = std::move(selected);
+        cold_lut_touched_.assign(count, 0);
+        cold_lut_locked_.assign(count, 0);
+        cold_lut_layers_ = std::move(layout.layers);
+        // A hit never reads the weights. Release any raw GGUF pages the load left resident.
+        if (!built) {
+            for (size_t il = 0; il < layers_.size(); ++il)
+                if (layers_[il].moe && cold_lut_layers_[il].packed())
+                    expert_runs(layers_[il], n_expert_, [&](int e) { return !layers_[il].slot[size_t(e)]; }, drop_pages);
+        }
+        const double ms = ms_since(start);
+        if (built) cold_lut_repack_s_ = ms / 1000.;
+        std::fprintf(stderr, "strata-poly: cold T-MAC LUT (%s, %s): %s %s (%zu experts, %d cold active) in %.2f %s "
+                     "(%.2f GiB file-backed, 0 MiB private LUT heap)\n", mode, isa,
+                     built ? "built and mapped cache" : "mapped cached LUT from", (const char*)path.u8string().c_str(),
+                     all_experts, cold_lut_count_, built ? ms / 1000. : ms, built ? "s" : "ms",
+                     double(cold_lut_mapped_->size) / double(1ull << 30));
+        return;
+    }
+    if (!cold_lut_count_) return;
+    cold_lut_reserved_ += kColdLutAlignBytes;
+    cold_lut_buf_.reset(new uint8_t[cold_lut_reserved_]);
+    uint8_t* next = (uint8_t*)(((uintptr_t)cold_lut_buf_.get() + 63u) & ~uintptr_t(63));
+    cold_lut_entries_.resize(count);
+    const int requested = cold_lut_count_;
+    cold_lut_count_ = 0;
+    cold_lut_bytes_ = cold_lut_orig_bytes_ = 0;
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const ColdLutLayer& d = layout.layers[il];
+        std::vector<int> experts;
+        for (int e = 0; e < n_expert_; ++e)
+            if (selected[il * ne + size_t(e)]) experts.push_back(e);
+        if (experts.empty()) continue;
+        workers_->run((int)experts.size(), [&](int i) {
+            const size_t e = size_t(experts[size_t(i)]);
+            uint8_t* dst = next + size_t(i) * d.packed();
+            if (pack(il, e, dst))
+                cold_lut_entries_[il * ne + e] = {dst, dst + d.bytes[0], dst + d.bytes[0] + d.bytes[1],
+                                                  d.formats[0], d.formats[1], d.formats[2]};
+        });
+        next += experts.size() * d.packed();
+        const size_t packed = std::count_if(experts.begin(), experts.end(), [&](int e) { return has_cold_lut((int) il, e); });
+        cold_lut_count_ += (int) packed;
+        cold_lut_bytes_ += packed * d.packed();
+        cold_lut_orig_bytes_ += packed * (L.gu2() + L.d_bytes);
+        expert_runs(L, n_expert_, [&](int e) { return has_cold_lut((int)il, e); }, drop_pages);
+    }
+    if (cold_lut_count_ < requested)
+        std::fprintf(stderr, "strata-poly: cold LUT packing failed for %d experts, using GGUF weights for them\n",
+                     requested - cold_lut_count_);
+    if (cold_lut_count_ == 0) {
+        cold_lut_entries_.clear();
+        cold_lut_buf_.reset();
+        cold_lut_reserved_ = 0;
+    }
+    cold_lut_repack_s_ = ms_since(start) / 1000.;
+    std::fprintf(stderr, "strata-poly: cold T-MAC LUT (%s, %s): repacked %d cold experts in %.2f s "
+                 "(%.2f GiB -> %.2f GiB private LUT heap)\n", mode, isa, cold_lut_count_, cold_lut_repack_s_,
+                 cold_lut_orig_gib(), double(cold_lut_reserved_) / double(1ull << 30));
+}
+
+bool Engine::has_cold_lut(int il, int e) const {
+    if (cold_lut_mapped_)
+        return layers_[size_t(il)].moe && cold_lut_mapped_->strides[size_t(il)] && !layers_[size_t(il)].slot[size_t(e)];
+    return !cold_lut_entries_.empty() &&
+           cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr;
+}
+
+bool Engine::attach_cold_lut(int il, int e, CpuExpert& ce) {
+    if (!has_cold_lut(il, e)) return false;
+    const size_t x = size_t(il) * size_t(n_expert_) + size_t(e);
+    ColdLutEntry c;
+    if (cold_lut_mapped_) {
+        // Derive the pointer only for a CPU miss. This follows swaps and loans without
+        // populating any mapped pages for experts currently in VRAM.
+        const ColdLutLayer& d = cold_lut_layers_[size_t(il)];
+        const uint8_t* gate = cold_lut_mapped_->expert(size_t(il), size_t(e));
+        c = {gate, gate + d.bytes[0], gate + d.bytes[0] + d.bytes[1], d.formats[0], d.formats[1], d.formats[2]};
+        cold_lut_touched_[x] = 1;
+    } else {
+        c = cold_lut_entries_[x];
+    }
+    ce.tmac_gate = c.gate;
+    ce.tmac_up = c.up;
+    ce.tmac_down = c.down;
+    ce.tmac_gu_fmt = c.gu_fmt;
+    ce.tmac_u_fmt = c.u_fmt;
+    ce.tmac_d_fmt = c.d_fmt;
+    return true;
+}
+
 // ---- the pinned mirror
 // With every routed expert outside VRAM in RAM (no RAM budget) on an NVIDIA card, those experts get a copy in pinned
 // host memory, in a card slot's layout (gate | up | down; a slot's bytes rounded up to 64), made at the end of the
@@ -11235,173 +11495,6 @@ GatherPiece* Engine::gather_slot() {
 // mlock() of the mapping (lock_outside()) from holding anything there (issue #79).  An expert that leaves the card
 // with no spare left is copied into the mirror too, by lock_loop()'s thread, so it comes to stay in RAM as well.
 // Where there is no mirror, the mapping's pages are locked as before.
-void Engine::build_cold_lut(size_t budget_bytes, const std::vector<std::pair<int, int>>* only_experts) {
-    cold_lut_buf_.reset();
-    cold_lut_entries_.clear();
-    cold_lut_count_ = 0;
-    cold_lut_bytes_ = 0;
-    cold_lut_orig_bytes_ = 0;
-    cold_lut_repack_s_ = 0.0;
-    if ((!opt_.cold_lut && !opt_.cold_q2_lut) || all_cached() || budget_bytes <= kColdLutAlignBytes) return;
-
-    namespace Q = strata::quant;
-    const bool force_q2 = opt_.cold_q2_lut;
-    const Clock::time_point t0 = Clock::now();
-
-    struct Job {
-        int il = 0, e = 0;
-        Q::TmacFormat g_fmt{}, u_fmt{}, d_fmt{};
-        size_t g_off = 0, u_off = 0, d_off = 0;
-    };
-    std::vector<std::vector<Job>> layer_jobs(layers_.size());
-    size_t total_bytes = 0;
-    size_t orig_bytes = 0;
-    size_t total_jobs = 0;
-    auto align64 = [](size_t n) { return (n + 63u) & ~size_t(63); };
-
-    std::vector<uint8_t> allowed;
-    if (only_experts) {
-        allowed.assign(layers_.size() * (size_t) n_expert_, 0);
-        for (const auto& [il, e] : *only_experts) {
-            if (il >= 0 && il < (int) layers_.size() && e >= 0 && e < n_expert_) {
-                allowed[(size_t) il * (size_t) n_expert_ + (size_t) e] = 1;
-            }
-        }
-    } else if (budget_bytes < SIZE_MAX) {
-        std::vector<ColdExpertCand> cands;
-        for (int il = 0; il < (int) layers_.size(); ++il) {
-            const Layer& L = layers_[(size_t) il];
-            if (!L.moe) continue;
-            const Q::TmacFormat g_fmt = Q::tmac_format_for((Q::Type) L.gu_type, force_q2);
-            const Q::TmacFormat u_fmt = Q::tmac_format_for((Q::Type) L.u_type, force_q2);
-            const Q::TmacFormat d_fmt = Q::tmac_format_for((Q::Type) L.d_type, force_q2);
-            const size_t gb = Q::tmac_packed_bytes(n_ff_exp_, n_embd_, g_fmt);
-            const size_t ub = Q::tmac_packed_bytes(n_ff_exp_, n_embd_, u_fmt);
-            const size_t db = Q::tmac_packed_bytes(n_embd_, n_ff_exp_, d_fmt);
-            if (gb == 0 || ub == 0 || db == 0) continue;
-            const size_t lb = align64(gb) + align64(ub) + align64(db);
-            for (int e = 0; e < n_expert_; ++e) {
-                if (L.slot[(size_t) e]) continue;
-                const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
-                cands.push_back({il, e, L.gu2() + L.d_bytes, lb, recent_.empty() ? 0.0f : recent_[x],
-                                 (prior_.empty() ? 0 : prior_[x]) + use_[x]});
-            }
-        }
-        sort_cold_experts_by_hotness(cands);
-        allowed.assign(layers_.size() * (size_t) n_expert_, 0);
-        const size_t data_budget = budget_bytes - kColdLutAlignBytes;
-        size_t acc = 0;
-        for (const ColdExpertCand& c : cands) {
-            if (acc + c.lut_bytes > data_budget) break;
-            acc += c.lut_bytes;
-            allowed[(size_t) c.layer * (size_t) n_expert_ + (size_t) c.expert] = 1;
-        }
-    }
-
-    const size_t data_limit = budget_bytes < SIZE_MAX ? (budget_bytes - kColdLutAlignBytes) : SIZE_MAX;
-    for (int il = 0; il < (int) layers_.size(); ++il) {
-        const Layer& L = layers_[(size_t) il];
-        if (!L.moe) continue;
-        const Q::TmacFormat g_fmt = Q::tmac_format_for((Q::Type) L.gu_type, force_q2);
-        const Q::TmacFormat u_fmt = Q::tmac_format_for((Q::Type) L.u_type, force_q2);
-        const Q::TmacFormat d_fmt = Q::tmac_format_for((Q::Type) L.d_type, force_q2);
-        const size_t gb = Q::tmac_packed_bytes(n_ff_exp_, n_embd_, g_fmt);
-        const size_t ub = Q::tmac_packed_bytes(n_ff_exp_, n_embd_, u_fmt);
-        const size_t db = Q::tmac_packed_bytes(n_embd_, n_ff_exp_, d_fmt);
-        if (gb == 0 || ub == 0 || db == 0) continue;
-        const size_t expert_lut_bytes = align64(gb) + align64(ub) + align64(db);
-        auto& ljobs = layer_jobs[(size_t) il];
-        for (int e = 0; e < n_expert_; ++e) {
-            if (L.slot[(size_t) e]) continue;
-            if (!allowed.empty() && !allowed[(size_t) il * (size_t) n_expert_ + (size_t) e]) continue;
-            if (total_bytes + expert_lut_bytes > data_limit) continue;
-            Job j{};
-            j.il = il;
-            j.e = e;
-            j.g_fmt = g_fmt;
-            j.u_fmt = u_fmt;
-            j.d_fmt = d_fmt;
-            j.g_off = total_bytes;
-            total_bytes = align64(total_bytes + gb);
-            j.u_off = total_bytes;
-            total_bytes = align64(total_bytes + ub);
-            j.d_off = total_bytes;
-            total_bytes = align64(total_bytes + db);
-            orig_bytes += L.gu2() + L.d_bytes;
-            ljobs.push_back(j);
-            ++total_jobs;
-        }
-    }
-    if (total_jobs == 0) return;
-
-    // Populate views_ so swap uploads can pread() straight from kernel page cache without faulting mmap PTEs.
-    if (views_.empty()) {
-        for (const Shards* sh : {gg_.get(), dg_.get()}) {
-            if (!sh) continue;
-            const auto v = sh->views();
-            for (size_t i = 0; i < v.size(); ++i)
-                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
-        }
-    }
-
-    // Uninitialized allocation: pages fault in lazily layer-by-layer while raw mmap pages are dropped right behind.
-    cold_lut_buf_.reset(new uint8_t[total_bytes + 64u]);
-    uintptr_t raw = (uintptr_t) cold_lut_buf_.get();
-    uint8_t* base = (uint8_t*) ((raw + 63u) & ~uintptr_t(63));
-    cold_lut_entries_.assign(layers_.size() * (size_t) n_expert_, ColdLutEntry{});
-
-    // Repack layer-by-layer and immediately release that layer's raw mmap pages to keep peak RSS low.
-    for (int il = 0; il < (int) layers_.size(); ++il) {
-        const auto& ljobs = layer_jobs[(size_t) il];
-        if (ljobs.empty()) continue;
-        const Layer& L = layers_[(size_t) il];
-        const size_t g_row = L.gu_bytes / (size_t) n_ff_exp_;
-        const size_t u_row = L.u_bytes / (size_t) n_ff_exp_;
-        const size_t d_row = L.d_bytes / (size_t) n_embd_;
-        auto pack_one = [&](int idx) {
-            const Job& j = ljobs[(size_t) idx];
-            const size_t e = (size_t) j.e;
-            const bool ok_g = Q::tmac_pack_matrix((Q::Type) L.gu_type, L.exp_gate + e * L.gu_stride, g_row, n_ff_exp_,
-                                                  n_embd_, j.g_fmt, base + j.g_off);
-            const bool ok_u = Q::tmac_pack_matrix((Q::Type) L.u_type, L.exp_up + e * L.u_stride, u_row, n_ff_exp_,
-                                                  n_embd_, j.u_fmt, base + j.u_off);
-            const bool ok_d = Q::tmac_pack_matrix((Q::Type) L.d_type, L.exp_down + e * L.d_bytes, d_row, n_embd_,
-                                                  n_ff_exp_, j.d_fmt, base + j.d_off);
-            if (ok_g && ok_u && ok_d) {
-                cold_lut_entries_[(size_t) il * (size_t) n_expert_ + e] = {
-                    base + j.g_off, base + j.u_off, base + j.d_off, j.g_fmt, j.u_fmt, j.d_fmt};
-            }
-        };
-        if (workers_) workers_->run((int) ljobs.size(), pack_one);
-        else for (int i = 0; i < (int) ljobs.size(); ++i) pack_one(i);
-
-        expert_runs(
-            L, n_expert_,
-            [&](int e) { return cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr; },
-            [&](const uint8_t* p, size_t n) { drop_pages(p, n); });
-    }
-
-    int packed_n = 0;
-    for (const ColdLutEntry& c : cold_lut_entries_) packed_n += (c.gate != nullptr);
-    cold_lut_count_ = packed_n;
-    cold_lut_bytes_ = total_bytes;
-    cold_lut_orig_bytes_ = orig_bytes;
-    cold_lut_repack_s_ = ms_since(t0) / 1000.0;
-}
-
-bool Engine::attach_cold_lut(int il, int e, CpuExpert& ce) const {
-    if (cold_lut_entries_.empty()) return false;
-    const ColdLutEntry& c = cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e];
-    if (!c.gate || !c.up || !c.down) return false;
-    ce.tmac_gate = c.gate;
-    ce.tmac_up = c.up;
-    ce.tmac_down = c.down;
-    ce.tmac_gu_fmt = c.gu_fmt;
-    ce.tmac_u_fmt = c.u_fmt;
-    ce.tmac_d_fmt = c.d_fmt;
-    return true;
-}
-
 void Engine::build_mirror() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     return;
@@ -11410,7 +11503,8 @@ void Engine::build_mirror() {
     int unified = 0;   // the card reads host memory at the host's addresses (the gather)
     cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
     if ((asked && asked[0] == '0') || !unified || opt_.ram_experts_mib != -1 || pool_ || !mmq_ || !stage_ ||
-        all_cached() || split_ || n_trade_ < 1 || (cold_lut_active() && !(asked && asked[0] == '1') && !opt_.lock_experts)) {
+        all_cached() || split_ || n_trade_ < 1 ||
+        (cold_lut_active() && !(asked && asked[0] == '1') && (cold_lut_mapped_ || !opt_.lock_experts))) {
         if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())
             std::fprintf(stderr, "strata-poly: --lock-experts: no pinned copy of the experts outside VRAM in this setup, "
                                  "so their pages in the model file are locked\n");

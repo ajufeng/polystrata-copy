@@ -75,7 +75,7 @@ add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
             ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/inkling2.cpp
             ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
-            ${_poly_src}/poly/basinkv.cpp
+            ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
             ${_poly_src}/platform/memory.cpp)
 # BasinKV (--basinkv) is CUDA's and HIP's (basinkv.cu): its host-only pool says so, and the engine refuses it at load

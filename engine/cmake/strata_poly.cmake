@@ -11,6 +11,10 @@
 # adapter that needs them), from a llama.cpp checkout given as -DSTRATA_GGML_DIR: an override kept for two releases.
 
 macro(strata_poly)
+if(TARGET strata_quant AND (STRATA_BUILD_TESTS OR STRATA_BUILD_POLY))
+  add_library(poly_cold_lut_cache STATIC src/poly/cold_lut_cache.cpp src/core/conversation_file.cpp)
+  target_link_libraries(poly_cold_lut_cache PUBLIC strata_quant)
+endif()
 if(STRATA_BUILD_TESTS)
   add_executable(glm_conversations_test src/poly/conversations_test.cpp src/poly/spill.cpp)
   add_test(NAME glm_conversations_test COMMAND glm_conversations_test)
@@ -21,6 +25,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
   add_executable(poly_wide_cap_test src/poly/wide_cap_test.cpp)
   add_test(NAME poly_wide_cap_test COMMAND poly_wide_cap_test)
+  add_executable(poly_cold_lut_cache_test src/poly/cold_lut_cache_test.cpp)
+  target_link_libraries(poly_cold_lut_cache_test PRIVATE poly_cold_lut_cache)
+  add_test(NAME poly_cold_lut_cache_test COMMAND poly_cold_lut_cache_test)
   add_executable(poly_cold_budget_test src/poly/cold_budget_test.cpp)
   target_include_directories(poly_cold_budget_test PRIVATE include)
   add_test(NAME poly_cold_budget_test COMMAND poly_cold_budget_test)
@@ -278,7 +285,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu)
   target_include_directories(strata_poly_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
-  target_link_libraries(strata_poly_kernels PUBLIC strata_kernels strata_quant
+  target_link_libraries(strata_poly_kernels PUBLIC strata_kernels strata_quant poly_cold_lut_cache
                                                    ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   if(TARGET strata_poly_qwen4_opt)
     target_link_libraries(strata_poly_kernels PUBLIC strata_poly_qwen4_opt)
@@ -350,7 +357,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
-                            src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+                            src/poly/spill.cpp src/core/conversation_memory.cpp)
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
   # memory management calls, which the HIP runtime itself provides (hip_compat/cuda.h)

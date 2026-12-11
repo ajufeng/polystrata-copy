@@ -808,7 +808,8 @@ struct Session {
         const uint64_t avail_b = avail.value_or(0);
         const uint64_t soft_b = ram_policy->soft_floor_bytes();
         const bool severe = avail_b < ram_policy->floor_bytes() / 2;
-        if (avail && severe) kept.clear_auto_prefixes();
+        const bool mapped_pressure = severe && engine.cold_lut_file_backed();
+        if (avail && severe && !mapped_pressure) kept.clear_auto_prefixes();
         size_t eng_freed = 0;
         if (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0) {
             const size_t target =
@@ -820,6 +821,10 @@ struct Session {
                 last_mild_shrink_ = now;
                 has_mild_shrink_ = true;
             }
+        }
+        if (avail && mapped_pressure) {
+            const auto free_now = eng_freed ? strata::core::available_host_bytes() : avail;
+            if (free_now.value_or(avail_b) < ram_policy->floor_bytes() / 2) kept.clear_auto_prefixes();
         }
         const size_t evicted = kept.evict_to_ram_budget(soft_b);
         if (eng_freed > 0 && evicted == 0) {
@@ -2952,14 +2957,17 @@ void usage() {
                  "                         and are read back when a token needs them (default: all of them when they\n"
                  "                         fit in the RAM that is free, else what is free less 4 GiB; -1: all of them)\n"
                  "  --pool-uncached        opt-in: read cold experts outside VRAM into the bounded RAM pool bypassing\n"
-                 "                         the OS file cache (F_NOCACHE on macOS, O_DIRECT on Linux) and give 100%% of\n"
-                 "                         --ram-experts-mib to pool_ (0 to kept_ mmap; --no-pool-uncached turns it off;\n"
-                 "                         STRATA_POOL_UNCACHED=1 overrides; pair with --ram-experts-mib N)\n"
+                 "                         the OS file cache (F_NOCACHE on macOS, O_DIRECT on Linux). The pool uses\n"
+                 "                         the RAM budget left after any cold LUT reservation. Pair with\n"
+                 "                         --ram-experts-mib N. --no-pool-uncached turns the opt-in off;\n"
+                 "                         STRATA_POOL_UNCACHED overrides both flags\n"
                  "  --lock-experts         keep the experts outside VRAM in RAM, so the system cannot give it to other\n"
                  "                         programs: with --ram-experts-mib N, pins up to N MiB (clamped to safe RAM)\n"
                  "                         into --cold-lut / pool; else pins into pinned memory or locked file pages\n"
-                 "  --cold-lut             repack RAM-resident cold experts into T-MAC bit-plane LUT format at load\n"
-                 "  --cold-q2-lut          quantize and repack RAM-resident cold experts into 2-bit T-MAC LUT format\n"
+                 "  --cold-lut-cache MODE  auto caches beside the GGUF (default), off uses heap, PATH selects a cache file\n"
+                 "                         STRATA_COLD_LUT_CACHE sets the default for both cold LUT modes\n"
+                 "  --cold-lut             use native-tier T-MAC bit-plane weights for CPU experts\n"
+                 "  --cold-q2-lut          use 2-bit T-MAC weights for CPU experts\n"
                  "  --prompt-batch N       prompt tokens read at a time (default 1024); about 1.4 MiB of VRAM each\n"
                  "  --stage-mib N          VRAM the experts outside the cache pass through in a prompt batch (default\n"
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
@@ -3216,6 +3224,7 @@ int main(int argc, char** argv) {
         else if (a == "--pin-workers") o.pin_workers = val();
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--cold-lut") o.cold_lut = true;
+        else if (a == "--cold-lut-cache") o.cold_lut_cache = val();
         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
         else if (a == "--trace-events") want_trace_events = true;
         else if (a == "--no-graphs") o.graphs = false;
@@ -3550,22 +3559,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
-        if (engine.cold_lut_active()) {
-            const double saved_pct = engine.cold_lut_orig_gib() > 0.0
-                                         ? 100.0 * (1.0 - engine.cold_lut_gib() / engine.cold_lut_orig_gib())
-                                         : 0.0;
-            std::fprintf(stderr,
-                         "strata-poly: cold T-MAC LUT (%s, %s): repacked %d cold experts in %.2f s "
-                         "(%.2f GiB -> %.2f GiB, %.1f%% RAM saved)\n",
-                         engine.cold_lut_q2() ? "q2" : "native",
-                         strata::quant::tmac_isa_name(strata::quant::tmac_best_isa()), engine.cold_lut_experts(),
-                         engine.cold_lut_repack_s(), engine.cold_lut_orig_gib(), engine.cold_lut_gib(), saved_pct);
-        }
         if (engine.ram_experts_mib() >= 0) {
             if (engine.pool_uncached()) {
                 std::fprintf(stderr,
                              "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM "
-                             "(uncached pool=%zu MiB, kept=0 MiB; cold misses bypass OS file cache via %s)\n",
+                             "(uncached pool=%zu MiB, kept=0 MiB; GGUF pool reads use %s when available)\n",
                              (long long) engine.ram_experts_mib(), engine.outside_gib(), engine.pool_mib(),
 #if defined(__APPLE__)
                              "F_NOCACHE"

@@ -3823,6 +3823,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_COLD_LUT_CACHE",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 11272,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": "auto",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BACKENDS.md:2167"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Sets the cache mode or file path for --cold-lut and --cold-q2-lut. The command-line option takes precedence.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_COLD_OVERLAP",
    "backends": [
     "cuda-hip"
@@ -38498,12 +38530,14 @@
   {
    "name": "STRATA_POOL_UNCACHED",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5731,
+     "line": 5756,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38516,7 +38550,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/BACKENDS.md:2157"
+   ],
    "first_commit": null,
    "first_date": null,
    "since": null,
@@ -38524,7 +38560,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "",
-   "note": "Opt-in cold-expert LRU pool read with F_NOCACHE (macOS) / O_DIRECT (Linux); same as --pool-uncached",
+   "note": "Same as --pool-uncached. On macOS or Linux, raw GGUF reads into the bounded pool use F_NOCACHE or O_DIRECT when available. The pool uses the budget left after cold LUT weights.",
    "retire_after": "",
    "retired_in": ""
   },

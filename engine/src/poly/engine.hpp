@@ -50,6 +50,8 @@ namespace strata::poly {
 class Shards;
 class DenseTc;
 struct Likeliest;
+struct ColdLutMapping;
+struct ColdLutLayer;
 struct PoolClassPlan;
 enum class LinuxNumaReason : int;
 
@@ -150,11 +152,12 @@ struct Options {
                                   ///< that, all of them when they fit in the RAM that is free, else a budget
     bool pool_uncached = false;   ///< opt-in (--pool-uncached / STRATA_POOL_UNCACHED=1): read cold experts into the
                                   ///< bounded RAM pool bypassing the OS file cache (F_NOCACHE on macOS, O_DIRECT on
-                                  ///< Linux) and assign 100% of --ram-experts-mib to pool_ (0 to kept_ mmap)
+                                  ///< Linux). Give the pool the budget left after LUT weights, with no GGUF mmap kept.
     bool lock_experts = false;    ///< the experts outside VRAM kept in RAM, so the system cannot give it to another
                                   ///< program: copied into the pinned mirror (Engine::build_mirror()), or where there
                                   ///< is none, their pages in the file locked (Linux: up to ulimit -l)
     bool cold_lut = false;        ///< repack RAM-resident cold experts to T-MAC bit-plane LUT format (--cold-lut)
+    std::string cold_lut_cache;   ///< empty uses STRATA_COLD_LUT_CACHE, then auto; or off / a sidecar file path
     bool cold_q2_lut = false;     ///< quantize and repack RAM-resident cold experts to 2-bit T-MAC LUT (--cold-q2-lut)
     bool stay_near = true;       ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts
     bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
@@ -632,7 +635,8 @@ public:
     bool pool_uncached() const { return pool_uncached_; }
     size_t pool_mib() const { return pool_bytes_ >> 20; }
     double outside_gib() const { return double(outside_bytes_) / double(1ull << 30); }
-    bool cold_lut_active() const { return !cold_lut_entries_.empty(); }
+    bool cold_lut_file_backed() const { return cold_lut_mapped_ != nullptr; }
+    bool cold_lut_active() const { return cold_lut_mapped_ || !cold_lut_entries_.empty(); }
     int cold_lut_experts() const { return cold_lut_count_; }
     double cold_lut_gib() const { return double(cold_lut_bytes_) / double(1ull << 30); }
     double cold_lut_orig_gib() const { return double(cold_lut_orig_bytes_) / double(1ull << 30); }
@@ -1097,12 +1101,14 @@ protected:
                   float (*fix)(float));
     float global_scale(const TensorInfo& t) const;
     const TensorInfo* tensor(int il, const char* name) const;
+    const TensorInfo* tensor_in(const Shards& source, int il, const char* name) const;
     const Shards& home(const TensorInfo& t) const;
     const MetaValue* meta_in(const Shards& g, const char* key) const;
     /// A number of the model's shape, which its file must have.
     int shape_i(const char* key) const;
     float shape_f(const char* key) const;
     void load_shape();
+    void read_expert_weights(const Shards& source, int il, Layer& L) const;
     void load_moe(int il, bool shared = true);
     void alloc();
     void shared_scratch();
@@ -1910,6 +1916,7 @@ protected:
     // ahead (plan_ahead()) into the staging buffer on the upload stream, and the next layer's first call finds them there.
     // Without a pinned copy of the experts (HIP, Windows) a thread gathers them meanwhile into a pinned buffer of two.
     friend struct StageNextTestAccess;
+    friend struct ColdLutTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;
@@ -2046,7 +2053,7 @@ protected:
     };
     std::vector<PoolSize> pool_sizes_;
     std::vector<uint8_t> pool_size_of_;   ///< per layer: its experts' place in pool_sizes_
-    size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the slots take; kept_ has the rest
+    size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the GGUF slots take
     bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
     uint8_t* pool_at(size_t v) const;
     size_t pool_slot_of(int il, const uint8_t* p) const;
@@ -2150,17 +2157,20 @@ protected:
         strata::quant::TmacFormat d_fmt{};
     };
     std::unique_ptr<uint8_t[]> cold_lut_buf_;
+    std::string cold_lut_split_draft_; // on earlier cards, the last card's draft GGUF for the shared cache
+    std::unique_ptr<ColdLutMapping> cold_lut_mapped_;
+    std::vector<ColdLutLayer> cold_lut_layers_;
+    std::vector<uint8_t> cold_lut_preferred_, cold_lut_touched_, cold_lut_locked_;
+    size_t cold_lut_reserved_ = 0; // share of ram_experts_mib already assigned to LUT weights
     std::vector<ColdLutEntry> cold_lut_entries_;
     int cold_lut_count_ = 0;
     size_t cold_lut_bytes_ = 0;
     size_t cold_lut_orig_bytes_ = 0;
     double cold_lut_repack_s_ = 0.0;
+    void pin_cold_buffers();
     void build_cold_lut(size_t budget_bytes = SIZE_MAX, const std::vector<std::pair<int, int>>* only_experts = nullptr);
-    bool has_cold_lut(int il, int e) const {
-        return !cold_lut_entries_.empty() &&
-               cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr;
-    }
-    bool attach_cold_lut(int il, int e, CpuExpert& ce) const;
+    bool has_cold_lut(int il, int e) const;
+    bool attach_cold_lut(int il, int e, CpuExpert& ce);
 
 private:
     void activate_cold_pool(size_t slots, size_t alloc_bytes,

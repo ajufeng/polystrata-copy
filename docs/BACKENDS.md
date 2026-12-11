@@ -2151,6 +2151,21 @@ slower, as below. It says so at the start:
 
 It was measured with 6,144 MiB on files with 6 to 12 GiB of experts outside VRAM, not with more.
 
+With a finite `--ram-experts-mib`, `--pool-uncached` asks `strata-poly` to bypass the OS file cache when reading
+GGUF weights into the pool (`F_NOCACHE` on Mac, `O_DIRECT` on Linux). The pool gets the budget left after any
+cold LUT reservation. The engine keeps no warm set of mapped GGUF experts in this mode. Packed LUT weights
+still come from the mapped cache or the heap. `STRATA_POOL_UNCACHED` overrides `--pool-uncached` and
+`--no-pool-uncached`.
+
+With `--cold-lut` or `--cold-q2-lut`, the first load packs the routed experts into a `.tmaclut` file beside the
+GGUF. Later loads map that file read-only. The CPU reads the packed pages for the experts it uses. Under memory
+pressure, the engine releases unlocked pages outside the expert RAM budget first.
+
+Use `--cold-lut-cache PATH` to put the file on another drive. Building it needs enough space for the packed model
+and 2 GiB of free space afterwards. Use `--cold-lut-cache off` to pack in RAM on each load. The engine also uses
+RAM if it cannot create or open the cache. In either case, a finite `--ram-experts-mib` limits the heap allocation,
+including when expert locking is off. `STRATA_COLD_LUT_CACHE` sets the default cache location or mode for both flags.
+
 Under a budget the cache still swaps experts into VRAM while an answer is written, 64 at a time by default as
 without one (`--expert-swaps`). A swap reads its expert from the pool or the disk, as the CPU's misses do, but with
 none the cache stays as it was loaded while the answer moves on, and the misses go to the CPU, which under a budget

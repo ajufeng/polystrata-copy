@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -917,6 +919,70 @@ struct TempDir {
 }  // namespace
 
 namespace strata::poly {
+struct ColdLutTestAccess {
+    static bool trim_with_locks(Engine& eng) {
+        if (!eng.cold_lut_file_backed() || !eng.bounded_pinned_) return false;
+        if (eng.pinned_host_ranges_.empty() && !eng.pool_) {
+            // On a low-memory test machine the automatic headroom clamp may select zero.
+            // Exercise the same pin and trim paths with a single tiny synthetic expert.
+            eng.cold_lut_preferred_[0] = 1;
+            eng.pin_cold_buffers();
+        }
+        std::vector<uint8_t> locked;
+        for (int il = 0; il < (int) eng.layers_.size(); ++il) {
+            for (int e = 0; e < eng.n_expert_; ++e) {
+                CpuExpert expert{};
+                if (!eng.attach_cold_lut(il, e, expert)) return false;
+                const uintptr_t p = (uintptr_t) expert.tmac_gate;
+                locked.push_back(std::any_of(eng.pinned_host_ranges_.begin(), eng.pinned_host_ranges_.end(),
+                    [p](const auto& r) { return p >= (uintptr_t) r.first && p - (uintptr_t) r.first < r.second; }));
+            }
+        }
+        std::fprintf(stderr, "cold LUT fixture: %zu experts locked by the OS\n",
+                     (size_t) std::count(locked.begin(), locked.end(), uint8_t(1)));
+        eng.shrink_host_ram();
+        return eng.cold_lut_touched_ == locked;
+    }
+
+    static bool swap_cpu_and_gpu(Engine& eng) {
+        // STRATA_GPU_EXPERTS gives the fixture two slots and normally freezes them.
+        // Re-enable production swaps, and force exactly one cold expert above the threshold.
+        eng.opt_.expert_swaps = 16;
+        eng.freeze_experts_ = false;
+        eng.start_swaps();
+        if (!eng.n_swap_) return false;
+        std::vector<std::pair<int, int>> resident;
+        int incoming_layer = -1, incoming = -1;
+        for (int il = 0; il < (int) eng.layers_.size(); ++il) {
+            const auto& l = eng.layers_[(size_t) il];
+            if (l.trade < 0) continue;
+            for (int e = 0; e < eng.n_expert_; ++e) {
+                if (l.slot[(size_t) e]) {
+                    if (eng.has_cold_lut(il, e)) return false;
+                    resident.emplace_back(il, e);
+                } else if (incoming < 0 && eng.has_cold_lut(il, e)) {
+                    incoming_layer = il;
+                    incoming = e;
+                }
+            }
+        }
+        if (resident.size() != 2 || incoming < 0) return false;
+        eng.recent_[(size_t) incoming_layer * eng.n_expert_ + incoming] = 100.f;
+        eng.follow(1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!eng.stats_.swapped_experts && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            eng.follow(0);
+        }
+        if (!eng.stats_.swapped_experts || eng.has_cold_lut(incoming_layer, incoming)) return false;
+        for (auto [il, e] : resident) {
+            CpuExpert expert{};
+            if (eng.attach_cold_lut(il, e, expert)) return expert.tmac_gate && expert.tmac_up && expert.tmac_down;
+        }
+        return false;
+    }
+};
+
 struct StageNextTestAccess {
     static size_t next_pin_bytes(const Engine& e) { return e.next_pin_bytes_; }
     static bool pin_freed(const Engine& e) {
@@ -1936,6 +2002,73 @@ int main() {
         ScopedEnv e_q4("STRATA_QWEN4_DRAFT_HEAD_Q4", nullptr);
         ScopedEnv e_h2("STRATA_QWEN4_DRAFT_HEAD2", nullptr);
         ScopedEnv e_dv("STRATA_POLY_DF2_VOCAB", nullptr);
+
+        // Exercise the real load and CPU dispatch with a zero, unlocked RAM budget and embedded MTP.
+        {
+            Options o = base_q4_opts();
+            o.gpu_experts = false;
+            o.expert_swaps = 16;
+            o.batch = 2;
+            o.batch_mtp = true;
+            o.cold_q2_lut = true;
+            o.ram_experts_mib = 0;
+            o.cold_lut_cache = "off";
+            expect(!Engine::open(o)->cold_lut_active(), "zero unlocked budget allocates no heap LUT");
+            o.cold_lut_cache = q4_path.string(); // cannot replace a GGUF, exercise automatic heap fallback
+            expect(!Engine::open(o)->cold_lut_active(), "cache failure also observes the zero unlocked heap budget");
+
+            o.cold_lut_cache = (tmp.path / "q4.tmaclut").string();
+            std::vector<float> expected;
+            for (int run = 0; run < 3; ++run) {
+                if (run == 1) o.ram_experts_mib = 1;
+                if (run == 2) o.cold_lut_cache = "off";
+                auto eng = Engine::open(o);
+                expect(eng->cold_lut_active() && eng->cold_lut_experts() == eng->total_experts(),
+                       "all trunk and MTP CPU experts have a LUT");
+                expect(eng->cold_lut_file_backed() == (run != 2), "requested LUT backing");
+                if (run == 1) expect(eng->cold_lut_repack_s() == 0., "changed working-set budget hits same cache");
+                const int32_t toks[] = {1, 2};
+                eng->eval(toks, 2, true);
+                std::vector<float> result(eng->logits(), eng->logits() + eng->n_vocab());
+                const int seqs[] = {1, 2};
+                const int32_t feed[] = {2, 3};
+                for (int seq : seqs) {
+                    eng->bind(seq);
+                    eng->eval(toks, 1, false);
+                }
+                eng->bind(0);
+                expect(eng->steps_guesses(), "batch MTP is active with cold LUTs");
+                int32_t guesses[2];
+                eng->draft_many(seqs, feed, 2, guesses);
+                eng->step(seqs, feed, 2, guesses);
+                for (int row : {0, 2})
+                    result.insert(result.end(), eng->logits_of(row), eng->logits_of(row) + eng->n_vocab());
+                const int accepted[] = {2, 1};
+                eng->keep_step(accepted);
+                if (!run) expected = result;
+                else expect(result == expected, "mapped, reloaded and heap LUTs produce identical logits");
+                expect(eng->stats().tmac_cpu_experts > 0, "CPU dispatch used packed weights");
+                if (!run) {
+                    eng->shrink_host_ram(); // also retire any staging buffers
+                    expect(eng->shrink_host_ram(1) == 0, "idle mapped experts are advised only once");
+                    eng->eval(toks, 1, true);
+                    expect(eng->shrink_host_ram(1) > 0, "used unlocked mapped LUT pages can be released again");
+                }
+            }
+            o.cold_lut_cache = (tmp.path / "q4.tmaclut").string();
+            o.lock_experts = true;
+            expect(ColdLutTestAccess::trim_with_locks(*Engine::open(o)),
+                   "pressure preserves the mapped experts actually locked by the OS");
+            o.lock_experts = false;
+            ScopedEnv two_slots("STRATA_GPU_EXPERTS", "2");
+            o.gpu_experts = true;
+            o.draft = false;
+            o.ram_experts_mib = 0;
+            auto eng = Engine::open(o);
+            expect(eng->cold_lut_file_backed() && eng->cold_lut_repack_s() == 0.,
+                   "changing GPU placement and disabling embedded MTP reuses the full cache");
+            expect(ColdLutTestAccess::swap_cpu_and_gpu(*eng), "a completed swap moves the outgoing expert onto its mapped LUT");
+        }
 
         // Baseline: --no-draft and default-OFF MTP must produce bit-exact identical target eval logits
         std::vector<float> base_logits;
