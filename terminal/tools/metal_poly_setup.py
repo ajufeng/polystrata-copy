@@ -172,6 +172,9 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
     strip_flag(args, "--metal-optimize", takes_value=False)
     strip_flag(args, "--no-metal-optimize", takes_value=False)
     args.append("--metal-optimize" if optimize else "--no-metal-optimize")
+    written = old.get("args_written", [])
+    if not isinstance(written, list) or not all(isinstance(x, str) for x in written):
+        written = []
     small_inkling = is_small_mac_inkling(family, ram_gb)
     for attr, flag, default in (
         ("metal_memory", "--metal-memory", "balanced"),
@@ -182,7 +185,13 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
     ):
         value = getattr(a, attr, None)
         if value is None:
-            value = flag_value(previous, flag, default)
+            if attr == "poly_kv" and old.get("poly_auto_kv") is True:
+                prev_kv = flag_value(previous, flag, None)
+                written_kv = flag_value(written, flag, None) if written else prev_kv
+                # Unmodified auto-generated --kv is ephemeral so reruns can upgrade to BasinKV or --poly-profile off.
+                value = default if prev_kv == written_kv else prev_kv
+            else:
+                value = flag_value(previous, flag, default)
         if value is not None:
             strip_flag(args, flag, takes_value=True)
             args.extend((flag, str(value)))
@@ -714,7 +723,8 @@ def _user_preserved_args(old: dict) -> list[str]:
 
 
 def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
-                       context=8192, parallel=1, draft=True, headers=(), estimate=None) -> dict:
+                       context=8192, parallel=1, draft=True, headers=(), estimate=None,
+                       allow_auto_kv=True) -> dict:
     """Resolve --poly-profile (CLI > saved > lossless), plan flags, and merge without overriding explicit/user flags."""
     old = old if isinstance(old, dict) else {}
     req = getattr(a, "poly_profile", None)
@@ -773,6 +783,8 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         if _has_flag(existing, flag) or _has_flag(user_preserved, flag):
             continue
         if has_user_kv and (flag == "--kv" or flag.startswith("--basinkv")):
+            continue
+        if flag == "--kv" and (not allow_auto_kv or (headers and kv_header_error(headers, val))):
             continue
         if has_user_basinkv and (flag == "--kv" or flag == "--basinkv"):
             continue

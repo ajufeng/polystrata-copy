@@ -1428,6 +1428,47 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
             )
             self.assertEqual(bad.returncode, 2)
 
+    def test_apply_options_auto_kv_provenance_and_header_guard(self):
+        opt = SimpleNamespace(metal_optimize=None, metal_memory=None, poly_kv=None,
+                              attn_requant=None, prompt_cache=None, prompt_batch=None,
+                              poly_profile=None)
+        # Unmodified auto-generated --kv is ephemeral across reruns (drops back to default None).
+        args = []
+        old_auto = {'poly_auto_kv': True, 'args': ['--kv', 'q8_0'], 'args_written': ['--kv', 'q8_0']}
+        P.apply_options(args, opt, old_auto, family='qwen4', ram_gb=16.0, parallel=1)
+        self.assertIsNone(P.flag_value(args, '--kv', None))
+
+        # User hand-edited --kv (differs from args_written) is preserved even when poly_auto_kv was True.
+        args_edited = []
+        old_edited = {'poly_auto_kv': True, 'args': ['--kv', 'fp16'], 'args_written': ['--kv', 'q8_0']}
+        P.apply_options(args_edited, opt, old_edited, family='qwen4', ram_gb=16.0, parallel=1)
+        self.assertEqual(P.flag_value(args_edited, '--kv', None), 'fp16')
+
+        # Explicit non-auto --kv (poly_auto_kv=False) is preserved as before.
+        args_explicit = []
+        old_explicit = {'poly_auto_kv': False, 'args': ['--kv', 'q8_0'], 'args_written': ['--kv', 'q8_0']}
+        P.apply_options(args_explicit, opt, old_explicit, family='qwen4', ram_gb=16.0, parallel=1)
+        self.assertEqual(P.flag_value(args_explicit, '--kv', None), 'q8_0')
+
+        # apply_auto_profile skips auto --kv when allow_auto_kv=False or header rejects q8_0 (key_length % 32 != 0).
+        model_spec = M.S.family_models('qwen4')['UD-IQ2_XS']
+        info = {'chip': 'Apple M4', 'ram_gb': 16.0, 'perf_cores': 4}
+        cfg_disallowed = {'args': ['--metal-memory', 'balanced']}
+        P.apply_auto_profile(cfg_disallowed, opt, {}, info=info, family='qwen4', model='UD-IQ2_XS',
+                             model_spec=model_spec, context=8192, parallel=1, allow_auto_kv=False)
+        self.assertIsNone(P.flag_value(cfg_disallowed['args'], '--kv', None))
+
+        cfg_bad_hdr = {'args': ['--metal-memory', 'balanced']}
+        bad_hdr = SimpleNamespace(
+            metadata={'general.architecture': 'inkling2_loop',
+                      'inkling2_loop.attention.key_length': 48,
+                      'inkling2_loop.attention.value_length': 48},
+            tensors=[],
+        )
+        P.apply_auto_profile(cfg_bad_hdr, opt, {}, info=info, family='qwen4', model='UD-IQ2_XS',
+                             model_spec=model_spec, context=8192, parallel=1, headers=[bad_hdr])
+        self.assertIsNone(P.flag_value(cfg_bad_hdr['args'], '--kv', None))
+
 
 
 if __name__ == '__main__':
