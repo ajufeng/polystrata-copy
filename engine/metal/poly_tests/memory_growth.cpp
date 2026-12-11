@@ -63,6 +63,18 @@ public:
     size_t headroom() { return metal_host_headroom(); }
     size_t host_reserve() const { return metal_host_reserve(); }
     size_t small_cap() const { return metal_small_ram_cap(); }
+    bool test_predict_partial_cache() const { return metal_predict_partial_cache(); }
+    void configure_auto_window_fixture(int n_exp, size_t mat_bytes, int expert_cap = -1) {
+        opt_.gpu_experts = true;
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        expert_cap_ = expert_cap;
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+        L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
+        L.gu_stride = L.u_stride = mat_bytes;
+    }
     size_t host_footprint() const { return metal_host_footprint_bytes(); }
     size_t planned_pool() const { return metal_planned_pool_bytes(); }
     int64_t auto_ram_mib(size_t budget_bytes) const { return metal_auto_ram_experts_mib(budget_bytes); }
@@ -4009,6 +4021,50 @@ int main() {
             require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, 1024 * kMiB, 0) == 16, "above soft_hi keeps base_cap");
             require(MemoryEngine::eval_adaptive_swap_cap(16, std::nullopt, 1024 * kMiB, 0) == 8, "unknown avail caps at 8");
             require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, UINT64_MAX - 10, 0) == 0, "overflow-safe min_free must not wrap");
+        }
+        {
+            // Metal partial-cache auto-window prediction and host-headroom clamping.
+            using strata::poly::Engine;
+            require(Engine::metal_auto_window(8, true, true, true) == 2,
+                    "metal_auto_window should reduce recurrent partial-cache default 8 -> 2 (Qwen4/Qwen3.5)");
+            require(Engine::metal_auto_window(8, true, false, true) == 8,
+                    "metal_auto_window must keep 8 when all experts fit in VRAM");
+            require(Engine::metal_auto_window(4, true, true, true) == 2,
+                    "metal_auto_window should reduce recurrent partial-cache default 4 -> 2 (GLM5/Inkling2)");
+            require(Engine::metal_auto_window(4, true, false, true) == 4,
+                    "metal_auto_window must keep 4 when all experts fit in VRAM");
+            require(Engine::metal_auto_window(4, true, true, false) == 4,
+                    "metal_auto_window must keep 4 when STRATA_AUTO_WINDOW=0");
+            require(Engine::metal_auto_window(8, false, true, true) == 8,
+                    "metal_auto_window must keep 8 when model has no recurrent state");
+            require(Engine::metal_auto_window(1, true, true, true) == 1,
+                    "metal_auto_window must never raise window 1");
+
+            MemoryEngine eng(true);
+            constexpr uint64_t GiB = uint64_t(1) << 30;
+            // Small-RAM 16 GiB balanced cap (48% = ~7.68 GiB): 6 GiB used + 4 GiB experts -> partial cache.
+            eng.total_ram = 16 * GiB;
+            eng.mock_metal_used = size_t(6) * GiB;
+            eng.configure_auto_window_fixture(4, size_t(350) << 20);  // ~4.1 GiB total experts > ~1.68 GiB room
+            require(eng.test_predict_partial_cache(),
+                    "16 GiB balanced Metal with 4 GiB experts > 1.68 GiB cap room should predict partial cache");
+            // Same experts with plenty of cap room on 64 GiB (no small_cap): tiny experts -> all cached.
+            eng.total_ram = 64 * GiB;
+            eng.host = 40 * GiB;
+            eng.mock_metal_used.reset();
+            eng.configure_auto_window_fixture(4, size_t(1) << 20);
+            require(!eng.test_predict_partial_cache(),
+                    "64 GiB Metal with 12 MiB experts and 40 GiB available should predict all-cached");
+            // > 24 GiB balanced Metal with tight live host headroom (4 GiB reserve leaves only 8 MiB < 12 MiB experts).
+            eng.host = 4 * GiB + (size_t(8) << 20);
+            require(eng.test_predict_partial_cache(),
+                    "64 GiB balanced Metal with tightened host headroom should predict partial cache");
+            eng.host = 40 * GiB;
+            // Explicit STRATA_GPU_EXPERTS cap below total experts -> partial cache; equal -> all cached.
+            eng.configure_auto_window_fixture(4, size_t(1) << 20, 2);
+            require(eng.test_predict_partial_cache(), "expert_cap_ < total should predict partial cache");
+            eng.configure_auto_window_fixture(4, size_t(1) << 20, 4);
+            require(!eng.test_predict_partial_cache(), "expert_cap_ == total should predict all-cached");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

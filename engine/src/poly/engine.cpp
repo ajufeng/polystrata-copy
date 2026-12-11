@@ -2435,12 +2435,25 @@ bool Engine::metal_predict_partial_cache() const {
     if (expert_cap_ >= 0) return (size_t) expert_cap_ < total_moe_experts;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "auto window budget");
-    const int res_mib = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256)
-                                                   : std::max(reserve_mib_, 256);
+    int res_mib = 256;
+    if (opt_.vram_reserve_mib >= 0) {
+        res_mib = std::max(opt_.vram_reserve_mib, 256);
+    } else if (!opt_.metal_balanced) {
+        const size_t ram = ram_available();
+        const size_t files = (gg_ ? gg_->bytes() : 0) + (dg_ ? dg_->bytes() : 0);
+        const bool ram_tight_pred = ram > 0 && files + (5ULL << 30) > ram;
+        res_mib = std::max(default_reserve_mib(total_b, ram_tight_pred), 256);
+    }
     const size_t reserve = (size_t) res_mib << 20;
     size_t avail_for_exp = free_b > reserve ? free_b - reserve : 0;
     if (opt_.metal_balanced) {
+        const size_t host_reserve = metal_host_reserve();
         const size_t small_cap = metal_small_ram_cap();
+        const auto host_mem = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+        if (host_mem) {
+            const size_t host_room = *host_mem > host_reserve ? size_t(*host_mem - host_reserve) : size_t(0);
+            avail_for_exp = std::min(avail_for_exp, host_room);
+        }
         if (small_cap != SIZE_MAX) {
             const size_t metal_used = metal_current_allocated_bytes();
             const size_t host_own = metal_host_footprint_bytes();
@@ -4548,6 +4561,7 @@ void Engine::resize_card_cache(int mib) {
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
     slots_table_dirty_ = true;
     refill_.clear();
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
 #if defined(STRATA_GPU_METAL)
     metal_stage_drain();
     metal_stage_clear_halves();

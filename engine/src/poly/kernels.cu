@@ -1443,13 +1443,18 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     }
     // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
     // selection loop below always picks distinct valid expert IDs in [0, n_expert) instead of leaving `at == n_expert`.
-    // Finite scores (> -INFINITY) are untouched, keeping the normal path bit-identical.
+    // Clamp +INFINITY logits under gate == 4 to FLT_MAX so softmax expf(mine - mx_c) produces 1.0 instead of 0/NaN.
+    // Finite scores are untouched, keeping the normal path bit-identical.
 #pragma unroll
     for (int k = 0; k < PER; ++k) {
         const int e = lane + k * WARP;
-        if (e < n_expert && !(pick[k] > -INFINITY)) {
-            pick[k] = -FLT_MAX;
-            p[k] = gate == 4 ? -INFINITY : 0.0f;
+        if (e < n_expert) {
+            if (!(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = gate == 4 ? -INFINITY : 0.0f;
+            } else if (gate == 4 && !isfinite(p[k])) {
+                p[k] = FLT_MAX;
+            }
         }
     }
     float sum = 0.0f, mine = 0.0f;
@@ -1581,9 +1586,22 @@ __global__ void route_consensus_kernel(const float* __restrict__ logits, const v
 #pragma unroll
     for (int k = 0; k < PER; ++k) {
         const int e = lane + k * WARP;
-        const float v = (row < rows && e < n_expert) ? lg[e] * in_scale : -INFINITY;
+        float v = (row < rows && e < n_expert) ? lg[e] * in_scale : -INFINITY;
+        float rp = v;
+        // Guard against non-finite or -inf logits: keep valid experts strictly above -INFINITY in p[] so Pass 1/2
+        // never emit `at == n_expert`, keep raw_p[] at -INFINITY for NaN/-inf so degenerate rows get zero weight,
+        // and clamp +INFINITY to FLT_MAX so final softmax produces 1.0 instead of 0/NaN. Finite inputs are untouched.
+        if (row < rows && e < n_expert) {
+            if (!(v > -INFINITY)) {
+                v = -FLT_MAX;
+                rp = -INFINITY;
+            } else if (!isfinite(v)) {
+                v = FLT_MAX;
+                rp = FLT_MAX;
+            }
+        }
         p[k] = v;
-        raw_p[k] = v;
+        raw_p[k] = rp;
     }
 
     float mine = 0.0f;
@@ -1600,11 +1618,14 @@ __global__ void route_consensus_kernel(const float* __restrict__ logits, const v
             const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
-        float pw = 0.0f;
+        if (at >= n_expert) at = j < n_expert ? j : 0;
+        float pw = -INFINITY;
+        if (at < n_expert) {
 #pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (lane + k * WARP == at) pw = raw_p[k], p[k] = -INFINITY, picked_bits |= (1u << k);
-        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = raw_p[k], p[k] = -INFINITY, picked_bits |= (1u << k);
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        }
         if (lane == j) mine = pw, my_id = at;
         if (lane == 0 && row < rows && at < n_expert) {
             const bool in_vram = slots != nullptr && slots[at] != nullptr;
@@ -1625,7 +1646,9 @@ __global__ void route_consensus_kernel(const float* __restrict__ logits, const v
             } else if ((s_forced[e >> 5] >> (e & 31)) & 1u) {
                 bonus = consensus_bias;
             }
-            pick[k] = raw_p[k] + bonus;
+            float pk = raw_p[k] + bonus;
+            if (!(pk > -INFINITY)) pk = -FLT_MAX;
+            pick[k] = pk;
         } else {
             pick[k] = -INFINITY;
         }
@@ -1642,11 +1665,14 @@ __global__ void route_consensus_kernel(const float* __restrict__ logits, const v
             const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
-        float pw = 0.0f;
+        if (at >= n_expert) at = j < n_expert ? j : 0;
+        float pw = -INFINITY;
+        if (at < n_expert) {
 #pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (lane + k * WARP == at) pw = raw_p[k], pick[k] = -INFINITY;
-        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = raw_p[k], pick[k] = -INFINITY;
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        }
         if (lane == j) mine = pw, my_id = at;
     }
 
