@@ -1630,8 +1630,13 @@ void Qwen4::load_drafter() {
         draft_head_screen_supported(output_.type, n_embd_)) {
         const int64_t n_rows = !draft_vocab_ids_.empty()
                                    ? (int64_t) draft_vocab_ids_.size()
-                                   : (opt_.draft_vocab > 0 ? (int64_t) std::min(opt_.draft_vocab, n_vocab_)
-                                                           : (int64_t) n_vocab_);
+                                   : (opt_.draft_vocab > 0
+                                          ? (int64_t) std::min(opt_.draft_vocab, n_vocab_)
+#if defined(STRATA_USE_HIP)
+                                          : (int64_t) Engine::draft_rows());
+#else
+                                          : (int64_t) n_vocab_);
+#endif
         if (ensure_shared_draft_screen(n_rows)) {
             const size_t sc_bytes = std::max(draft_head_screen_top1_scratch_bytes(shared_screen_rows_),
                                              draft_head_screen_topk_scratch_bytes(shared_screen_rows_, 1));
@@ -3542,11 +3547,13 @@ void Qwen4::alloc_caches() {
     blk_axes_slot_ = 0;
 #endif
 #if !defined(STRATA_GPU_METAL)
-    const size_t gr_cnt_n = (size_t) std::max({16, (hc_lr_ + 31) / 32 + 1, (n_embd_ + 31) / 32});
 #if defined(STRATA_USE_HIP)
-    // Reserve 16 dedicated zero-initialized trailing slots for HIP 1-launch GDN pair_cnt handshake.
+    // Guarantee at least 4 leading slots (gr_q8_cnt_[0..3]) + 32 dedicated zero-initialized slots (128 B) at
+    // gr_q8_cnt_ + 4 for q4_hip_hc_mix_fused (sync_st[0..19]), plus 16 trailing slots for hip_gdn_pair_cnt_.
+    const size_t gr_cnt_n = (size_t) std::max({36, (hc_lr_ + 31) / 32 + 1, (n_embd_ + 31) / 32});
     const size_t cnt_bytes = (gr_cnt_n + 16u) * sizeof(unsigned);
 #else
+    const size_t gr_cnt_n = (size_t) std::max({16, (hc_lr_ + 31) / 32 + 1, (n_embd_ + 31) / 32});
     const size_t cnt_bytes = gr_cnt_n * sizeof(unsigned);
 #endif
     gr_q8_cnt_ = (unsigned*) dmalloc(cnt_bytes, "GR Q8_1 counters");
@@ -5494,6 +5501,81 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                     type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
                 }
             };
+#if defined(STRATA_USE_HIP)
+            // Deduplicate identical ple_idx_ rows (e.g. shared-prompt C=8 decode), probe residency via mincore():
+            // - 100% warm in RAM (n_uniq <= 16): prefetch + dequant on calling core (~3-10 us, zero futex wake).
+            // - Any cold NVMe page (or n_uniq > 16): parallelize across all (n_uniq * ple_n_heads_) heads so even
+            //   n_uniq == 1 faults all 8 heads concurrently across NVMe queues (~400 us, hidden behind Layer 0).
+            if (!ple_direct_ && ple_table_ && n > 0 && n <= 64 && ple_n_heads_ > 0) {
+                int rep[64], uniq[64], n_uniq = 0;
+                const size_t idx_bytes = (size_t) ple_n_heads_ * sizeof(int64_t);
+                for (int t = 0; t < n; ++t) {
+                    rep[t] = t;
+                    const int64_t* it = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
+                    for (int j = 0; j < n_uniq; ++j) {
+                        const int u = uniq[j];
+                        if (std::memcmp(it, ple_idx_.data() + (size_t) u * (size_t) ple_n_heads_, idx_bytes) == 0) {
+                            rep[t] = u;
+                            break;
+                        }
+                    }
+                    if (rep[t] == t) uniq[n_uniq++] = t;
+                }
+                const int total_heads = n_uniq * ple_n_heads_;
+                bool any_cold = false;
+#if defined(__linux__)
+                const size_t page_sz = (size_t) ple_os_page_bytes();
+                if (gather && total_heads >= 2 && page_sz >= 512u && (page_sz & (page_sz - 1u)) == 0u) {
+                    const size_t page_mask = ~(page_sz - 1u);
+                    unsigned char vec[2];
+                    for (int j = 0; j < n_uniq && !any_cold; ++j) {
+                        const int64_t* idx = ple_idx_.data() + (size_t) uniq[j] * (size_t) ple_n_heads_;
+                        for (int h = 0; h < ple_n_heads_; ++h) {
+                            const uintptr_t addr =
+                                reinterpret_cast<uintptr_t>(ple_table_ + (size_t) idx[h] * ple_row_bytes_);
+                            const uintptr_t p0 = addr & page_mask;
+                            const size_t span = (addr - p0) + ple_row_bytes_;
+                            const size_t n_pg = (span + page_sz - 1u) / page_sz;
+                            if (n_pg <= 2u && ::mincore(reinterpret_cast<void*>(p0), span, vec) == 0) {
+                                if ((vec[0] & 1u) == 0u || (n_pg == 2u && (vec[1] & 1u) == 0u)) {
+                                    any_cold = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+                if ((!any_cold && n_uniq <= 16) || !gather || total_heads < 2) {
+#if defined(__GNUC__) || defined(__clang__)
+                    for (int j = 0; j < n_uniq; ++j) {
+                        const int64_t* idx = ple_idx_.data() + (size_t) uniq[j] * (size_t) ple_n_heads_;
+                        for (int h = 0; h < ple_n_heads_; ++h) {
+                            __builtin_prefetch(ple_table_ + (size_t) idx[h] * ple_row_bytes_, 0, 0);
+                        }
+                    }
+#endif
+                    for (int j = 0; j < n_uniq; ++j) dequant_tok(uniq[j]);
+                } else {
+                    gather->run(total_heads, [&](int task) {
+                        const int j = task / ple_n_heads_;
+                        const int h = task % ple_n_heads_;
+                        const int t = uniq[j];
+                        const int64_t row = ple_idx_[(size_t) t * (size_t) ple_n_heads_ + (size_t) h];
+                        const uint8_t* src = ple_table_ + (size_t) row * ple_row_bytes_;
+                        float* dst = emb_dst + (size_t) t * (size_t) ple_dim_ + (size_t) h * (size_t) ple_head_dim_;
+                        type_to_floats(ple_type_, src, dst, ple_head_dim_);
+                    });
+                }
+                for (int t = 0; t < n; ++t) {
+                    if (rep[t] != t) {
+                        std::memcpy(emb_dst + (size_t) t * (size_t) ple_dim_,
+                                    emb_dst + (size_t) rep[t] * (size_t) ple_dim_,
+                                    (size_t) ple_dim_ * sizeof(float));
+                    }
+                }
+            } else
+#endif
             if (n >= 4 && gather) gather->run(n, dequant_tok);
             else for (int t = 0; t < n; ++t) dequant_tok(t);
         }
@@ -18195,7 +18277,7 @@ void Qwen4::router_scores(const Layer& L, int n) {
                               xn_, rl_, sg_, n_embd_, n_expert_, n, st_);
 #else
 #if defined(STRATA_USE_HIP) && defined(STRATA_POLY_HIP_F16_WMMA)
-        if (n >= 1 && n <= 8 && n_expert_ == 256 && n_used_ >= 1 && n_used_ <= 16 &&
+        if (n >= 1 && n <= 32 && n_expert_ == 256 && n_used_ >= 1 && n_used_ <= 16 &&
             all_cached() && card_moe(n) && L.card != 0 && !batched(L, n) && !bell_ && !opt_.dump &&
             opt_.gpu_route_top == 0 && opt_.gpu_skip_weight <= 0.f && opt_.cache_bias <= 0.f &&
             opt_.consensus_bias <= 0.f && !consensus_routing_active(il, n) &&
@@ -18738,13 +18820,17 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         L.sh_down.n_in == n_ff_shexp_ && L.sh_down.n_out == n_embd_ &&
         (L.sh_gate.type == 8u || L.sh_gate.type == prefill_q8::kTypeQ8Planes) &&
         L.sh_up.type == L.sh_gate.type) {
-        static const bool hip_shexp_overlap_env = [] {
+        static const int hip_shexp_overlap_env = [] {
             const char* v = std::getenv("STRATA_POLY_HIP_SHEXP_OVERLAP");
-            return !(v && v[0] == '0');
+            if (!v || !*v) return -1;
+            return v[0] == '0' ? 0 : 1;
         }();
+        // Default on HIP: overlap shared expert on side_st_ only for n > 8 (large multi-user verify batches);
+        // for n <= 8 (AR C=1..8, single-user DF2/MTP), sequential execution avoids cross-queue side_join overhead.
+        const bool want_overlap = (hip_shexp_overlap_env > 0) || (hip_shexp_overlap_env < 0 && n > 8);
         const bool can_overlap =
-            hip_shexp_overlap_env && side_st_ && ev_side_fork_ && ev_side_done_ && !hip_sh_side_pending_ &&
-            il >= 0 && il < n_layer_ && card_moe(n) && L.card != 0 && n <= rows_ &&
+            want_overlap && side_st_ && ev_side_fork_ && ev_side_done_ && !hip_sh_side_pending_ &&
+            il >= 0 && il <= n_layer_ && card_moe(n) && L.card != 0 && n <= rows_ &&
             (whole_rec_ || !opt_.graphs) && all_cached() && !bell_ && !opt_.dump &&
             !L.mixed() && !gelu_ && situ_beta_ <= 0.f && moe_sum_later(n) && fuse_sh_gate(L, il, n) &&
             (L.sh_down.type == 8u || L.sh_down.type == prefill_q8::kTypeQ8Planes) &&
@@ -19307,7 +19393,17 @@ void Qwen4::draft_step(int32_t token, int i) {
             if (moe(L, n_layer_, 1)) moe_add(1);
         }
     }
+#if defined(STRATA_USE_HIP)
+    if (std::exchange(moe_left_, false)) {
+        q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
+                                nullptr, 0, n_embd_, n_used_, hc_, 1, st_);
+        moe_left_scale_ = nullptr;
+    } else {
+        q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+    }
+#else
     q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+#endif
     // Save raw 4-stream residual for next chained draft step (i + 1)
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
