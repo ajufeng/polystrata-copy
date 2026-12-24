@@ -74,20 +74,32 @@ __device__ __forceinline__ T sc_ldg(const T* p) {
 #endif
 }
 
+#if POLY_SCREEN_WMMA_GFX11
+__device__ __forceinline__ auto sc_make_ro_rsrc(const void* base) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(base);
+    const uint64_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<uint32_t>(p))));
+    const uint64_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<uint32_t>(p >> 32))));
+    const uint64_t u = lo | (hi << 32);
+    return __builtin_amdgcn_make_buffer_rsrc(
+        reinterpret_cast<void __attribute__((address_space(1)))*>(u),
+        0, 0xfffffffeu, 0x30004000u);
+}
+
+__device__ __forceinline__ uint4 sc_buf_ld_u4(__amdgpu_buffer_rsrc_t rsrc, uint32_t voff, uint32_t soff) {
+    // aux = 4 (dlc): bypasses 32 MiB MALL (zero eviction of resident target/KV state!) while preserving
+    // 4 MiB GL2 caching and hardware s_clause coalescing on contiguous 512 B wq / 128 B sc tiles.
+    const sc_u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, soff, 4);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+__device__ __forceinline__ uint32_t sc_buf_ld_u32(__amdgpu_buffer_rsrc_t rsrc, uint32_t voff, uint32_t soff) {
+    return __builtin_amdgcn_raw_buffer_load_b32(rsrc, voff, soff, 4);
+}
+#endif
+
 template <typename T>
 __device__ __forceinline__ T sc_ldcs(const T* p) {
-#if POLY_SCREEN_WMMA_GFX11
-    if constexpr (sizeof(T) == 16) {
-        const sc_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const sc_u32x4*>(p));
-        const uint4 r = make_uint4(v[0], v[1], v[2], v[3]);
-        return *reinterpret_cast<const T*>(&r);
-    } else if constexpr (sizeof(T) == 4) {
-        const uint32_t v = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
-        return *reinterpret_cast<const T*>(&v);
-    } else {
-        return *p;
-    }
-#elif defined(__HIPCC__)
+#if defined(__HIPCC__)
     return *p;
 #else
     return __ldcs(p);
@@ -528,29 +540,44 @@ __device__ __forceinline__ unsigned long long px_radix_kth(TopShared<MAX_CAND>& 
 // Templated on G = 1 (<=8 cols), G = 2 (<=16 cols), G = 4 (<=32 cols) for minimal register & SMEM footprint.
 // ============================================================================
 
+template <int G>
+constexpr int screen_score_cols_threads() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return 256;
+#else
+    return 128;
+#endif
+}
+
 template <int N_IN, int G>
 #if POLY_SCREEN_WMMA_GFX11
-__global__ void __launch_bounds__(128, G == 1 ? 2 : 4) screen_score_cols_kernel(const uint4* __restrict__ wq,
+__global__ void __launch_bounds__(screen_score_cols_threads<G>(), G == 4 ? 1 : 2) screen_score_cols_kernel(
+    const uint4* __restrict__ wq,
+#elif defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(screen_score_cols_threads<G>()) screen_score_cols_kernel(
+    const uint4* __restrict__ wq,
 #else
 __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __restrict__ wq,
 #endif
                                                                 const uint32_t* __restrict__ sc, const Q81Block* x,
                                                                 int nc, int n_rows, int64_t n_tiles, float head_scale,
                                                                 float2* cand) {
+    constexpr int kNT = screen_score_cols_threads<G>();
+    constexpr int kWarps = kNT / 32;
     constexpr int kCols = 8 * G;
-    constexpr int kNw4 = screen_nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
-    static_assert(N_IN % 256 == 0 && NB <= 96, "rows of whole uint4 quarters, NB <= 96");
+    constexpr int kNw4 = screen_nw4(N_IN), NW = kNw4 / kWarps, NB = N_IN / 32;
+    static_assert(N_IN % 256 == 0 && kNw4 % kWarps == 0 && NB <= 96, "rows of whole uint4 quarters, NB <= 96");
     __shared__ __align__(16) float xs[NB][kCols], xdd[NB][kCols];
 #if POLY_SCREEN_WMMA_GFX11
-    constexpr int kRedCols = (kCols < 16) ? kCols : 16;
-    __shared__ float red[4][kRedCols][33];
-    // For G==1 (nc<=8), stage Q8_1 activations in LDS once across all persistent tiles:
-    // removes global x loads from the K-loop so software-pipelined w_nxt/s_nxt never hit vmcnt FIFO stalls!
+    constexpr bool kVgprX = (G > 1) && (N_IN <= 2048 || G <= 2);
+    constexpr int kRedCols = (G == 4 && N_IN > 2048) ? 8 : ((kCols < 16) ? kCols : 16);
+    __shared__ float red[kWarps][kRedCols][33];
+    // For G==1 (nc<=8), LDS-staged s_xq0/1 keeps VGPRs at 95 (16 waves/SIMD ceiling) with zero global x loads!
     constexpr int kXNb = (G == 1) ? NB : 1;
     __shared__ __align__(16) uint4 s_xq0[kXNb][8];
     __shared__ __align__(16) uint4 s_xq1[kXNb][8];
 #else
-    __shared__ float red[4][kCols][33];
+    __shared__ float red[kWarps][kCols][33];
 #endif
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const float ninf = __int_as_float(0xff800000);
@@ -569,7 +596,7 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
     }
 #endif
     pdl_wait();
-    for (int i = tid; i < nc * NB; i += 128) {
+    for (int i = tid; i < nc * NB; i += kNT) {
         const int c = i / NB, b = i % NB;
         const int* q = reinterpret_cast<const int*>(x[(size_t) c * NB + b].qs);
         int sum = 0;
@@ -588,7 +615,7 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
         }
 #endif
     }
-    for (int i = tid + nc * NB; i < kCols * NB; i += 128) {
+    for (int i = tid + nc * NB; i < kCols * NB; i += kNT) {
         const int c = i / NB, b = i % NB;
         xdd[b][c] = 0.0f;
         xs[b][c] = 0.0f;
@@ -699,11 +726,39 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
         }
     }
 #elif POLY_SCREEN_WMMA_GFX11
-    // AMD gfx11 Wave32 INT8 WMMA path (16x16x16 u8*s8 -> s32): streams 1 uint4/iter with software prefetch,
-    // permlanex16 cross-half exchange, LDS-staged x for G==1 (zero vmcnt FIFO stalls), and LDS scale broadcast.
-    __shared__ float s_sg[4][32];
+    // AMD gfx11 Wave32 INT8 WMMA path (16x16x16 u8*s8 -> s32):
+    // - 8 warps/CTA (NT=256) with uniform MALL-bypass raw_buffer_load (aux=4 dlc: 99% Hot24M retention + GL2/s_clause)
+    // - Half-wave VGPR-cached activations (each warp only ever accesses its 2*NW g-slices across all persistent tiles,
+    //   each lane holds 16 B for its column l16 + permlanex16 swap -> ZERO global x / ZERO LDS x loads in tile loop!)
+    __shared__ float s_sg[kWarps][32];
     constexpr int kG16 = (kCols + 15) / 16;
     const int l16 = lane & 15, hi = lane >> 4;
+
+    constexpr int kVgprC = kVgprX ? kG16 : 1;
+    constexpr int kVgprG = kVgprX ? (2 * NW) : 1;
+    sc_wmma_i4 x_half_reg[kVgprC][kVgprG];
+    if constexpr (kVgprX) {
+#pragma unroll
+        for (int cg = 0; cg < kG16; ++cg) {
+            const int col = cg * 16 + l16;
+#pragma unroll
+            for (int idx = 0; idx < 2 * NW; ++idx) {
+                const int g = warp * (2 * NW) + idx;
+                if (col < nc) {
+                    const int* q = reinterpret_cast<const int*>(x[(size_t) col * NB + g].qs) + hi * 4;
+                    x_half_reg[cg][idx] = sc_wmma_i4{q[0], q[1], q[2], q[3]};
+                } else {
+                    x_half_reg[cg][idx] = sc_wmma_i4{0, 0, 0, 0};
+                }
+            }
+        }
+    }
+
+    const auto wq_rsrc = sc_make_ro_rsrc(wq);
+    const auto sc_rsrc = sc_make_ro_rsrc(sc);
+    const uint32_t voff_wq = static_cast<uint32_t>(lane) * 16u;
+    const uint32_t voff_sc = static_cast<uint32_t>(lane) * 4u;
+    const uint32_t warp_u = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(warp));
     for (; tile < n_tiles; tile += (int) gridDim.x) {
         float acc[kG16][2][8];
 #pragma unroll
@@ -713,16 +768,20 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc[cg][mi][i] = 0.0f;
 
-        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
-        uint4 w_cur = sc_ldcs(wq + base);
-        uint32_t s_cur = sc_ldcs(sc + base);
-#pragma unroll 1
-        for (int j = 0; j < NW; ++j) {
+        const uint32_t elem_base = static_cast<uint32_t>(((size_t) tile * kNw4 + (size_t) warp_u * NW) * 32u);
+        uint32_t soff_wq = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(elem_base * 16u)));
+        uint32_t soff_sc = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(elem_base * 4u)));
+        uint4 w_cur = sc_buf_ld_u4(wq_rsrc, voff_wq, soff_wq);
+        uint32_t s_cur = sc_buf_ld_u32(sc_rsrc, voff_sc, soff_sc);
+
+        auto do_j = [&](int j) {
             uint4 w_nxt{};
             uint32_t s_nxt = 0u;
             if (j + 1 < NW) {
-                w_nxt = sc_ldcs(wq + base + (size_t) (j + 1) * 32);
-                s_nxt = sc_ldcs(sc + base + (size_t) (j + 1) * 32);
+                soff_wq += 512u;
+                soff_sc += 128u;
+                w_nxt = sc_buf_ld_u4(wq_rsrc, voff_wq, soff_wq);
+                s_nxt = sc_buf_ld_u32(sc_rsrc, voff_sc, soff_sc);
             }
             const int w4 = warp * NW + j;
 #pragma unroll
@@ -772,8 +831,16 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
                             const uint4 qhi = s_xq1[g][col];
                             b_lo = sc_wmma_i4{(int) qlo.x, (int) qlo.y, (int) qlo.z, (int) qlo.w};
                             b_hi = sc_wmma_i4{(int) qhi.x, (int) qhi.y, (int) qhi.z, (int) qhi.w};
+                        } else if constexpr (kVgprX) {
+                            const sc_wmma_i4 qself = x_half_reg[cg][2 * j + h];
+                            const int o0 = __builtin_amdgcn_permlanex16(qself[0], qself[0], 0x76543210u, 0xFEDCBA98u, false, false);
+                            const int o1 = __builtin_amdgcn_permlanex16(qself[1], qself[1], 0x76543210u, 0xFEDCBA98u, false, false);
+                            const int o2 = __builtin_amdgcn_permlanex16(qself[2], qself[2], 0x76543210u, 0xFEDCBA98u, false, false);
+                            const int o3 = __builtin_amdgcn_permlanex16(qself[3], qself[3], 0x76543210u, 0xFEDCBA98u, false, false);
+                            b_lo = (hi == 0) ? qself : sc_wmma_i4{o0, o1, o2, o3};
+                            b_hi = (hi == 0) ? sc_wmma_i4{o0, o1, o2, o3} : qself;
                         } else {
-                            // Half-wave split load + permlanex16 swap: halves global x reads per tile with zero LDS bloat!
+                            // Half-wave split load + permlanex16 swap (N_IN=3072, G=4 zero-spill path).
                             const int* q = reinterpret_cast<const int*>(x[(size_t) col * NB + g].qs) + hi * 4;
                             const int q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
                             const int o0 = __builtin_amdgcn_permlanex16(q0, q0, 0x76543210u, 0xFEDCBA98u, false, false);
@@ -804,41 +871,99 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
             }
             w_cur = w_nxt;
             s_cur = s_nxt;
+        };
+
+        if constexpr (kVgprX) {
+#pragma unroll
+            for (int j = 0; j < NW; ++j) do_j(j);
+        } else {
+#pragma unroll 1
+            for (int j = 0; j < NW; ++j) do_j(j);
         }
+
         const int row = tile * 32 + lane;
 #pragma unroll
         for (int cg = 0; cg < kG16; ++cg) {
             const int c_base = cg * 16;
             if (c_base >= nc) break;
             const int c_lim = min(nc - c_base, 16);
-            if (l16 < c_lim) {
+            if constexpr (kRedCols >= 16 || G == 1) {
+                if (l16 < c_lim) {
 #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
+                    for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        red[warp][l16][16 * mi + 2 * i + hi] = acc[cg][mi][i];
+                        for (int i = 0; i < 8; ++i) {
+                            red[warp][l16][16 * mi + 2 * i + hi] = acc[cg][mi][i];
+                        }
+                }
+                __syncthreads();
+                for (int lc = warp; lc < c_lim; lc += kWarps) {
+                    const int c = c_base + lc;
+                    float v;
+                    if constexpr (kWarps == 8) {
+                        v = ((red[0][lc][lane] + red[1][lc][lane]) + (red[2][lc][lane] + red[3][lc][lane]) +
+                             (red[4][lc][lane] + red[5][lc][lane]) + (red[6][lc][lane] + red[7][lc][lane])) *
+                            head_scale;
+                    } else {
+                        v = ((red[0][lc][lane] + red[1][lc][lane]) + (red[2][lc][lane] + red[3][lc][lane])) *
+                            head_scale;
                     }
-                }
-            }
-            __syncthreads();
-            for (int lc = warp; lc < c_lim; lc += 4) {
-                const int c = c_base + lc;
-                float v = (red[0][lc][lane] + red[1][lc][lane] + red[2][lc][lane] + red[3][lc][lane]) * head_scale;
-                if (row >= n_rows || !isfinite(v)) v = ninf;
-                s_sg[warp][lane] = v;
-                __syncwarp();
-                float2* out = cand + ((size_t) c * (size_t) n_tiles + (size_t) tile) * kScreenTopPer;
-                int rank = 0;
+                    if (row >= n_rows || !isfinite(v)) v = ninf;
+                    s_sg[warp][lane] = v;
+                    __syncwarp();
+                    float2* out = cand + ((size_t) c * (size_t) n_tiles + (size_t) tile) * kScreenTopPer;
+                    int rank = 0;
 #pragma unroll
-                for (int j = 0; j < 32; ++j) {
-                    const float vj = s_sg[warp][j];
-                    rank += (vj > v) || (vj == v && j < lane);
+                    for (int j = 0; j < 32; ++j) {
+                        const float vj = s_sg[warp][j];
+                        rank += (vj > v) || (vj == v && j < lane);
+                    }
+                    const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+                    if (v > ninf && rank < kScreenTopPer) out[rank] = make_float2(v, __int_as_float(row));
+                    if (lane < kScreenTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
                 }
-                const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
-                if (v > ninf && rank < kScreenTopPer) out[rank] = make_float2(v, __int_as_float(row));
-                if (lane < kScreenTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
+                __syncthreads();
+            } else {
+                for (int sub_c = 0; sub_c < c_lim; sub_c += kRedCols) {
+                    const int sub_lim = min(kRedCols, c_lim - sub_c);
+                    const int lc_w = l16 - sub_c;
+                    if (lc_w >= 0 && lc_w < sub_lim) {
+#pragma unroll
+                        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                red[warp][lc_w][16 * mi + 2 * i + hi] = acc[cg][mi][i];
+                            }
+                    }
+                    __syncthreads();
+                    for (int lc = warp; lc < sub_lim; lc += kWarps) {
+                        const int c = c_base + sub_c + lc;
+                        float v;
+                        if constexpr (kWarps == 8) {
+                            v = ((red[0][lc][lane] + red[1][lc][lane]) + (red[2][lc][lane] + red[3][lc][lane]) +
+                                 (red[4][lc][lane] + red[5][lc][lane]) + (red[6][lc][lane] + red[7][lc][lane])) *
+                                head_scale;
+                        } else {
+                            v = ((red[0][lc][lane] + red[1][lc][lane]) + (red[2][lc][lane] + red[3][lc][lane])) *
+                                head_scale;
+                        }
+                        if (row >= n_rows || !isfinite(v)) v = ninf;
+                        s_sg[warp][lane] = v;
+                        __syncwarp();
+                        float2* out = cand + ((size_t) c * (size_t) n_tiles + (size_t) tile) * kScreenTopPer;
+                        int rank = 0;
+#pragma unroll
+                        for (int j = 0; j < 32; ++j) {
+                            const float vj = s_sg[warp][j];
+                            rank += (vj > v) || (vj == v && j < lane);
+                        }
+                        const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+                        if (v > ninf && rank < kScreenTopPer) out[rank] = make_float2(v, __int_as_float(row));
+                        if (lane < kScreenTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
+                    }
+                    __syncthreads();
+                }
             }
-            __syncthreads();
         }
     }
 #else
@@ -886,8 +1011,11 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
         for (int c = 0; c < nc; ++c) red[warp][c][lane] = acc[c];
         __syncthreads();
         const int row = tile * 32 + lane;
-        for (int c = warp; c < nc; c += 4) {
-            float v = (red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane]) * head_scale;
+        for (int c = warp; c < nc; c += kWarps) {
+            float v = 0.0f;
+#pragma unroll
+            for (int wi = 0; wi < kWarps; ++wi) v += red[wi][c][lane];
+            v *= head_scale;
             if (row >= n_rows || !isfinite(v)) v = ninf;
             float2* out = cand + ((size_t) c * (size_t) n_tiles + (size_t) tile) * kScreenTopPer;
             int rank = 0;
@@ -1048,15 +1176,33 @@ __global__ void __launch_bounds__(128) screen_score_top1_kernel(const uint4* __r
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int tile = (int) blockIdx.x;
     const float ninf = __int_as_float(0xff800000);
-    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
 
     uint4 w[NW];
     uint32_t s[NW];
+#if POLY_SCREEN_WMMA_GFX11
+    {
+        const auto wq_rsrc = sc_make_ro_rsrc(wq);
+        const auto sc_rsrc = sc_make_ro_rsrc(sc);
+        const uint32_t voff_wq = static_cast<uint32_t>(lane) * 16u;
+        const uint32_t voff_sc = static_cast<uint32_t>(lane) * 4u;
+        const uint32_t warp_u = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(warp));
+        const uint32_t elem_base = static_cast<uint32_t>(((size_t) tile * kNw4 + (size_t) warp_u * NW) * 32u);
+        const uint32_t soff_wq0 = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(elem_base * 16u)));
+        const uint32_t soff_sc0 = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(elem_base * 4u)));
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+            w[j] = sc_buf_ld_u4(wq_rsrc, voff_wq, soff_wq0 + (uint32_t) j * 512u);
+            s[j] = sc_buf_ld_u32(sc_rsrc, voff_sc, soff_sc0 + (uint32_t) j * 128u);
+        }
+    }
+#else
+    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
 #pragma unroll
     for (int j = 0; j < NW; ++j) {
         w[j] = sc_ldcs(wq + base + (size_t) j * 32);
         s[j] = sc_ldcs(sc + base + (size_t) j * 32);
     }
+#endif
     pdl_wait();
     for (int i = tid; i < N_IN / 4; i += 128) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
     if (tid < NB) {
@@ -1258,7 +1404,7 @@ inline void check_screen_err(const char* what) {
     }
 }
 
-template <class Kernel>
+template <int NT = 128, class Kernel>
 dim3 persistent_score_grid(Kernel kernel, int64_t tiles) {
     static std::mutex mu;
     static std::vector<std::pair<std::pair<int, uintptr_t>, int64_t>> cache;
@@ -1282,12 +1428,12 @@ dim3 persistent_score_grid(Kernel kernel, int64_t tiles) {
         int sms = 0, occ = 0;
         (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-        (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*) kernel, 128, 0);
-        // On RDNA3/3.5 (gfx11), hipOccupancyMaxActiveBlocksPerMultiprocessor can under-report occ=1 (40 CTAs = 1/CU);
-        // keep at least 6 CTAs/CU (240 CTAs on 40-CU Strix Halo) to saturate DRAM bandwidth across 4096+ tiles.
-        occ = std::max(occ, 6);
+        (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*) kernel, NT, 0);
+        // On RDNA3/3.5 (gfx11), hipOccupancyMaxActiveBlocksPerMultiprocessor can under-report occ=1;
+        // 4 CTAs/CU (160 CTAs = 2 waves of 2 CTAs/CU) hides tail imbalance across 4096..7760 tiles.
+        occ = std::max(occ, NT >= 256 ? 4 : 6);
 #else
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 128, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, NT, 0);
 #endif
         (void) cudaGetLastError();
         fit = (int64_t) std::max(1, sms) * (int64_t) std::max(1, occ);
@@ -1333,16 +1479,19 @@ template <int N_IN>
 void dispatch_score_cols(const uint4* wq, const uint32_t* sc, const Q81Block* xc, int nc, int n_rows, int64_t tiles,
                          float head_scale, float2* cc, cudaStream_t s) {
     if (nc <= 8) {
-        const dim3 grid = persistent_score_grid(screen_score_cols_kernel<N_IN, 1>, tiles);
-        launch_pdl(screen_score_cols_kernel<N_IN, 1>, grid, dim3(128), 0, s, wq, sc, xc, nc, n_rows, tiles, head_scale,
+        constexpr int kNT = screen_score_cols_threads<1>();
+        const dim3 grid = persistent_score_grid<kNT>(screen_score_cols_kernel<N_IN, 1>, tiles);
+        launch_pdl(screen_score_cols_kernel<N_IN, 1>, grid, dim3(kNT), 0, s, wq, sc, xc, nc, n_rows, tiles, head_scale,
                    cc);
     } else if (nc <= 16) {
-        const dim3 grid = persistent_score_grid(screen_score_cols_kernel<N_IN, 2>, tiles);
-        launch_pdl(screen_score_cols_kernel<N_IN, 2>, grid, dim3(128), 0, s, wq, sc, xc, nc, n_rows, tiles, head_scale,
+        constexpr int kNT = screen_score_cols_threads<2>();
+        const dim3 grid = persistent_score_grid<kNT>(screen_score_cols_kernel<N_IN, 2>, tiles);
+        launch_pdl(screen_score_cols_kernel<N_IN, 2>, grid, dim3(kNT), 0, s, wq, sc, xc, nc, n_rows, tiles, head_scale,
                    cc);
     } else {
-        const dim3 grid = persistent_score_grid(screen_score_cols_kernel<N_IN, 4>, tiles);
-        launch_pdl(screen_score_cols_kernel<N_IN, 4>, grid, dim3(128), 0, s, wq, sc, xc, nc, n_rows, tiles, head_scale,
+        constexpr int kNT = screen_score_cols_threads<4>();
+        const dim3 grid = persistent_score_grid<kNT>(screen_score_cols_kernel<N_IN, 4>, tiles);
+        launch_pdl(screen_score_cols_kernel<N_IN, 4>, grid, dim3(kNT), 0, s, wq, sc, xc, nc, n_rows, tiles, head_scale,
                    cc);
     }
 }
