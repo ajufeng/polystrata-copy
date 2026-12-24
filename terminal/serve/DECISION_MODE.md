@@ -6,13 +6,15 @@ This optional text endpoint scores a named set of choices at the first generatio
 
 Build the patched `strata-poly` and run the matching Python server with `STRATA_DECISION_MODE=1` in its environment. The engine inherits this variable. Restart both components when changing it. Use normal server authentication. Without opt-in the extra routes are unavailable, and the engine omits the capability from INFO. The regular chat endpoint remains available in either mode.
 
+Decision Mode is **fail-closed for uncalibrated model-quants**: the active model-quant (and runtime variant `default` vs `cold_q2` when `--cold-q2-lut` is active) must have a calibrated entry in `terminal/data/decision_calibration.json`, otherwise `/v1/classifier` and `/v1/systemone` return HTTP 503 (`decision_error`). To calibrate a new model-quant, start a temporary calibration server with `STRATA_DECISION_ALLOW_UNCALIBRATED=1` and follow [docs/DECISION_CALIBRATION.md](../../docs/DECISION_CALIBRATION.md).
+
 With a local server on port 18426 and a key in `STRATA_API_KEY`, send a nonstreaming request. The alias `/v1/systemone` accepts the same body.
 
 ```bash
 curl -fsS http://127.0.0.1:18426/v1/classifier \
   -H "Authorization: Bearer $STRATA_API_KEY" -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen4-35b-a3b-ud-q4_k_xl",
+    "model": "qwen4-35b-a3b-gsq-rco-iq3_s",
     "state": {"原任务": "把会议约在周二", "新增转写": "周三吧"},
     "questions": {
       "revision": {
@@ -28,10 +30,10 @@ curl -fsS http://127.0.0.1:18426/v1/classifier \
 ## Contract and limits
 
 * Send one named `choice` with instructions, a state value and 2 to 16 unique option names. Each description is a string or null. The model field is optional on a single-model service. Use `raw_logits` (default false) for raw scores. Optional `kv_cache` controls incremental reuse as described below. This version does not support images, tools, ranking, multiple questions or streaming.
-* A stable client order matters. The server serializes state and maps options to A through P in insertion order. It verifies each label encodes to one distinct reversible token. Arbitrary option names may span many tokens. By default they are in the prompt, while only the letter tokens are scored. Set `options.descriptions_only=true` to render one quoted description per letter, keeping the keys only for response mapping. This requires nonempty descriptions.
+* A stable client order matters. The server serializes state and maps options to bracketed numbers `[1]` through `[K]` in insertion order (`num_bracket_en`), appends `"Reply with the single best option number in brackets like [1]. No explanation."`, and prefills the assistant turn with `"Best answer: ["`. For 2–9 choices, the server scores single-digit tokens `'1'..'K'` in one prefill step. For 10–16 choices, the server transparently runs an exact two-step Prefix-Tree (Trie): Step 1 scores `'1'..'9'`, and Step 2 appends `'1'` and scores `']'` (`[1]`) plus `'0'..str(K-10)` (`[10]..[K]`), combining conditional log-probabilities before normalization. Set `options.descriptions_only=true` to render `[k] "<description>"` only, keeping option keys out of the prompt.
 * The normal input template, authentication, admission, queue and cancellation flow are used. A generation budget of one reserves the first position. The `decision_ids` request key selects a raw score row from prefill, or the matching slot's saved first row after co-prefill. The engine sends a single `DS` row before DONE, without sampling, a generated token or a decode loop. Each request owns its reader state. The server rejects repeated, missing, reordered and nonfinite scores.
-* Read `answers.<name>.choice`, `probabilities`, `confidence`, `margin`, `calibrated` (false), and optionally `logits`. For each candidate i the weight is exp(logit_i − max(logits)). Divide each weight by the sum across the requested labels only. The maximum probability is confidence, the gap to the runner-up is margin, and ties use input order. These quantities describe relative preferences inside a closed set. They cannot certify correctness or authorize an irreversible operation. Supply a wait or unknown option when abstention is needed.
-* Successful replies include model, timings and usage with zero completion tokens. A malformed request or unsupported tokenizer returns 400. A missing capability or incomplete score row returns 503. Standard endpoint errors still apply. The classification path keeps full model prefill and the existing vocabulary projection. Incremental snapshot reuse is opt-in.
+* Read `answers.<name>.choice`, `probabilities`, `confidence`, `margin`, `logit_margin`, `calibrated` (`true` for calibrated model-quants), `temperature`, and optionally `logits`, plus the top-level `calibration` object (`key`, `variant`, `temperature`, `fast`, `standard`). For each candidate i the weight is exp((score_i − max(scores)) / temperature). Divide each weight by the sum across the requested labels only. The maximum probability is confidence, the gap to the runner-up is margin, `logit_margin` is the unscaled top-2 score gap, and ties use input order. These quantities describe relative preferences inside a closed set. They cannot certify correctness or authorize an irreversible operation. Supply a wait or unknown option when abstention is needed.
+* Successful replies include model, timings and usage with zero completion tokens. A malformed request or unsupported tokenizer returns 400. A missing capability, uncalibrated model-quant, or incomplete score row returns 503. Standard endpoint errors still apply. The classification path keeps full model prefill and the existing vocabulary projection. Incremental snapshot reuse is opt-in.
 
 ## Verification
 
@@ -138,20 +140,16 @@ between two unique literal titles it scores just the new click. A partial
 click reference that only prefixes a title is withheld. These rules are
 narrow Mandarin heuristics. Use the untouched ASR text in the full planner.
 
-The default client scores once. For two orders, construct
-`AXPlanner(url, model, key, balanced=True)` and call `prepare` on the same
-client. It prepares both prefixes and checks the current version between
-scores. It reverses only the controls and combines probabilities by snapshot
-key using their normalized geometric mean before applying the confidence
-gate. It skips a redundant second read for one control or an incomplete
-reference. Both calls share a timeout budget. A missed deadline, bad response
-or unresolved duplicate yields no target.
+The client provides two calibrated presets (see [docs/DECISION_CALIBRATION.md](../../docs/DECISION_CALIBRATION.md)):
+
+* **`mode="fast"`** (`balanced=False`): prepares one forward prefix (1 cache slot) and scores once (`1.00×`) using server-calibrated temperature scaling.
+* **`mode="standard"`** (default; `balanced=True`): prepares both forward and reverse prefixes (2 cache slots), scores the forward order first, and only triggers the reverse order when `logit_margin < adaptive_margin` (automatically synced from the server's `calibration.standard` block). It reverses only the controls, combines probabilities by snapshot key using their normalized geometric mean before applying the confidence gate, and skips a redundant second read for high-margin queries, single-control screens, or incomplete references. Both calls share the 450 ms timeout budget. A missed deadline, bad response or unresolved duplicate yields no target.
 
 Run the example from the repository root with Python 3.10+, requests, and a local
 server with Decision Mode and shared-prefix caching enabled. Set `AX_URL` to the
-server's loopback /v1 URL, `AX_MODEL` to its model ID, and supply `STRATA_API_KEY`
-through the environment. The defaults for this example are port 18427 and
-`qwen4-35b-a3b-ud-q4_k_xl`.
+server's loopback /v1 URL, `AX_MODEL` to its calibrated model ID, `AX_MODE` to `standard`
+or `fast`, and supply `STRATA_API_KEY` through the environment. The defaults for this
+example are port 18427, `qwen4-35b-a3b-gsq-rco-iq3_s`, and `standard`.
 
 ```bash
 python3 terminal/tools/example_ax_planner.py
@@ -176,7 +174,9 @@ PYTHONPATH=terminal:/path/to/MiniSkydive/src python3 terminal/tools/benchmark_ax
 ```
 
 Repeat with `--arms plain`, `--arms label` and `--arms line` after each restart.
-Add `--balanced` to the plain or decision arm to measure both orders.
+Add `--mode standard` (or `--balanced`) / `--mode fast` to the plain or decision arm.
+To calibrate a new model-quant and reproduce the Dev LOPO + Blind Holdout numbers, use
+`terminal/tools/calibrate_decision.py` as documented in [docs/DECISION_CALIBRATION.md](../../docs/DECISION_CALIBRATION.md).
 Each score row records both sets of logits if a second read was needed.
 The line arm sends coordinates and uses MiniSkydive's streaming LineActionParser.
 The other arms share a choice prompt. Label streams one letter. Plain reads the

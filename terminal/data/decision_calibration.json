@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "prompt_format": "num_bracket_en",
+  "default_threshold": 0.85,
+  "entries": {
+    "qwen4-35b-a3b-gsq-rco-iq3_s": {
+      "model_family": "qwen4-35b-a3b",
+      "quantization": "GSQ-RCO-IQ3_S",
+      "match": {
+        "model_ids": [
+          "qwen4-35b-a3b-gsq-rco-iq3_s"
+        ],
+        "gguf_globs": [
+          "Qwen4-35B-A3B-GSQ-RCO-IQ3_S*.gguf"
+        ],
+        "gguf_sha256": [
+          "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"
+        ]
+      },
+      "variants": {
+        "default": {
+          "runtime_flags": {
+            "cold_q2_lut": false
+          },
+          "temperature": 1.1313,
+          "fast": {
+            "balanced": false,
+            "adaptive_margin": 0.0,
+            "threshold": 0.85
+          },
+          "standard": {
+            "balanced": true,
+            "adaptive_margin": 3.5,
+            "threshold": 0.85
+          },
+          "provenance": {
+            "date": "2026-12-24",
+            "hardware": "WIN-234 (RTX 5060 Laptop 8 GB, Ryzen 7 H 260, CUDA 13.0)",
+            "engine_commit": "0cbf01a6",
+            "dev_tasks": 50,
+            "holdout_tasks": 48,
+            "fast_holdout_at450": "45/48",
+            "fast_holdout_wrong": "1/23",
+            "fast_holdout_p95_ms": 242.0,
+            "standard_holdout_at450": "47/48",
+            "standard_holdout_wrong": "0/23",
+            "standard_holdout_nll": 0.5827,
+            "standard_holdout_ece": 0.1447,
+            "standard_holdout_p95_ms": 457.2
+          }
+        },
+        "cold_q2": {
+          "runtime_flags": {
+            "cold_q2_lut": true
+          },
+          "temperature": 1.1129,
+          "fast": {
+            "balanced": false,
+            "adaptive_margin": 0.0,
+            "threshold": 0.85
+          },
+          "standard": {
+            "balanced": true,
+            "adaptive_margin": 4.5,
+            "threshold": 0.85
+          },
+          "provenance": {
+            "date": "2026-12-24",
+            "hardware": "WIN-234 (RTX 5060 Laptop 8 GB, Ryzen 7 H 260, CUDA 13.0, --cold-q2-lut --basinkv-kv-quant wht_int4)",
+            "engine_commit": "0cbf01a6",
+            "dev_tasks": 50,
+            "holdout_tasks": 48,
+            "fast_holdout_at450": "45/48",
+            "fast_holdout_wrong": "1/23",
+            "fast_holdout_p95_ms": 181.2,
+            "standard_holdout_at450": "47/48",
+            "standard_holdout_wrong": "0/23",
+            "standard_holdout_nll": 0.6139,
+            "standard_holdout_ece": 0.1558,
+            "standard_holdout_p95_ms": 357.9
+          }
+        }
+      }
+    }
+  }
+}

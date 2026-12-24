@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import re
 import time
 from pathlib import Path
 from string import ascii_uppercase
@@ -15,6 +16,7 @@ from ax_planner import (
     AXPlanner,
     Screen,
     Target,
+    _logit_margin,
     combine_orders,
     incomplete_target,
     resolve,
@@ -89,8 +91,11 @@ def stream(client, body, screen, arm, clock):
         if commands:
             cmd, ready = commands[0], ms(clock)
     pred = "invalid"
-    if arm == "label" and text.strip() in choice.labels:
-        pred = choice.names[choice.labels.index(text.strip())]
+    if arm == "label":
+        m = re.search(r"\b(\d+)\b", text.strip())
+        code = m.group(1) if m else text.strip()
+        if code in choice.labels:
+            pred = choice.names[choice.labels.index(code)]
     if cmd:
         if cmd.verb == "wait":
             pred = "wait"
@@ -116,17 +121,19 @@ def classify(client, body, screen, clock):
     d = client.post(body, 15)
     goal = body["state"]["goal"]
     mirror = None
-    if client.balanced and len(screen.targets) > 1 and not incomplete_target(screen, goal):
+    margin_limit = client.effective_adaptive_margin()
+    if client.balanced and len(screen.targets) > 1 and not incomplete_target(screen, goal) and _logit_margin(d) < margin_limit:
         other = screen.request(client.model, goal, raw=True, reverse=True)
         if "kv_cache" not in body["options"]:
             del other["options"]["kv_cache"]
         mirror = client.post(other, 15)
-    pick = resolve(screen, screen.version, client.model, d, goal=goal, mirror=mirror)
+    pick = resolve(screen, screen.version, client.model, d, client.effective_threshold(None), goal=goal, mirror=mirror)
     ready = ms(clock)
     answer = d["answers"]["next"]
     raw, probs = answer["logits"], answer["probabilities"]
+    temp = float(answer.get("temperature", 1.0))
     assert set(raw) == set(probs) == set(screen.options())
-    weights = {k: math.exp(v - max(raw.values())) for k, v in raw.items()}
+    weights = {k: math.exp((v - max(raw.values())) / temp) for k, v in raw.items()}
     assert all(abs(probs[k] - w / sum(weights.values())) < 1e-6 for k, w in weights.items())
     assert d["usage"]["completion_tokens"] == 0 and d["model"] == client.model
     assert max(raw, key=raw.get) == answer["choice"]
@@ -143,6 +150,10 @@ def classify(client, body, screen, clock):
         "gated": gated,
         "score": max(probs.values()),
         "calls": 1 + int(mirror is not None),
+        "mode": client.mode,
+        "calibrated": answer.get("calibrated", False),
+        "temperature": temp,
+        "logit_margin": _logit_margin(d),
         "first_logits": answer["logits"],
         "reverse_logits": mirror["answers"]["next"]["logits"] if mirror else None,
         "logits": raw,
@@ -159,7 +170,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("out", type=Path)
     p.add_argument("--pilot", action="store_true")
-    p.add_argument("--balanced", action="store_true", help="score AX choices in both orders")
+    p.add_argument("--mode", choices=("fast", "standard"), default=None, help="AX preset: fast (1.0x) or standard (AB+T)")
+    p.add_argument("--balanced", action="store_true", help="alias for --mode standard")
     p.add_argument(
         "--arms",
         nargs="+",
@@ -167,10 +179,11 @@ def main():
         default=["line", "label", "plain", "decision"],
     )
     p.add_argument("--base-url", default="http://127.0.0.1:18427/v1")
-    p.add_argument("--model", default="qwen4-35b-a3b-ud-q4_k_xl")
+    p.add_argument("--model", default="qwen4-35b-a3b-gsq-rco-iq3_s")
     args = p.parse_args()
+    mode = args.mode or ("standard" if args.balanced else "fast")
     args.out.mkdir(parents=True, exist_ok=True)
-    client = AXPlanner(args.base_url, args.model, os.getenv("STRATA_API_KEY"), balanced=args.balanced)
+    client = AXPlanner(args.base_url, args.model, os.getenv("STRATA_API_KEY"), mode=mode)
     with (args.out / "trials.jsonl").open("x", encoding="utf-8") as f:
 
         def record(r):

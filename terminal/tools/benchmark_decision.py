@@ -5,6 +5,7 @@ import itertools
 import json
 import math
 import random
+import re
 import time
 from pathlib import Path
 
@@ -24,8 +25,8 @@ def payload(row, model, arm):
     if arm == "A":
         msg = chat["messages"][0]
         msg["content"] = msg["content"].rsplit("\n", 1)[0] + (
-            '\nReply with a JSON object only, {"choice":"<letter>"}. Replace <letter> with exactly '
-            'one capital letter from the options. No explanation.')
+            '\nReply with a JSON object only, {"choice":"<number>"}. Replace <number> with the '
+            'single best option number from the options. No explanation.')
         chat["max_tokens"] = 24
     digest = hashlib.sha256(json.dumps(chat["messages"], ensure_ascii=False).encode()).hexdigest()
     if arm == "C":
@@ -59,9 +60,12 @@ def request(session, args, row, arm):
                 parsed = json.loads(code)
                 if not isinstance(parsed, dict) or set(parsed) != {"choice"}:
                     raise ValueError("wrong object")
-                code = parsed["choice"]
-            if not isinstance(code, str) or len(code) != 1 or code not in choice.labels:
-                raise ValueError("invalid letter")
+                code = str(parsed["choice"]).strip().strip("[]")
+            else:
+                m = re.search(r"\b(\d+)\b", code)
+                code = m.group(1) if m else code
+            if not isinstance(code, str) or code not in choice.labels:
+                raise ValueError("invalid choice label")
             pred = choice.names[choice.labels.index(code)]
         out["pred"] = pred
     except (ValueError, KeyError, TypeError, IndexError, requests.RequestException) as err:
@@ -71,10 +75,11 @@ def request(session, args, row, arm):
     # Integrity checks are outside the timed path. Abort rather than score a broken C run.
     if arm == "C" and out["pred"] is not None:
         scores, probs = answer["logits"], answer["probabilities"]
+        temp = float(answer.get("temperature", 1.0))
         assert out["usage"]["completion_tokens"] == 0
         assert set(scores) == set(probs) == set(choice.names)
         assert pred == max(choice.names, key=scores.get)
-        weights = {k: math.exp(v - scores[pred]) for k, v in scores.items()}
+        weights = {k: math.exp((v - scores[pred]) / temp) for k, v in scores.items()}
         assert all(abs(probs[k] - v / sum(weights.values())) < 1e-8 for k, v in weights.items())
     return out
 

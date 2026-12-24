@@ -898,6 +898,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import decision as decision_api
+from serve import decision_calibration as decision_cal
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import (  # noqa: E402
@@ -12327,6 +12328,25 @@ class Service:
     def model_names(self) -> list[str]:
         return [self.model, *self.aliases]
 
+    def decision_calibration(self):
+        """Resolve the active model-quant's Decision Mode calibration, failing closed if absent."""
+        engine_args = getattr(self.engine, "args", ())
+        try:
+            profile = decision_cal.resolve_calibration(self.model, engine_args)
+        except ValueError as err:
+            raise decision_api.DecisionError(f"invalid decision calibration registry: {err}") from err
+        if profile is not None:
+            return profile
+        if decision_cal.allow_uncalibrated():
+            return decision_cal.uncalibrated_profile(engine_args)
+        gguf = decision_cal.extract_model_filename(engine_args)
+        ident = f"{self.model} ({gguf})" if gguf else str(self.model)
+        variant = decision_cal.runtime_variant(engine_args)
+        raise decision_api.DecisionError(
+            f"model-quant {ident} [variant={variant}] is not calibrated for Decision Mode; "
+            f"run terminal/tools/calibrate_decision.py (see docs/DECISION_CALIBRATION.md)"
+        )
+
     def model_for(self, req) -> str:
         """The name to answer with: the request's own when it is the model's name or an alias (#297), else the model's.
         Other names are still served, as before."""
@@ -20067,6 +20087,7 @@ def make_handler(svc: Service):
                 if decision is not None:
                     if (getattr(svc.engine, "info", None) or {}).get("decision") != 1 or max_new != 1:
                         raise decision_api.DecisionError("a decision-enabled strata-poly engine is required")
+                    decision.configure_calibration(svc.decision_calibration())
                     decision.bind(svc.tok)
                     if decision.stable and svc.engine.info.get("decision_stable") != 1:
                         raise decision_api.DecisionError("stable_field requires stable decision support")
@@ -20075,6 +20096,8 @@ def make_handler(svc: Service):
                             raise decision_api.DecisionError(
                                 "decision KV requires an updated engine, --shared-prefix-mib and >=3 checkpoints")
                         ids = decision.checkpoints(svc.tok, ids)
+                    else:
+                        ids = decision.append_prefix(svc.tok, ids)
                 pin_resolved = req.pop("_strata_pin_resolved", None)
                 if pin_resolved is not None:
                     self._end_tokenizing(cancel)
@@ -20128,6 +20151,13 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 result = openai_collect(chunks)
                 decision = getattr(cancel, "_strata_decision", None)
+                if decision is not None and decision.needs_second_step():
+                    ids2 = decision.begin_second_step(ids)
+                    chunks2 = openai_chunks(svc, req, ids2, thinking, active_tools, max_new, cancel, run=None,
+                                            force=force, suppress_tools=no_tools)
+                    chunks2 = self._capture(chunks2, "openai")
+                    result2 = openai_collect(chunks2)
+                    return self._json(200, decision.response(result, result2))
                 return self._json(200, decision.response(result) if decision is not None else result)
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own

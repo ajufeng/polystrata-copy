@@ -1,5 +1,6 @@
 """Run with PYTHONPATH=terminal:terminal/tools and requests installed."""
 
+import math
 import unittest
 from unittest.mock import Mock
 
@@ -16,14 +17,20 @@ from ax_planner import (
 from serve.decision import Choice
 
 
-def reply(options, choice="t1", score=0.96):
+def reply(options, choice="t1", score=0.96, *, logit_margin=None, calibration=None):
     probabilities = {k: (1 - score) / (len(options) - 1) for k in options}
     probabilities[choice] = score
-    return {
+    ans = {"choice": choice, "confidence": score, "probabilities": probabilities}
+    if logit_margin is not None:
+        ans["logit_margin"] = logit_margin
+    out = {
         "model": "local",
         "usage": {"completion_tokens": 0},
-        "answers": {"next": {"choice": choice, "confidence": score, "probabilities": probabilities}},
+        "answers": {"next": ans},
     }
+    if calibration is not None:
+        out["calibration"] = calibration
+    return out
 
 
 class TestAX(unittest.TestCase):
@@ -34,7 +41,7 @@ class TestAX(unittest.TestCase):
         )
         self.screen = Screen("app/42/3", "test", self.targets)
         self.http = Mock()
-        self.client = AXPlanner("http://127.0.0.1:18427/v1", "local", None, self.http)
+        self.client = AXPlanner("http://127.0.0.1:18427/v1", "local", None, self.http, mode="fast")
         self.response = self.http.post.return_value
         self.response.status_code = 200
         self.data = reply(self.screen.options())
@@ -47,12 +54,14 @@ class TestAX(unittest.TestCase):
     def test_wire_contract_and_remapping(self):
         data = self.screen.request("local", "find", raw=True)
         query = Choice(data)
-        self.assertEqual(list(query.labels), list("ABCD"))
+        self.assertEqual(query.labels, ("1", "2", "3", "4"))
         self.assertEqual(query.field, "goal")
         self.assertEqual(data["state"], {"app": "test", "goal": "find"})
         self.assertEqual(query.names, ("wait", "plan", "t0", "t1"))
         self.assertTrue(query.stable and query.cache and query.descriptions_only)
-        self.assertNotIn("t0", query.chat("local")["messages"][0]["content"])
+        prompt = query.chat("local")["messages"][0]["content"]
+        self.assertNotIn("t0", prompt)
+        self.assertIn("[1] ", prompt)
         self.assertIn("Find", self.screen.options()["t1"])
         self.assertNotIn("ax-19", str(data))
         self.assertEqual(self.pick().uid, "ax-19")
@@ -61,14 +70,30 @@ class TestAX(unittest.TestCase):
         self.assertFalse(self.http.trust_env)
         self.assertTrue(self.http.post.call_args.args[0].endswith("/v1/classifier"))
 
-    def test_prefill(self):
-        self.response.json.return_value = {"model": "local", "prepared": True}
+    def test_prefill_fast_and_standard(self):
+        cal_block = {
+            "calibrated": True,
+            "key": "local",
+            "variant": "cold_q2",
+            "temperature": 1.1129,
+            "fast": {"balanced": False, "adaptive_margin": 0.0, "threshold": 0.85},
+            "standard": {"balanced": True, "adaptive_margin": 4.5, "threshold": 0.85},
+        }
+        self.response.json.return_value = {"model": "local", "prepared": True, "calibration": cal_block}
         self.assertTrue(self.client.prepare(self.screen))
+        self.assertEqual(self.http.post.call_count, 1)
         before = self.http.post.call_args.kwargs["json"]
         after = self.screen.request("local", "find")
         self.assertTrue(Choice(before).prepare)
         self.assertEqual(before["questions"], after["questions"])
         self.assertEqual(before["state"], dict(after["state"], goal=""))
+
+        std = AXPlanner("http://127.0.0.1:18427/v1", "local", None, self.http)
+        self.assertEqual(std.mode, "standard")
+        self.http.post.reset_mock()
+        self.assertTrue(std.prepare(self.screen))
+        self.assertEqual(self.http.post.call_count, 2)
+        self.assertEqual(std.effective_adaptive_margin(), 4.5)
 
     def test_version_changes_before_or_during_score(self):
         self.version = "another"
@@ -107,6 +132,7 @@ class TestAX(unittest.TestCase):
         targets = tuple(Target(str(i), "button", "ok", i, i) for i in range(15))
         q = Choice(Screen("x", "app", targets[:14]).request("local", "go"))
         self.assertEqual(len(q.names), 16)
+        self.assertTrue(q.trie)
         for bad in [(), targets, (targets[0], targets[0]), (Target("a", "b", "c", -1, 1),)]:
             with self.assertRaises(ValueError):
                 Screen("x", "app", bad)
@@ -159,27 +185,47 @@ class TestAX(unittest.TestCase):
         for goal in ("点Find", "点一下Chat", "请把F改为C"):
             self.assertFalse(incomplete_target(self.screen, goal))
 
-    def test_balanced_combines_by_id_and_observes_deadline(self):
-        self.client.balanced = True
-        self.response.json.side_effect = [self.data, reply(self.screen.options(reverse=True), "t1", 0.99)]
-        self.assertEqual(self.pick().uid, "ax-19")
+    def test_standard_adaptive_skips_high_margin_and_triggers_low_margin(self):
+        std = AXPlanner("http://127.0.0.1:18427/v1", "local", None, self.http, mode="standard", adaptive_margin=4.0)
+        # High logit_margin >= 4.0: stays 1.0x (no redundant reverse call)
+        self.response.json.return_value = reply(self.screen.options(), "t1", 0.99, logit_margin=6.2)
+        self.assertEqual(std.select(self.screen, "find", lambda: self.version).uid, "ax-19")
+        self.assertEqual(self.http.post.call_count, 1)
+
+        # Low logit_margin < 4.0: triggers reverse pass and combines orders
+        self.http.post.reset_mock()
+        self.response.json.side_effect = [
+            reply(self.screen.options(), "t1", 0.80, logit_margin=1.5),
+            reply(self.screen.options(reverse=True), "t1", 0.99, logit_margin=5.5),
+        ]
+        self.assertEqual(std.select(self.screen, "find", lambda: self.version).uid, "ax-19")
+        self.assertEqual(self.http.post.call_count, 2)
         a, b = self.http.post.call_args_list
         self.assertEqual(Choice(a.kwargs["json"]).names, ("wait", "plan", "t0", "t1"))
         self.assertEqual(Choice(b.kwargs["json"]).names, ("wait", "plan", "t1", "t0"))
         self.assertLessEqual(b.kwargs["timeout"], a.kwargs["timeout"])
         self.assertEqual(combine_orders({"x": 0.9, "y": 0.1}, {"y": 0.9, "x": 0.1}), {"x": 0.5, "y": 0.5})
-        self.response.json.side_effect = [self.data, None]
-        self.assertEqual(self.pick().kind, "plan")
-        self.response.json.side_effect = [self.data, reply(self.screen.options(reverse=True), "t0")]
-        self.assertEqual(self.pick().kind, "plan")
+
+        self.response.json.side_effect = [reply(self.screen.options(), "t1", 0.80, logit_margin=1.5), None]
+        self.assertEqual(std.select(self.screen, "find", lambda: self.version).kind, "plan")
+        self.response.json.side_effect = [
+            reply(self.screen.options(), "t1", 0.80, logit_margin=1.5),
+            reply(self.screen.options(reverse=True), "t0", 0.95, logit_margin=3.0),
+        ]
+        self.assertEqual(std.select(self.screen, "find", lambda: self.version).kind, "plan")
 
     def test_balanced_stale_between_orders(self):
         self.client.balanced = True
+        self.response.json.return_value = reply(self.screen.options(), "t1", 0.80, logit_margin=1.5)
         version = Mock(side_effect=[self.version, "changed"])
         self.assertEqual(self.client.select(self.screen, "find", version).kind, "stale")
         self.http.post.assert_called_once()
 
-    def test_loopback_only(self):
+    def test_mode_validation_and_loopback_only(self):
+        with self.assertRaises(ValueError):
+            AXPlanner("http://127.0.0.1:18427/v1", "local", None, self.http, mode="invalid")
+        with self.assertRaises(ValueError):
+            AXPlanner("http://127.0.0.1:18427/v1", "local", None, self.http, mode="fast", balanced=True)
         for url in ("http://192.0.2.1", "http://name@localhost", "http://localhost/?a=1"):
             with self.assertRaises(ValueError):
                 AXPlanner(url, "local", None)

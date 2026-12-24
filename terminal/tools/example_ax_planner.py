@@ -9,8 +9,9 @@ from pathlib import Path
 
 from ax_planner import AXPlanner, Screen, Target
 
-model = os.getenv("AX_MODEL", "qwen4-35b-a3b-ud-q4_k_xl")
-client = AXPlanner(os.getenv("AX_URL", "http://127.0.0.1:18427/v1"), model, os.getenv("STRATA_API_KEY"))
+model = os.getenv("AX_MODEL", "qwen4-35b-a3b-gsq-rco-iq3_s")
+mode = os.getenv("AX_MODE", "standard")
+client = AXPlanner(os.getenv("AX_URL", "http://127.0.0.1:18427/v1"), model, os.getenv("STRATA_API_KEY"), mode=mode)
 screen = Screen(
     "music-0",
     "音乐",
@@ -20,7 +21,7 @@ screen = Screen(
         Target("track-next", "按钮", "下一首", 370, 300),
     ),
 )
-out = {"model": model, "prepared": client.prepare(screen), "results": []}
+out = {"model": model, "mode": mode, "prepared": client.prepare(screen), "calibration": client.calibration, "results": []}
 for i, goal in enumerate(["点下一首", "等一下", "分享这首歌给同事", "上一首，不对，点播放"]):
     screen = replace(screen, version=f"music-{i + 1}")
     started = time.perf_counter()

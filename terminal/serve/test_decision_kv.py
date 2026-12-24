@@ -29,17 +29,19 @@ class Checkpoints(unittest.TestCase):
             choice.bind(Bytes())
             prefix = b' ' * 30
             prompt = list(prefix + encode_json(choice.state).encode() + b"suffix")
-            self.assertIs(choice.checkpoints(Bytes(), prompt), prompt)
-            self.assertTrue(bytes(prompt[:choice.base]).endswith('"转写'.encode()))
-            self.assertTrue(bytes(prompt[:choice.tip]).endswith(encode_json(text).encode()[:-1]))
+            full = choice.checkpoints(Bytes(), prompt)
+            self.assertTrue(bytes(full).endswith(b"Best answer: ["))
+            self.assertTrue(bytes(full[:choice.base]).endswith('"转写'.encode()))
+            self.assertTrue(bytes(full[:choice.tip]).endswith(encode_json(text).encode()[:-1]))
             self.assertIn("decision_kv=1", choice.wire())
 
     def test_merged_token_cannot_be_partially_reused(self):
         choice = Choice(make())
         choice.state = {"转写": "a"}
         prompt = list(b" " * 32 + encode_json(choice.state).encode()[:-2]) + [256]
-        choice.checkpoints(Bytes(), prompt)
-        self.assertEqual(choice.tip, len(prompt)-1)
+        full = choice.checkpoints(Bytes(), prompt)
+        self.assertEqual(choice.tip, len(prompt) - 1)
+        self.assertGreater(len(full), len(prompt))
         with self.assertRaises(ValueError):
             choice.checkpoints(Bytes(), prompt[:-2])
 
@@ -67,10 +69,10 @@ class Checkpoints(unittest.TestCase):
         criteria["id_y"] = "title2"
         prompt = Choice(req).chat("local")["messages"][0]["content"]
         self.assertNotIn("id_x", prompt)
-        self.assertIn('A. "title\\nB. evil"\nB. "title2"', prompt)
+        self.assertIn('[1] "title\\nB. evil"\n[2] "title2"', prompt)
 
     def test_prepare_ack(self):
-        for ack in ("DS uncached", "DS 65:1 66:2", "DS prepared"):
+        for ack in ("DS uncached", "DS 49:1 50:2", "DS prepared"):
             choice = Choice(make(prepare=True))
             prompt = list(b' ' * 32 + encode_json(choice.state).encode())
             short = choice.checkpoints(Bytes(), prompt)
