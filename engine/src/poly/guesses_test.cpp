@@ -377,6 +377,44 @@ int main() {
         const int k_forced = g_cut.choose_block(probs, 7, 1.5, 0.99f);
         check(k_forced == 7, "dcut_force_max overrides conf_cut and returns n", k_forced);
     }
+
+    // soft_reset_for_request(), add_fused_wait_ms(), prefetched choose_block(), and end() no-double-subtract guard.
+    {
+        Guesses g;
+        DraftPolicy pol{8};
+        const float probs[4] = {0.92f, 0.85f, 0.78f, 0.70f};
+        for (int r = 0; r < 10; ++r) {
+            (void) g.begin(true, pol, true);
+            (void) g.choose_block(probs, 4, 2.0);
+            g.observe_block(4, 3);
+            g.end(5, 4, 14.0, false);
+        }
+        // Async fused wait updates prefetched wait without perturbing standalone ask_ms_.
+        const double ask_before = g.ask_ms();
+        (void) g.begin(true, pol, true);
+        g.add_fused_wait_ms(0.6);
+        check(std::fabs(g.ask_ms() - ask_before) < 1e-9,
+              "add_fused_wait_ms does not perturb standalone ask_ms", g.ask_ms() - ask_before);
+        const int k_pref = g.choose_block(probs, 4, 0.0, 0.0f, /*prefetched=*/true);
+        check(k_pref >= 0 && k_pref <= 4, "choose_block(prefetched=true) returns valid depth", k_pref);
+        // Verify recorded=true rolls back prefetched wait cleanly without crashing or NaN.
+        const double ms_rec = g.end(1 + k_pref, 1, 200.0, /*recorded=*/true);
+        check(ms_rec == 0.0, "recorded round returns 0.0 after add_fused_wait_ms", ms_rec);
+        // Normal round with both explicit round_ask_ms_ > 0 and fused=true must not double-subtract ask_ms_.
+        (void) g.begin(true, pol, true);
+        g.add_fused_wait_ms(0.5);
+        (void) g.choose_block(probs, 4, 0.0, 0.0f, /*prefetched=*/true);
+        g.end(5, 4, 14.0, false, /*fused=*/true);
+        const double est5_before = g.estimate_window_ms(5);
+        // soft_reset_for_request preserves fresh verify/ask timings and positive gate across sequential requests.
+        g.soft_reset_for_request();
+        check(g.has_ask_ms() && std::fabs(g.ask_ms() - ask_before) < 1e-6,
+              "soft_reset_for_request preserves fresh ask_ms", g.ask_ms());
+        check(std::fabs(g.estimate_window_ms(5) - est5_before) < 1e-6,
+              "soft_reset_for_request preserves learned window latency", g.estimate_window_ms(5) - est5_before);
+        check(g.gate.pays && g.gate.rounds == 0,
+              "soft_reset_for_request keeps warmed positive gate and resets gate.rounds", g.gate.rounds);
+    }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;
 }

@@ -5869,7 +5869,8 @@ int serve(Session& ss) {
                         const int lw = (n_post <= 16 && batch_df2_adapt.last_w[(size_t) n_post] > 0)
                                            ? batch_df2_adapt.last_w[(size_t) n_post]
                                            : 2;
-                        const int adapt_nd = std::clamp(lw + 1, 2, max_neural_draft_for(next_p));
+                        const int max_nd_next = max_neural_draft_for(next_p);
+                        const int adapt_nd = std::clamp(lw + 1, std::min(2, max_nd_next), max_nd_next);
                         next_w = kDf2BucketsExplicit
                                      ? strata::poly::poly_df2_bucket_extra(kDf2BucketCfg, next_p, block_cap, block_cap,
                                                                            block_cap, max_rows)
