@@ -12328,9 +12328,18 @@ class Service:
     def model_names(self) -> list[str]:
         return [self.model, *self.aliases]
 
+    def _decision_engine_args(self) -> tuple[str, ...]:
+        spawn = getattr(self.engine, "spawn", None)
+        if isinstance(spawn, tuple) and len(spawn) >= 2 and isinstance(spawn[1], (list, tuple)):
+            return tuple(str(a) for a in spawn[1])
+        args = getattr(self.engine, "args", None)
+        if isinstance(args, (list, tuple)):
+            return tuple(str(a) for a in args)
+        return ()
+
     def decision_calibration(self):
         """Resolve the active model-quant's Decision Mode calibration, failing closed if absent."""
-        engine_args = getattr(self.engine, "args", ())
+        engine_args = self._decision_engine_args()
         try:
             profile = decision_cal.resolve_calibration(self.model, engine_args)
         except ValueError as err:

@@ -144,7 +144,7 @@ _FAKE = tp.FAKE_BATCH.replace("INFO engine=", "INFO decision=1 engine=").replace
 
 
 class HTTPTests(tp.FakeEngineCase):
-    def enable(self, slots, fake=_FAKE, *, allow_uncalibrated=True):
+    def enable(self, slots, fake=_FAKE, *, allow_uncalibrated=True, more=()):
         env = {"STRATA_DECISION_MODE": "1"}
         if allow_uncalibrated:
             env["STRATA_DECISION_ALLOW_UNCALIBRATED"] = "1"
@@ -154,7 +154,7 @@ class HTTPTests(tp.FakeEngineCase):
         flag.start()
         self.addCleanup(flag.stop)
         with mock.patch.object(tp, "FAKE_BATCH", fake):
-            self.start(slots)
+            self.start(slots, more=more)
 
     def call(self, n=2, route="classifier"):
         req = urllib.request.Request(self.base + "/v1/" + route, data=json.dumps(sample(n)).encode(),
@@ -182,15 +182,34 @@ class HTTPTests(tp.FakeEngineCase):
         self.assertIn("not calibrated", body["error"]["message"])
 
     def test_calibrated_model_succeeds_without_override(self):
-        self.enable(1, allow_uncalibrated=False)
+        self.enable(
+            1,
+            allow_uncalibrated=False,
+            more=("--model", "/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", "--cold-q2-lut"),
+        )
         self.svc.model = "qwen4-35b-a3b-gsq-rco-iq3_s"
         data = self.call(2)
         ans = data["answers"]["intent"]
         self.assertTrue(ans["calibrated"])
-        self.assertAlmostEqual(ans["temperature"], 1.1313)
+        self.assertAlmostEqual(ans["temperature"], 1.1129)
         self.assertEqual(data["calibration"]["key"], "qwen4-35b-a3b-gsq-rco-iq3_s")
-        self.assertEqual(data["calibration"]["variant"], "default")
-        self.assertEqual(data["calibration"]["standard"]["adaptive_margin"], 3.5)
+        self.assertEqual(data["calibration"]["variant"], "cold_q2")
+        self.assertEqual(data["calibration"]["standard"]["adaptive_margin"], 4.5)
+
+    def test_aliased_uncalibrated_gguf_fails_closed(self):
+        self.enable(
+            1,
+            allow_uncalibrated=False,
+            more=("--model", "/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"),
+        )
+        # Even if the server alias matches a calibrated model_id, the actual GGUF quant is uncalibrated.
+        self.svc.model = "qwen4-35b-a3b-gsq-rco-iq3_s"
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.call(2)
+        self.assertEqual(e.exception.code, 503)
+        body = json.loads(e.exception.read().decode())
+        self.assertIn("IQ3_XXS", body["error"]["message"])
+        self.assertIn("not calibrated", body["error"]["message"])
 
     def test_missing_engine(self):
         self.enable(2, tp.FAKE_BATCH)
