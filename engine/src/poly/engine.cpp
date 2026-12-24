@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "decision.hpp"
 #include "batch_df2_buckets.hpp"
 #include "bell_limits.hpp"
 #include "bell_obs.hpp"
@@ -27390,7 +27391,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         std::stable_sort(spare_.begin(), spare_.end(),
                          [&](int32_t a, int32_t b) { return count_[(size_t) a] < count_[(size_t) b]; });
         n_spare = (int) spare_.size();
-        const double s = opt_.cpu_share > 0 ? std::min(opt_.cpu_share, 1.f) : share_[size];
+        const double s = opt_.cpu_share > 0 ? std::min(opt_.cpu_share, 1.f)
+                                             : stable_decision_read ? 0.5 : share_[size];
         n_cpu = (int) std::lround(s * n_spare);
         for (int j = 0; j < n_cpu; ++j) on_cpu_[(size_t) spare_[(size_t) j]] = 1;
     }
@@ -28490,7 +28492,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         stats_.cpu_ms += cpu;
         stats_.cpu_experts += (int64_t) host_.size();
         // the share that would have had both done at once, if each one's time grows with its share
-        if (opt_.cpu_share < 0 && n_cpu < n_spare && !freeze_experts_) {
+        if (opt_.cpu_share < 0 && n_cpu < n_spare && !freeze_experts_ && !stable_decision_read) {
             const double s = (double) n_cpu / n_spare, c = cpu / s, g = gpu / (1 - s);
             share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
         }

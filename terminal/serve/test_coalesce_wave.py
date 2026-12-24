@@ -350,6 +350,31 @@ class CoalesceWaveProtocolTests(FakeEngineCase):
             for c in waiters_old:
                 self.engine._release_preslot(c)
 
+    def test_decision_boundary_excludes_both_leader_and_follower_from_shared_prefill(self):
+        self._start_wave(slots=4)
+        shared = [65 + i % 26 for i in range(1200)]
+        decision, other, chat = (threading.Event() for _ in range(3))
+        decision._strata_decision = SimpleNamespace(field="goal")
+        other._strata_decision = SimpleNamespace(field="goal")
+        now = time.monotonic()
+        with self.engine.slot_cv:
+            self.engine.arrivals.extend([now] * 3)
+            for req, suffix in ((other, 66), (chat, 67)):
+                prompt = shared + [suffix] * 100
+                self.engine.wait_lens.append([len(prompt), now, True, prompt, req])
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(self.engine, "_send_bco") as send:
+            lead = shared + [65] * 100
+            self.assertEqual(self.engine._coalesce(decision, lead, skip_wait=True), 0)
+            send.assert_not_called()
+            self.assertEqual(self.engine._coalesce(threading.Event(), lead, skip_wait=True), 1)
+            send.assert_called_once()
+        self.assertIsNone(getattr(other, "_strata_preslot", None))
+        self.assertIsNotNone(getattr(chat, "_strata_preslot", None))
+        self.engine._release_preslot(chat)
+        with self.engine.slot_cv:
+            self.engine.wait_lens.clear()
+
     def test_coalesce_skips_mismatched_cvec_and_cvec_try_refusal_cleans_preslot_without_deadlock(self):
         """_coalesce skips conflicting cvec followers; _cvec_try refusal releases preslot & slot_co_ok."""
         self._start_wave(slots=4, co_wave=True)

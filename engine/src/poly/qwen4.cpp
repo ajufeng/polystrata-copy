@@ -2,6 +2,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 #include "basinkv_paged.hpp"
+#include "decision.hpp"
 
 #include "draft_head_q4.hpp"
 #if !defined(STRATA_GPU_METAL)
@@ -10098,7 +10099,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             !nvfp4_kv() && !q8 && (opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kAuto) &&
             S.keys != nullptr && S.vals != nullptr &&
             head_dim_ > 0 && head_dim_ <= 256 && (!use_qsa || (idx_dim_ > 0 && idx_dim_ <= 256));
-        if (can_fused_attn_prep) {
+        // Stable scoring keeps normalization and RoPE separate from the KV store.
+        // The fused reduction can shift a candidate across the decision threshold.
+        if (can_fused_attn_prep && !stable_decision_read) {
             q4_attn_prep_f16(qg_, kraw_, v_, fp(B.q_norm), fp(B.k_norm),
                              q_, S.keys, S.vals,
                              use_qsa ? idx_qraw_ : nullptr, use_qsa ? fp(B.idx_q_norm) : nullptr,
@@ -10833,7 +10836,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
 
         const int kv_mode = nv4 ? kQsaSegNvfp4 : (q4 ? kQsaSegQ4_0 : (q8 ? kQsaSegQ8_0 : kQsaSegFp16));
         bool idx_q_seg_done = false;
-        if (!store_only && kv_mode == kQsaSegFp16 &&
+        if (!stable_decision_read && !store_only && kv_mode == kQsaSegFp16 &&
             head_dim_ > 0 && head_dim_ <= 256 && (!any_sparse || (idx_dim_ > 0 && idx_dim_ <= 256))) {
             q4_attn_prep_f16_seg(qg_, kraw_, v_, fp(B.q_norm), fp(B.k_norm),
                                  q_, layer_slots, row_map, at,

@@ -12,6 +12,7 @@
 #include "bco_chunk.hpp"
 #include "bell_obs.hpp"
 #include "dflash2_poly.hpp"
+#include "decision.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
@@ -1270,7 +1271,8 @@ struct Session {
                     bool ephemeral = false,
                     ThinkBudgetState* think_budget = nullptr,
                     const std::function<void(int64_t)>* on_resumed = nullptr,
-                    bool defer_first_token = false) {
+                    bool defer_first_token = false,
+                    const strata::poly::Decision* decision = nullptr) {
         Result r;
         co_piece_toks = 0;
         co_done_toks = 0;
@@ -1286,13 +1288,18 @@ struct Session {
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         drain_completed_prefix_saves();
+        const bool stable = decision && decision->stable;
+        const strata::poly::StableDecisionRead decision_scope(stable);
         static const bool fuse_last_token_on = [] {
             const char* v = std::getenv("STRATA_POLY_FUSE_LAST_TOKEN");
             return !(v && v[0] == '0');
         }();
-        const bool allow_exact_logits =
-            fuse_last_token_on && !prefill_only && !defer_first_token && pictures.at.empty() && co_read.empty();
-        r.resume = kept.resume(ids, prefill_only, ephemeral, allow_exact_logits);
+        // Decision scoring needs its own final row. Stable reads also need the same
+        // prefix boundary whether the tagged checkpoint exists or not.
+        const bool allow_exact_logits = fuse_last_token_on && !decision && !prefill_only &&
+                                        !defer_first_token && pictures.at.empty() && co_read.empty();
+        const int64_t stable_base = stable ? (decision->cache ? prefix_at : 0) : -1;
+        r.resume = kept.resume(ids, prefill_only, ephemeral, allow_exact_logits, stable_base);
         if (r.resume < 0) {
             r.ephemeral_refused = true;
             r.finish = "ephemeral_would_evict";
@@ -1413,7 +1420,7 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
         };
-        const bool fuse_last = fuse_last_token_on && !prefill_only && !defer_first_token &&
+        const bool fuse_last = fuse_last_token_on && !decision && !prefill_only && !defer_first_token &&
                                !pictures_any && co_read.empty() && engine.can_read_with_logits();
         bool fused_last_done = false;
         const bool chunk_co = bco_chunk_enabled() && between != nullptr && !co_read.empty() &&
@@ -1526,10 +1533,12 @@ struct Session {
             const bool text = !pictures_any || text_run >= engine.max_rows();
             const int64_t room = std::min<int64_t>({text ? text_run : (end_target - i),
                                                     text ? engine.max_read() : engine.max_rows(), most});
-            int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            // Make an uncached score perform the same two reads as prepare + resume.
+            int64_t m = last ? 1 : stable && i < prefix_at ? std::min(room, prefix_at - i)
+                             : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
             co_piece.clear();
             co_idx.clear();
-            if (chunk_co && text && !last && !co_rem.empty() && most < INT64_MAX && most > 0) {
+            if (chunk_co && !stable && text && !last && !co_rem.empty() && most < INT64_MAX && most > 0) {
                 int64_t m_lead = 0;
                 strata::poly::plan_bco_piece(std::min<int64_t>(text_run, (int64_t) engine.max_read()), co_rem, most,
                                              engine.max_read(), m_lead, co_piece, co_idx);
@@ -1668,6 +1677,12 @@ struct Session {
         }
         engine.demote_kv();   // --kv-block-stage-above: the prompt is read, decoding runs on the ring and the block cache
         if (r.deferred_first_token) return r;
+        if (decision) {
+            // The last prompt row is available before any sampling or penalties.
+            decision->emit(engine.logits(), engine.n_vocab());
+            r.finish = "stop";
+            return r;
+        }
         if (prefill_only) {
             r.finish = "stop";
             return r;
@@ -2844,7 +2859,8 @@ bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
                bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
-               GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, const std::vector<int32_t>* bin_ids = nullptr,
+               GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, strata::poly::Decision& decision, int vocab,
+               const std::vector<int32_t>* bin_ids = nullptr,
                bool* co_wait = nullptr, bool* no_preempt = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     if (co_wait) *co_wait = false;
@@ -2899,6 +2915,14 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "cvec") req_cvec = std::atoi(v) != 0 ? 1 : 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
+        } else if (key == "decision_stable") {
+            if (decision.stable || std::strcmp(v, "1")) return false;
+            decision.stable = true;
+        } else if (key == "decision_kv") {
+            if (decision.cache || (std::strcmp(v, "1") && std::strcmp(v, "2"))) return false;
+            decision.cache = v[0] - '0';
+        } else if (key == "decision_ids") {
+            if (!decision.parse(v, tok.data() + tok.size(), vocab)) return false;
         } else if (key == "logit_bias") {
             if (!parse_logit_bias(v, s.logit_bias)) return false;
         } else if (key == "grammar") {
@@ -4019,6 +4043,9 @@ int serve(Session& ss) {
         Conversations<Engine>& kept;
         ~ShutdownFlushGuard() { kept.mark_shutdown_flushed(); }
     } shutdown_flush_guard{ss.kept};
+    const char* mode = std::getenv("STRATA_DECISION_MODE");
+    const bool decision_enabled = mode && std::strcmp(mode, "1") == 0;
+    const bool decision_kv = decision_enabled && ss.flags.o.auto_prefix_mib > 0 && ss.flags.o.checkpoints >= 3;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
@@ -4041,7 +4068,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1 think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
+                "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 cold_expert_prefetch=%d ple_direct=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -4049,7 +4076,9 @@ int serve(Session& ss) {
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
-                !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
+                !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0,
+                decision_kv ? " decision=1 decision_kv=1 decision_stable=1" : (decision_enabled ? " decision=1" : ""),
+                (long long) ss.kept.pinned_tokens(),
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
@@ -7984,9 +8013,17 @@ int serve(Session& ss) {
         ThinkBudgetConfig gen_think_cfg;
         req_co_wait = false;
         req_no_preempt = false;
+        strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
-                       img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, &bin_ids,
-                       &req_co_wait, &req_no_preempt)) {
+                       img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
+                       &bin_ids, &req_co_wait, &req_no_preempt) ||
+            ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
+                                (decision.stable && turn_at != prefix_at) ||
+                                prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
+                                turn_at < prefix_at || turn_at >= (int64_t) ids.size() ||
+                                (decision.cache == 2 && (prefix_at + 1 != (int64_t) ids.size() || turn_at != prefix_at)))) ||
+            (!decision.ids.empty() && (!decision_enabled || max_new != 1 || admit_max > 1 ||
+                                       req_prefill_only || line.rfind("GENI ", 0) == 0))) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -8170,7 +8207,9 @@ int serve(Session& ss) {
         // A BGEN whose slot holds its whole prompt, read with another's and its last token in the step after that
         // (Slot::first), reads nothing: its first token is picked from what that step left
         if (admit >= 0 && (size_t) admit < slots.size()) validate_bcok_slot((size_t) admit);
-        const bool ahead = admit >= 0 && !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
+        // A co-read slot has only final logits. KV requests need intermediate checkpoints too.
+        const bool ahead = !decision.cache && !decision.stable && admit >= 0 &&
+                           !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
                            pictures.at.empty();
         const int64_t ahead_co_reused = ahead ? slots[(size_t) admit].co_reused : 0;
         if (admit >= 0 && !ahead && ss.kept.multi_gpu_enabled() && slots[(size_t) admit].seq >= 0) {
@@ -8200,21 +8239,27 @@ int serve(Session& ss) {
                     ss.reused += r.resume;
                 }
                 std::printf("RESUME %lld\n", (long long) r.resume);
-                if (s.seed != 0) ss.rng.seed(s.seed);
-                int32_t forced = -1;
-                if (req_think_budget && req_think_budget->next_forced_token(forced)) {
-                    first = forced;
+                if (!decision.ids.empty()) {
+                    const auto& row = slots[(size_t) admit].first;
+                    decision.emit(row.data(), (int) row.size());
+                    r.finish = "stop";
                 } else {
-                    const int32_t* gmask = req_grammar ? req_grammar->next_bitmask() : nullptr;
-                    first = sample_with_think_bias(ss.sampler, slots[(size_t) admit].first.data(), engine.n_vocab(), s,
-                                                   ids, ss.rng, gmask, req_think_budget.get());
+                    if (s.seed != 0) ss.rng.seed(s.seed);
+                    int32_t forced = -1;
+                    if (req_think_budget && req_think_budget->next_forced_token(forced)) {
+                        first = forced;
+                    } else {
+                        const int32_t* gmask = req_grammar ? req_grammar->next_bitmask() : nullptr;
+                        first = sample_with_think_bias(ss.sampler, slots[(size_t) admit].first.data(), engine.n_vocab(), s,
+                                                       ids, ss.rng, gmask, req_think_budget.get());
+                    }
+                    if (req_grammar) req_grammar->accept(first);
+                    if (req_think_budget) req_think_budget->observe(first);
+                    std::printf("T %d\n", (int) first);
+                    std::fflush(stdout);
+                    r.produced = 1;
+                    r.finish = ss.is_eos(first) ? "stop" : (lines.stop.load() || g_sig_quit != 0) ? "cancel" : "length";
                 }
-                if (req_grammar) req_grammar->accept(first);
-                if (req_think_budget) req_think_budget->observe(first);
-                std::printf("T %d\n", (int) first);
-                std::fflush(stdout);
-                r.produced = 1;
-                r.finish = ss.is_eos(first) ? "stop" : (lines.stop.load() || g_sig_quit != 0) ? "cancel" : "length";
             } else {
                 bind_cur();
                 if (!req_ephemeral) from_slot(ids, &pictures, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
@@ -8235,7 +8280,8 @@ int serve(Session& ss) {
                 co_reused_prefix.clear();
                 co_exact_prompt.clear();
                 std::function<void(int64_t)> on_resumed;
-                if (!retried_paged_gen && !co_set.empty() && admit >= 0 && !req_prefill_only &&
+                if (!decision.stable && !decision.cache && !retried_paged_gen && !co_set.empty() &&
+                    admit >= 0 && !req_prefill_only &&
                     pictures.at.empty() && engine.co_reads()) {
                     on_resumed = [&](int64_t lead_resumed) {
                         const int lead_seq = ss.kept.cur_gpu_seq();
@@ -8486,10 +8532,22 @@ int serve(Session& ss) {
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
                 pp_chunk_t0 = Clock::now();
                 pp_prev_at = 0;
-                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                if ((!decision.stable || decision.cache) && !req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
                     auto run_capture_prefix = [&](bool only_prefix_at) {
                       try {
+                        if (decision.cache) {
+                            // Preserve the static base and most recent open transcript. A later resume()
+                            // clones a matching snapshot (KV rows + recurrent state), never just raw KV.
+                            // Never persist these application breakpoints via the shared-prefix disk path.
+                            const auto snapshot = [&](int64_t at) {
+                                return ss.kept.pin_auto_prefix(at, nullptr, nullptr, nullptr, true, decision.stable) ==
+                                       Conversations<Engine>::Restored::ok;
+                            };
+                            decision.captured = snapshot(prefix_at);
+                            if (turn_at > prefix_at) (void) snapshot(turn_at);
+                            return;
+                        }
                         ss.drain_completed_prefix_saves();
                         auto try_auto_pin = [&](int64_t at) -> bool {
                             bool captured_new = false;
@@ -8550,7 +8608,7 @@ int serve(Session& ss) {
                 const std::function<void()> flush_stdout = []() { std::fflush(stdout); };
                 const bool any_co_non_exact =
                     std::any_of(co_set.begin(), co_set.end(), [&](const CoReq& c) { return c.ids != ids; });
-                const bool want_defer_first = bco_fuse_first_step_en && admit >= 0 && !req_prefill_only &&
+                const bool want_defer_first = bco_fuse_first_step_en && decision.ids.empty() && admit >= 0 && !req_prefill_only &&
                                               !req_ephemeral && pictures.at.empty() && !co_set.empty() &&
                                               any_co_non_exact && engine.co_reads() && max_new == 1 && n >= 2;
                 r = ss.generate(
@@ -8584,7 +8642,8 @@ int serve(Session& ss) {
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral,
-                    req_think_budget.get(), on_resumed ? &on_resumed : nullptr, want_defer_first);
+                    req_think_budget.get(), on_resumed ? &on_resumed : nullptr, want_defer_first,
+                    decision.ids.empty() ? nullptr : &decision);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
                 if (!co_ok) release_unused_bco();
@@ -8829,7 +8888,7 @@ int serve(Session& ss) {
                     }
                 }
                 ss.kept.mark_cur_ephemeral(req_ephemeral);
-                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 &&
+                if (!decision.cache && !decision.stable && !req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 &&
                     std::strcmp(r.finish, "cancel") != 0 && pictures.at.empty() && prefix_at > 0 && prefix_at < n &&
                     !r.deferred_on_prefill_done && !prefix_at_pinned && retry_prefix_at &&
                     (!ss.kept.multi_gpu_enabled() || !fused_admit_copied)) {

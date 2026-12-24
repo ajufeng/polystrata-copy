@@ -1526,6 +1526,32 @@ void auto_shared_prefix() {
         check(c.kept.max_reach(p2) == 0, "no checkpoint was taken at 512 when auto_prefix_mib == 0");
     }
 
+    // A stable read may only restore its own tagged cut, even on an exact prompt match.
+    {
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+        const auto base = text(451, 512);
+        auto a = base + text(452, 80);
+        auto b = base + text(453, 80);
+        c.ask(a, 0, -1, 512, true);
+        check(c.kept.resume(a, false, false, true, 512) == 0, "stable read ignores ordinary prefix and exact hits");
+        c.ask(a, 0, -1, 512);
+        check(c.kept.pin_auto_prefix(512, nullptr, nullptr, nullptr, true, true) == Restored::ok &&
+                  c.kept.auto_prefix_count() == 2, "stable and ordinary prefixes coexist at the same cut");
+        check(c.kept.resume(b, false, false, false, 0) == 0, "uncached decision ignores a tagged base");
+        check(c.kept.drop_auto_prefix_at(base, 512) && c.kept.auto_prefix_count() == 1,
+              "ordinary prefix cleanup leaves the tagged base intact");
+        check(c.kept.max_reach(b) == 0, "ordinary probes cannot advertise a decision-only prefix");
+        check(!c.kept.attach_auto_prefix_disk_path(512, base, "ordinary.bin"),
+              "a pending ordinary save cannot attach to a decision checkpoint");
+        check(c.kept.resume(b, false, false, false, 480) == 0, "stable read ignores a different cut");
+        check(c.kept.resume(b, false, false, false, 512) == 512 && c.e.holds(base),
+              "stable read restores the matching tagged base");
+    }
+
     // 1. Capture, idempotent re-capture, cross-request reuse after unrelated prompt wipes cur_,
     //    and zero-copy reuse when cur_ still shares rows.
     for (const int64_t f : {int64_t(0), int64_t(6000), int64_t(700)}) {
