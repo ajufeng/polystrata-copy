@@ -6841,6 +6841,8 @@ bool Engine::metal_copy_seq_batch_enabled() noexcept {
 double Engine::default_dcut_min_slope() const noexcept {
 #if defined(STRATA_GPU_METAL)
     return solo_df2_chain_tuned() ? 0.05 : 0.16;
+#elif defined(STRATA_POLY_HIP_F16_WMMA)
+    return 0.20;
 #else
     return 0.16;
 #endif

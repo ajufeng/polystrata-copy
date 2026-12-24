@@ -1410,8 +1410,12 @@ private:
     uint32_t dense_type_ = 0;
     bool dense_requant_head_ = false;
 
-    // Native multi-concurrency Batched DFlash2 & multi-slot RO verify (CUDA; 0 env vars)
+    // Native multi-concurrency Batched DFlash2 & multi-slot RO verify (CUDA/HIP; 0 env vars)
+#if defined(STRATA_USE_HIP)
+    static constexpr int kBatchRoMaxRows = 64;   ///< HIP all-cached whole-step graph supports up to 64 rows
+#else
     static constexpr int kBatchRoMaxRows = 31;   ///< strictly < kStageRows (32) for whole-step CUDA graph capture
+#endif
     bool batch_df2_on_ = false;
     float* batch_gdn_ro_buf_ = nullptr;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)

@@ -23,6 +23,16 @@
 namespace strata::poly {
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#define POLY_SCREEN_WMMA_GFX11 1
+typedef int sc_wmma_i4 __attribute__((ext_vector_type(4)));
+typedef int sc_wmma_i8 __attribute__((ext_vector_type(8)));
+typedef uint32_t sc_u32x4 __attribute__((ext_vector_type(4)));
+#else
+#define POLY_SCREEN_WMMA_GFX11 0
+#endif
+
 using strata::kernels::launch_pdl;
 using strata::kernels::pdl_trigger;
 using strata::kernels::pdl_wait;
@@ -66,7 +76,18 @@ __device__ __forceinline__ T sc_ldg(const T* p) {
 
 template <typename T>
 __device__ __forceinline__ T sc_ldcs(const T* p) {
-#if defined(__HIPCC__)
+#if POLY_SCREEN_WMMA_GFX11
+    if constexpr (sizeof(T) == 16) {
+        const sc_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const sc_u32x4*>(p));
+        const uint4 r = make_uint4(v[0], v[1], v[2], v[3]);
+        return *reinterpret_cast<const T*>(&r);
+    } else if constexpr (sizeof(T) == 4) {
+        const uint32_t v = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+        return *reinterpret_cast<const T*>(&v);
+    } else {
+        return *p;
+    }
+#elif defined(__HIPCC__)
     return *p;
 #else
     return __ldcs(p);
@@ -492,11 +513,12 @@ __device__ __forceinline__ unsigned long long px_radix_kth(TopShared<MAX_CAND>& 
                 int a = excl, j = 0;
                 while (j < 7 && a + b[j] < need) a += b[j++];
                 f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
-                f.need = need - a;
+                f.need = (a + b[j] == need) ? 0 : (need - a);
             }
         }
         mask |= 255ull << shift;
         __syncthreads();
+        if (f.need == 0) break;
     }
     return f.want;
 }
@@ -507,7 +529,11 @@ __device__ __forceinline__ unsigned long long px_radix_kth(TopShared<MAX_CAND>& 
 // ============================================================================
 
 template <int N_IN, int G>
+#if POLY_SCREEN_WMMA_GFX11
+__global__ void __launch_bounds__(128, G == 1 ? 2 : 4) screen_score_cols_kernel(const uint4* __restrict__ wq,
+#else
 __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __restrict__ wq,
+#endif
                                                                 const uint32_t* __restrict__ sc, const Q81Block* x,
                                                                 int nc, int n_rows, int64_t n_tiles, float head_scale,
                                                                 float2* cand) {
@@ -515,11 +541,22 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
     constexpr int kNw4 = screen_nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
     static_assert(N_IN % 256 == 0 && NB <= 96, "rows of whole uint4 quarters, NB <= 96");
     __shared__ __align__(16) float xs[NB][kCols], xdd[NB][kCols];
-    __shared__ float red[4][kCols][32];
+#if POLY_SCREEN_WMMA_GFX11
+    constexpr int kRedCols = (kCols < 16) ? kCols : 16;
+    __shared__ float red[4][kRedCols][33];
+    // For G==1 (nc<=8), stage Q8_1 activations in LDS once across all persistent tiles:
+    // removes global x loads from the K-loop so software-pipelined w_nxt/s_nxt never hit vmcnt FIFO stalls!
+    constexpr int kXNb = (G == 1) ? NB : 1;
+    __shared__ __align__(16) uint4 s_xq0[kXNb][8];
+    __shared__ __align__(16) uint4 s_xq1[kXNb][8];
+#else
+    __shared__ float red[4][kCols][33];
+#endif
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const float ninf = __int_as_float(0xff800000);
 
     int tile = (int) blockIdx.x;
+#if !POLY_SCREEN_WMMA_GFX11
     uint4 w[NW];
     uint32_t s[NW];
     if (tile < n_tiles) {
@@ -530,6 +567,7 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
             s[j] = sc_ldcs(sc + base + (size_t) j * 32);
         }
     }
+#endif
     pdl_wait();
     for (int i = tid; i < nc * NB; i += 128) {
         const int c = i / NB, b = i % NB;
@@ -540,6 +578,15 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
         const float d8 = __low2float(x[(size_t) c * NB + b].ds);
         xdd[b][c] = d8;
         xs[b][c] = d8 * (float) sum;
+#if POLY_SCREEN_WMMA_GFX11
+        if constexpr (G == 1) {
+            uint4 q0, q1;
+            __builtin_memcpy(&q0, q, 16);
+            __builtin_memcpy(&q1, q + 4, 16);
+            s_xq0[b][c] = q0;
+            s_xq1[b][c] = q1;
+        }
+#endif
     }
     for (int i = tid + nc * NB; i < kCols * NB; i += 128) {
         const int c = i / NB, b = i % NB;
@@ -649,6 +696,149 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
         for (int j = 0; j < NW; ++j) {
             w[j] = more ? wn[j] : w[j];
             s[j] = more ? sn[j] : s[j];
+        }
+    }
+#elif POLY_SCREEN_WMMA_GFX11
+    // AMD gfx11 Wave32 INT8 WMMA path (16x16x16 u8*s8 -> s32): streams 1 uint4/iter with software prefetch,
+    // permlanex16 cross-half exchange, LDS-staged x for G==1 (zero vmcnt FIFO stalls), and LDS scale broadcast.
+    __shared__ float s_sg[4][32];
+    constexpr int kG16 = (kCols + 15) / 16;
+    const int l16 = lane & 15, hi = lane >> 4;
+    for (; tile < n_tiles; tile += (int) gridDim.x) {
+        float acc[kG16][2][8];
+#pragma unroll
+        for (int cg = 0; cg < kG16; ++cg)
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[cg][mi][i] = 0.0f;
+
+        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+        uint4 w_cur = sc_ldcs(wq + base);
+        uint32_t s_cur = sc_ldcs(sc + base);
+#pragma unroll 1
+        for (int j = 0; j < NW; ++j) {
+            uint4 w_nxt{};
+            uint32_t s_nxt = 0u;
+            if (j + 1 < NW) {
+                w_nxt = sc_ldcs(wq + base + (size_t) (j + 1) * 32);
+                s_nxt = sc_ldcs(sc + base + (size_t) (j + 1) * 32);
+            }
+            const int w4 = warp * NW + j;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int g = 2 * w4 + h;
+                const uint32_t v0_self = h ? w_cur.z : w_cur.x;
+                const uint32_t v1_self = h ? w_cur.w : w_cur.y;
+                const uint32_t v0_other = (uint32_t) __builtin_amdgcn_permlanex16(
+                    (int) v0_self, (int) v0_self, 0x76543210u, 0xFEDCBA98u, false, false);
+                const uint32_t v1_other = (uint32_t) __builtin_amdgcn_permlanex16(
+                    (int) v1_self, (int) v1_self, 0x76543210u, 0xFEDCBA98u, false, false);
+                s_sg[warp][lane] =
+                    __half2float(__ushort_as_half((unsigned short) (h ? (s_cur >> 16) : (s_cur & 0xffffu))));
+                __syncwarp();
+
+                const uint32_t va0_0 = (hi == 0) ? v0_self : v0_other;
+                const uint32_t va1_0 = (hi == 0) ? v1_self : v1_other;
+                const sc_wmma_i4 a0_lo{(int) (va0_0 & 0x03030303u), (int) ((va0_0 >> 2) & 0x03030303u),
+                                       (int) ((va0_0 >> 4) & 0x03030303u), (int) ((va0_0 >> 6) & 0x03030303u)};
+                const sc_wmma_i4 a0_hi{(int) (va1_0 & 0x03030303u), (int) ((va1_0 >> 2) & 0x03030303u),
+                                       (int) ((va1_0 >> 4) & 0x03030303u), (int) ((va1_0 >> 6) & 0x03030303u)};
+
+                const uint32_t va0_1 = (hi == 1) ? v0_self : v0_other;
+                const uint32_t va1_1 = (hi == 1) ? v1_self : v1_other;
+                const sc_wmma_i4 a1_lo{(int) (va0_1 & 0x03030303u), (int) ((va0_1 >> 2) & 0x03030303u),
+                                       (int) ((va0_1 >> 4) & 0x03030303u), (int) ((va0_1 >> 6) & 0x03030303u)};
+                const sc_wmma_i4 a1_hi{(int) (va1_1 & 0x03030303u), (int) ((va1_1 >> 2) & 0x03030303u),
+                                       (int) ((va1_1 >> 4) & 0x03030303u), (int) ((va1_1 >> 6) & 0x03030303u)};
+
+                float sg0[8], sg1[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sg0[i] = s_sg[warp][2 * i + hi];
+                    sg1[i] = s_sg[warp][16 + 2 * i + hi];
+                }
+
+#pragma unroll
+                for (int cg = 0; cg < kG16; ++cg) {
+                    if (cg * 16 >= nc) break;
+                    const int col = cg * 16 + l16;
+                    sc_wmma_i4 b_lo{0, 0, 0, 0};
+                    sc_wmma_i4 b_hi{0, 0, 0, 0};
+                    float dd = 0.0f, xx = 0.0f;
+                    if (col < nc) {
+                        if constexpr (G == 1) {
+                            const uint4 qlo = s_xq0[g][col];
+                            const uint4 qhi = s_xq1[g][col];
+                            b_lo = sc_wmma_i4{(int) qlo.x, (int) qlo.y, (int) qlo.z, (int) qlo.w};
+                            b_hi = sc_wmma_i4{(int) qhi.x, (int) qhi.y, (int) qhi.z, (int) qhi.w};
+                        } else {
+                            // Half-wave split load + permlanex16 swap: halves global x reads per tile with zero LDS bloat!
+                            const int* q = reinterpret_cast<const int*>(x[(size_t) col * NB + g].qs) + hi * 4;
+                            const int q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+                            const int o0 = __builtin_amdgcn_permlanex16(q0, q0, 0x76543210u, 0xFEDCBA98u, false, false);
+                            const int o1 = __builtin_amdgcn_permlanex16(q1, q1, 0x76543210u, 0xFEDCBA98u, false, false);
+                            const int o2 = __builtin_amdgcn_permlanex16(q2, q2, 0x76543210u, 0xFEDCBA98u, false, false);
+                            const int o3 = __builtin_amdgcn_permlanex16(q3, q3, 0x76543210u, 0xFEDCBA98u, false, false);
+                            b_lo = (hi == 0) ? sc_wmma_i4{q0, q1, q2, q3} : sc_wmma_i4{o0, o1, o2, o3};
+                            b_hi = (hi == 0) ? sc_wmma_i4{o0, o1, o2, o3} : sc_wmma_i4{q0, q1, q2, q3};
+                        }
+                        dd = xdd[g][col];
+                        xx = -1.5f * xs[g][col];
+                    }
+                    sc_wmma_i8 d0{0, 0, 0, 0, 0, 0, 0, 0};
+                    d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a0_lo, true, b_lo, d0, false);
+                    d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a0_hi, true, b_hi, d0, false);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[cg][0][i] = fmaf(sg0[i], fmaf(dd, (float) d0[i], xx), acc[cg][0][i]);
+                    }
+                    sc_wmma_i8 d1{0, 0, 0, 0, 0, 0, 0, 0};
+                    d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a1_lo, true, b_lo, d1, false);
+                    d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a1_hi, true, b_hi, d1, false);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[cg][1][i] = fmaf(sg1[i], fmaf(dd, (float) d1[i], xx), acc[cg][1][i]);
+                    }
+                }
+            }
+            w_cur = w_nxt;
+            s_cur = s_nxt;
+        }
+        const int row = tile * 32 + lane;
+#pragma unroll
+        for (int cg = 0; cg < kG16; ++cg) {
+            const int c_base = cg * 16;
+            if (c_base >= nc) break;
+            const int c_lim = min(nc - c_base, 16);
+            if (l16 < c_lim) {
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        red[warp][l16][16 * mi + 2 * i + hi] = acc[cg][mi][i];
+                    }
+                }
+            }
+            __syncthreads();
+            for (int lc = warp; lc < c_lim; lc += 4) {
+                const int c = c_base + lc;
+                float v = (red[0][lc][lane] + red[1][lc][lane] + red[2][lc][lane] + red[3][lc][lane]) * head_scale;
+                if (row >= n_rows || !isfinite(v)) v = ninf;
+                s_sg[warp][lane] = v;
+                __syncwarp();
+                float2* out = cand + ((size_t) c * (size_t) n_tiles + (size_t) tile) * kScreenTopPer;
+                int rank = 0;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    const float vj = s_sg[warp][j];
+                    rank += (vj > v) || (vj == v && j < lane);
+                }
+                const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+                if (v > ninf && rank < kScreenTopPer) out[rank] = make_float2(v, __int_as_float(row));
+                if (lane < kScreenTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
+            }
+            __syncthreads();
         }
     }
 #else
@@ -1090,8 +1280,11 @@ dim3 persistent_score_grid(Kernel kernel, int64_t tiles) {
     if (fit <= 0) {
         int sms = 0, occ = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-#if defined(__HIP__)
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*) kernel, 128, 0);
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, (const void*) kernel, 128, 0);
+        // On RDNA3/3.5 (gfx11), hipOccupancyMaxActiveBlocksPerMultiprocessor can under-report occ=1 (40 CTAs = 1/CU);
+        // keep at least 6 CTAs/CU (240 CTAs on 40-CU Strix Halo) to saturate DRAM bandwidth across 4096+ tiles.
+        occ = std::max(occ, 6);
 #else
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 128, 0);
 #endif

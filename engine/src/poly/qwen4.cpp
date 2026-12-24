@@ -2366,9 +2366,14 @@ void Qwen4::load_block_drafter() {
         // vocabulary at matching or lower round latency while avoiding 131K truncation acceptance loss.
         bind_rows = active_rows = n_vocab_;
 #else
+#if defined(STRATA_USE_HIP)
+        // On AMD HIP, keep 131K draft vocab with 2-bit shortlist screen (80 MiB table -> ~0.7 ms/round vs 152 MiB full).
+        bind_rows = active_rows = (int64_t) Engine::draft_rows();
+#else
         const bool df2_want_screen =
             !draft_head_q4_ && draft_head_screen_enabled() && draft_head_screen_supported(output_.type, n_embd_);
         bind_rows = active_rows = df2_want_screen ? (int64_t) n_vocab_ : (int64_t) Engine::draft_rows();
+#endif
 #endif
     }
 #if !defined(STRATA_GPU_METAL)
@@ -2401,7 +2406,7 @@ void Qwen4::load_block_drafter() {
     df2_early_commit_ = false;
     {
         const char* ec = std::getenv("STRATA_POLY_DF2_EARLY_COMMIT");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         const bool want_ec = !(ec && ec[0] == '0');
 #else
         const bool want_ec = ec && ec[0] == '1';
@@ -6049,7 +6054,7 @@ void Qwen4::on_loaded() {
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
-    if (mega_graph_ && all_cached() && !split_ && opt_.batch == 0 && (df2_ || dmtp_) && tok_embd_ && tok_row_ > 0) {
+    if (mega_graph_ && all_cached() && !split_ && (opt_.batch == 0 || batch_df2_on_) && (df2_ || dmtp_) && tok_embd_ && tok_row_ > 0) {
         const size_t emb_bytes = (size_t) n_vocab_ * tok_row_;
         bool type_ok = false;
         switch (tok_type_) {

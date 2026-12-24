@@ -60,10 +60,15 @@ inline bool draft_head_screen_supported(uint32_t gguf_type, int n_in) noexcept {
     return draft_head_screen_type_supported(gguf_type) && draft_head_screen_width_supported(n_in);
 }
 
-/// Runtime env gate: STRATA_POLY_DRAFT_SCREEN=1 enables the 2-bit shortlist draft head (default OFF = 0 rollback).
+/// Runtime env gate: on AMD HIP defaults ON (80 MiB 131K 2-bit shortlist head, rollback =0);
+/// on CUDA opt-in via STRATA_POLY_DRAFT_SCREEN=1.
 inline bool draft_head_screen_enabled() noexcept {
     const char* e = std::getenv("STRATA_POLY_DRAFT_SCREEN");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    return !(e && e[0] == '0');
+#else
     return e && e[0] == '1';
+#endif
 }
 
 /// Device bytes required for the packed 2-bit codes + per-32 FP16 scales table.
