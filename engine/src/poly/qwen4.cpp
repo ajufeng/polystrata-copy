@@ -2404,7 +2404,26 @@ void Qwen4::load_block_drafter() {
     opts.target_n_vocab = n_vocab_;
     opts.quant = DFlash2Drafter::WeightQuant::kAuto;
     opts.head_q4 = draft_head_q4_;
+#if defined(STRATA_USE_HIP)
+    // Single-user DFlash2 benefits from exact BF16 selector codebooks; multi-user (--batch > 0) uses compact Q4
+    // codebooks (229 vs 403 MiB, faster C=2/C=8 batch drafting). STRATA_POLY_DF2_CB_Q4=0|1 always overrides.
+    opts.codebook_q4 = (opt_.batch > 0);
+    if (const char* cb = std::getenv("STRATA_POLY_DF2_CB_Q4"); cb && *cb) opts.codebook_q4 = (cb[0] == '1');
+    // For multi-user serving (--batch > 0) on HIP with ample VRAM headroom (>= 4 GiB free), Q8_0 drafter weights
+    // (+128 MiB vs Q4_0) amortize across batched slots while lifting acceptance across C=1..8 (+1%..+31% vs Gufo).
+    // STRATA_POLY_DF2_QUANT=q4_0|q8_0|bf16 always overrides.
+    const char* df2_q_env = std::getenv("STRATA_POLY_DF2_QUANT");
+    if (opt_.batch > 0 && !(df2_q_env && *df2_q_env)) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (size_t(4096) << 20)) {
+            opts.quant = DFlash2Drafter::WeightQuant::kQ8_0;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#else
     if (const char* cb = std::getenv("STRATA_POLY_DF2_CB_Q4"); cb && cb[0] == '1') opts.codebook_q4 = true;
+#endif
 
     auto d = std::make_unique<DFlash2Drafter>();
     std::string err;
@@ -4028,6 +4047,9 @@ void Qwen4::on_copy_seq(int from, int to) {
         }
 #endif
         if (batch_df2_on_ && from >= 0 && to >= 0 && from < df2_->num_slot_rings() && to < df2_->num_slot_rings()) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+            clear_fused_draft();
+#endif
             if (df2_pending_n_ > 0 && df2_owner_seq_ == from) flush_df2_pending();
             if (df2_early_n_ > 0) {
                 std::string err;
@@ -4205,6 +4227,14 @@ float* Qwen4::carried(int i) {
 }
 
 void Qwen4::begin_step(const int32_t* tokens, int n) {
+#if defined(STRATA_USE_HIP)
+    if (hip_ple_phase_ == 2) {
+        if (!has_ple_ || !runs(ple_layer_)) return;
+        prepare_ple(tokens, n, /*async_stream=*/false, /*direct_metal=*/false, /*upload_gpu=*/true);
+        ple_prepared_rows_ = n;
+        return;
+    }
+#endif
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
@@ -4220,6 +4250,9 @@ void Qwen4::begin_step(const int32_t* tokens, int n) {
         dmtp_->wait_early_commit(st_);
         if (!dmtp_in_replay_) dmtp_early_n_ = 0;
     }
+#if defined(STRATA_USE_HIP)
+    if (hip_ple_phase_ == 1) return;
+#endif
     if (!has_ple_ || !runs(ple_layer_)) return;
     const int stage_min = moe_stage_min_rows();
     const bool async_ple = (n >= stage_min) && !rows_of_;
@@ -6122,6 +6155,10 @@ void Qwen4::ple(Block& B, int n) {
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::on_loaded() {
+#if defined(STRATA_USE_HIP)
+    hip_ple_split_layers_ = (has_ple_ && runs(ple_layer_) && ple_layer_ > lo_) ? (ple_layer_ - lo_) : 0;
+    hip_ple_direct_ = ple_direct_;
+#endif
     all_card_routed_ = true;
     for (int il = lo_; il < hi_; ++il) {
         const Layer& L = layers_[(size_t) il];
@@ -13297,6 +13334,9 @@ void Qwen4::ensure_df2_owner_for_pos(int64_t pos0) {
 #endif
     if (batch_df2_on_ && bound_ >= 0 && (size_t) bound_ < df2_slot_synced_pos_.size()) {
         if (df2_slot_synced_pos_[(size_t) bound_] == pos0) return;
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        clear_fused_draft();
+#endif
         df2_->reset_slot(bound_);
         df2_slot_synced_pos_[(size_t) bound_] = pos0;
         df2_slot_warm_tokens_[(size_t) bound_] = 0;
@@ -13358,9 +13398,17 @@ bool Qwen4::can_fuse_draft() const {
     if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos_)) return false;
     return true;
 #else
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    const bool batch_ok = (opt_.batch == 0) ||
+                          (batch_df2_on_ && df2_ != nullptr && bound_ >= 0 && bound_ < df2_->num_slot_rings() &&
+                           bound_ == df2_->active_slot() && (size_t) bound_ < df2_slot_synced_pos_.size() &&
+                           df2_slot_synced_pos_[(size_t) bound_] == pos_);
+#else
+    const bool batch_ok = (opt_.batch == 0);
+#endif
     return mega_graph_ && full_graph_enabled() && df2_ != nullptr && df2_early_commit_ && df2_->uses_device_embed() &&
            ev_mega_verify_ != nullptr && (full_snaps_ || d_gdn_ro_ != nullptr) && !win_tree_verify_ &&
-           all_cached() && !in_read_ && !split_ && opt_.batch == 0 && !basinkv_on() && !loop_on() &&
+           all_cached() && !in_read_ && !split_ && batch_ok && !basinkv_on() && !loop_on() &&
            dflash2_draw_context().temperature <= 0.0f;
 #endif
 }
@@ -14008,6 +14056,18 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
         }
     } else
 #endif
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (batch_df2_on_) {
+        if (bound_ < 0 || bound_ >= df2_->num_slot_rings() || bound_ != df2_->active_slot() ||
+            (size_t) bound_ >= df2_slot_synced_pos_.size() || df2_slot_synced_pos_[(size_t) bound_] != pos0) {
+            df2_l36_ev_ready_ = false;
+            return;
+        }
+    } else if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos0)) {
+        df2_l36_ev_ready_ = false;
+        return;
+    }
+#else
     if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos0)) {
         df2_l36_ev_ready_ = false;
         return;
@@ -14016,6 +14076,7 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
         df2_l36_ev_ready_ = false;
         return;
     }
+#endif
     if (!std::exchange(df2_l36_ev_ready_, false))
         ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
     std::string err;
@@ -17117,6 +17178,9 @@ bool Qwen4::draft_batch_df2(const int* seqs, const int32_t* anchors, const int64
         !n_new || !out_drafts) {
         return false;
     }
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    clear_fused_draft();
+#endif
     if (df2_pending_n_ > 0) flush_df2_pending();
     std::string err;
     std::array<DFlash2Drafter::BatchSlotItem, DFlash2Drafter::kMaxBatchSlots> items{};
@@ -17479,6 +17543,9 @@ void Qwen4::on_before_step(const int* seqs, int n, bool with_guesses) {
     }
 #endif
     if (batch_df2_on_) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        clear_fused_draft();
+#endif
         for (int i = 0; i < n; ++i) {
             const int s = seqs[i];
             if (s >= 0 && (size_t) s < df2_slot_synced_pos_.size()) {
@@ -18985,8 +19052,20 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (mega_graph_ && d_tok_embd_ && d_tok_one_ && h_tok_one_ && n == 1 && !image_at(row)) {
         if (tokens[0] < 0 || tokens[0] >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
+#if defined(STRATA_USE_HIP)
+        if (!ev_hr_) {
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            ev_hr_ = ev;
+        } else {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "mega tok_one");
+        }
+#endif
         *h_tok_one_ = tokens[0];
         ck(cudaMemcpyAsync(d_tok_one_, h_tok_one_, sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "mega tok_one");
+#if defined(STRATA_USE_HIP)
+        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "mega tok_one");
+#endif
         DmtpDrafter::gather_embed_rows(d_tok_embd_, tok_type_, n_vocab_, d_tok_one_, 1, n_embd_, cur_, st_);
     } else
 #endif
@@ -19371,7 +19450,161 @@ void Qwen4::draft_head_indexed(int m, float* logits) {
 #endif
 
 bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) {
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+    // Single-token Built-in MTP blk.40 HIP graph capture (2 cached graphs per sequence/room: i==0 reading hn_ and
+    // i>0 reading own=hn_+hc_dim_), fusing embed+at upload, blk.40 attention, side_st_ SharedExpert overlap,
+    // q4_moe_combine_gr_write, and pick_guess into one graph launch per draft step.
+    if (!opt_.graphs || !draft_ || block_guess_ || !all_cached() || bell_ || opt_.dump || prompt_scratch_ ||
+        basinkv_on() || kv_ring() > 0 || dmtp_ || (prompt_lent_ || work_lent_) || !images_.empty() ||
+        dflash2_draw_context().temperature > 0.0f || hc_ > std::min(rows_, buf_rows_) ||
+        !((mtp_screen_active_ && shared_screen_table_) || head2_)) {
+        return false;
+    }
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    if (!L.moe || !card_moe(1) || L.card == 0 ||
+        !std::all_of(L.slot.begin(), L.slot.end(), [](void* p) { return p != nullptr; }) ||
+        !kernels::native_mmvq_ids_supported((int) L.gu_type) ||
+        !kernels::native_mmvq_ids_supported((int) L.u_type) ||
+        !kernels::native_mmvq_ids_supported((int) L.d_type)) {
+        return false;
+    }
+    if (L.card == -1 && card_route_supported()) L.card = 1;
+    if (L.card != 1) return false;
+
+    const int64_t kv_before = kv_rows_;
+    cover(pos_ + i + 1);
+    if (kv_rows_ != kv_before) sync_st("draft");
+
+    mtp_draw_slot_ = i;
+    ple_read_ahead(token, pos_ + i);
+
+    if (!ev_hr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_hr_ = ev;
+    } else {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "draft graph embed");
+    }
+    input(token, pos_ + i, h_r_);
+    h_at_[0] = pos_ + i;
+    h_at_[1] = turn(pos_ + i);
+
+    const int64_t saved_pos = pos_;
+    struct PosRestore {
+        int64_t& p;
+        int64_t saved;
+        ~PosRestore() { p = saved; }
+    } pos_restore{pos_, saved_pos};
+    pos_ = saved_pos + i;
+
+    const int head_mode = (mtp_screen_active_ && shared_screen_table_) ? 1 : 2;
+    const std::vector<int> gkey{bound_, i == 0 ? 0 : 1, head_key(n_layer_, 1), head_mode};
+    void*& g = hip_draft_graphs_[gkey];
+    if (!g) {
+        float* const own = hn_ + hc_dim_;
+        float* const h_src = (i == 0) ? hn_ : own;
+        const int at_words = 2 * (int) (sizeof(long long) / 4);
+        auto work = [&] {
+            struct Whole {
+                bool& on;
+                bool& chunk_end;
+                ~Whole() {
+                    on = false;
+                    chunk_end = false;
+                }
+            } whole_rec{whole_rec_, whole_chunk_end_};
+            whole_rec_ = true;
+            whole_chunk_end_ = true;
+
+            copy2(h_r_, cur_, n_embd_, h_at_, at_, at_words, st_);
+            q4_mtp_eh_concat(cur_, h_src, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, 1, rms_eps_, st_);
+            lin(d_proj_, gr_xn_, r_, hc_);
+            gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, 1);
+            block_attend(pos_, 1);
+            gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
+            moe_router(L, 1);
+            moe_shared(L, n_layer_, 1);
+            tok_ = nullptr;
+            moe_card(L, n_layer_, 1);
+            if (std::exchange(moe_left_, false)) {
+                q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
+                                        nullptr, 0, n_embd_, n_used_, hc_, 1, st_);
+                moe_left_scale_ = nullptr;
+            } else {
+                q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+            }
+            copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
+            gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+            (void) pick_guess(h_guess_);
+        };
+        if (rec_off_ == 0 && !rec_short_) {
+            sync_st("draft graph capture");
+            hip_xn_f16_rows_ = 0;
+            on_before_capture();
+            if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                recording_ = recorded_ = true;
+                try {
+                    work();
+                } catch (...) {
+                    recording_ = false;
+                    hip_xn_f16_rows_ = 0;
+                    try { on_end_capture(); } catch (...) {}
+                    cudaGraph_t bad = nullptr;
+                    if (cudaStreamEndCapture(cs(st_), &bad) == cudaSuccess && bad) cudaGraphDestroy(bad);
+                    (void) cudaGetLastError();
+                    pos_ = saved_pos;
+                    throw;
+                }
+                on_end_capture();
+                recording_ = false;
+                hip_xn_f16_rows_ = 0;
+                cudaGraph_t graph = nullptr;
+                const cudaError_t ce = cudaStreamEndCapture(cs(st_), &graph);
+                if (ce == cudaSuccess && graph) {
+                    g = instantiate(graph);
+                    cudaGraphDestroy(graph);
+                    if (g) {
+                        graphs_.push_back(g);
+                        rec_made_[g] = rec_call_;
+                    }
+                } else {
+                    if (graph) cudaGraphDestroy(graph);
+                    (void) cudaGetLastError();
+                }
+            } else {
+                on_end_capture();
+                (void) cudaGetLastError();
+            }
+        }
+        if (!g) {
+            work();
+        }
+    }
+    if (g) {
+        on_graph_launch();
+        launch_graph(g, "hip mtp draft graph");
+    }
+    pos_ = saved_pos;
+
+    const bool draft_moe = draft_has_moe();
+    const int pred_written = std::max(1, std::min(i + 2, std::max(1, opt_.window)));
+    const bool folded_use = draft_moe ? queue_fold_use() : false;
+    if (draft_moe && !folded_use) kick_async_rank(pred_written);
+    sync_st("draft");
+    if (folded_use) {
+        finish_fold_use(true);
+        kick_async_rank(pred_written);
+    }
+    on_draft_picked(i);
+    if (i == 0) {
+        ahead_pos_ = saved_pos;
+        ahead_tok_ = token;
+    }
+    *prob = h_guess_->prob;
+    *out_tok = h_guess_->token;
+    return true;
+#elif !defined(STRATA_GPU_METAL)
     (void) token;
     (void) i;
     (void) prob;

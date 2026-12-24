@@ -3711,6 +3711,12 @@ protected:
     void* ev_side_fork_ = nullptr;   ///< st_ -> side_st_ dependency event
     void* ev_side_done_ = nullptr;   ///< side_st_ -> st_ join event
     bool hip_sh_side_pending_ = false;  ///< SharedExpert running concurrently on side_st_ during decode moe_card
+#if defined(STRATA_USE_HIP)
+    int hip_ple_split_layers_ = 0;      ///< Layers before PLE (Layer 0) split into pre-graph to overlap CPU PLE gather
+    int hip_ple_phase_ = 0;             ///< 0=normal begin_step, 1=pre-Layer-0 (skip PLE), 2=post-Layer-0 (PLE only)
+    bool hip_ple_direct_ = false;       ///< True when direct-I/O PleReader is open (try_eval_full_graph falls back)
+    std::map<std::vector<int>, void*> hip_draft_graphs_;  ///< Cached HIP graphs for single-token MTP blk.40 steps
+#endif
     std::atomic<int64_t> swap_htod_bytes_{0};
     std::atomic<int64_t> swap_htod_count_{0};
     // A fixed, packed host subset. Entries are immutable until the follower has joined.

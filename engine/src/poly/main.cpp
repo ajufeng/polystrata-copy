@@ -1679,8 +1679,16 @@ struct Session {
 #endif
             float chain_prod_thresh = chain_thresh_env >= 0.0f ? chain_thresh_env : def_chain_thresh;
             const int mtp_cum_env = Guesses::mtp_cum_env();
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+            // On all-cached HIP, DraftCumTable::Mtp (tuned for RAM-spill) overly discounts calibrated Qwen4 MTP
+            // probabilities; fall through to cost-aware Guesses::wants()/takes() unless STRATA_POLY_MTP_CUM=1.
+            const bool use_mtp_cum =
+                !engine.guesses_at_once() &&
+                (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (!all_cached_now && block_window > kBlockWindow));
+#else
             const bool use_mtp_cum =
                 !engine.guesses_at_once() && (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
+#endif
             const uint64_t lev_seed = use_leviathan ? (s.seed != 0 ? (uint64_t) s.seed : rng()) : 0ull;
             struct DrawCtxGuard {
                 ~DrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
@@ -1983,7 +1991,13 @@ struct Session {
                         double ask_ms = 0.0;
                         int avail = 0;
                         if (use_prefetched) {
+#if defined(STRATA_USE_HIP)
+                            const Clock::time_point ft0 = Clock::now();
                             engine.finish_fused_draft();
+                            guesses.add_fused_wait_ms(ms_since(ft0));
+#else
+                            engine.finish_fused_draft();
+#endif
                             avail = std::min(max_d, engine.block_drafts());
                             for (int i = 0; i < avail; ++i) {
                                 d[i] = engine.block_token(i);
@@ -2000,10 +2014,20 @@ struct Session {
                                 dp[i] = engine.block_prob(i);
                             }
                         }
+#if defined(STRATA_USE_HIP)
+                        n_d = guesses.choose_block(dp, avail, ask_ms, df2_conf_cut, use_prefetched);
+#else
                         n_d = guesses.choose_block(dp, avail, ask_ms, df2_conf_cut);
+#endif
                         dcut_sent = n_d;
                     } else if (use_prefetched) {
+#if defined(STRATA_USE_HIP)
+                        const Clock::time_point ft0 = Clock::now();
                         engine.finish_fused_draft();
+                        guesses.add_fused_wait_ms(ms_since(ft0));
+#else
+                        engine.finish_fused_draft();
+#endif
                         const int avail = std::min(max_d, engine.block_drafts());
                         double df2_chain = 1.0;
                         for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
@@ -2572,9 +2596,16 @@ struct Session {
                     ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
                 }
                 const bool win_warmup = engine.stats().swapped_experts > round_swaps0;
+#if defined(STRATA_USE_HIP)
+                // HIP MEGA_GRAPH launches the next draft asynchronously on df2_->stream() (not inside window()'s
+                // sync_st); actual finish_fused_draft() wait was added to round_ask_ms_ above, so pass fused=false
+                // to avoid subtracting full standalone ask_ms_ from verify ms_[t] and over-drafting.
+                const bool end_fused = false;
+#else
+                const bool end_fused = engine.fused_draft_ready();
+#endif
                 policy.observe(use.lookup, use.t, right, match,
-                               guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready(),
-                                           win_warmup));
+                               guesses.end(use.t, right + 1, win_round_ms, win_recorded, end_fused, win_warmup));
                 if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;
@@ -4055,7 +4086,11 @@ int serve(Session& ss) {
         int64_t prefetched_pos = -1;
         void reset(int s, int max_t, double min_slope) {
             slot = s;
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+            guesses.soft_reset_for_request();
+#else
             guesses = Guesses{};
+#endif
             guesses.set_default_min_slope(min_slope);
             policy = strata::spec::DraftPolicy{max_t};
             prefetched = false;
@@ -4068,10 +4103,17 @@ int serve(Session& ss) {
         std::array<double, kBins> seen{};
         std::array<double, kBins> hit{};
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-        double draft_base_ms = 2.65;
-        double draft_per_slot_ms = 0.95;
-        double verify_base_ms = 13.5;
-        double verify_per_row_ms = 1.50;
+        enum : int { kMaxP = 8, kMaxR = 64, kMaxW = 8 };
+        double draft_base_ms = 1.50;
+        double draft_per_slot_ms = 0.50;
+        double verify_base_ms = 15.5;
+        double verify_per_slot_ms = 1.15;
+        double verify_per_row_ms = 0.60;
+        double verify_bias_ms = 0.0;
+        std::array<std::array<double, kMaxR + 1>, kMaxP + 1> v_ema{};
+        std::array<std::array<uint16_t, kMaxR + 1>, kMaxP + 1> v_seen{};
+        std::array<std::array<double, kMaxW + 1>, kMaxP + 1> d_ema{};
+        std::array<std::array<uint16_t, kMaxW + 1>, kMaxP + 1> d_seen{};
 #else
         double draft_base_ms = 3.2;
         double draft_per_slot_ms = 0.40;
@@ -4108,16 +4150,114 @@ int serve(Session& ss) {
                 hit[b] *= 0.5;
             }
         }
-        double verify_cost(int R) const {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-            // Concave HIP RDNA3 cost: R<=8 is MoE-expert + scalar-DP4A bound (~1.5 ms/row),
-            // while R>8 amortizes shared experts and engages INT8 WMMA (~0.75 ms/row).
-            const double r_lo = (double) std::min(R, 8);
-            const double r_hi = (double) std::max(0, R - 8);
-            return verify_base_ms + verify_per_row_ms * (r_lo + 0.50 * r_hi);
+        double fallback_verify_cost(int n_act, int R) const {
+            const int p = std::max(1, n_act);
+            const int extra = std::max(0, R - p);
+            return std::max(8.0, verify_base_ms + verify_bias_ms + verify_per_slot_ms * (double) p +
+                                     verify_per_row_ms * (double) extra);
+        }
+        double verify_cost(int n_act, int R) const {
+            if (n_act >= 1 && n_act <= kMaxP && R >= 1 && R <= kMaxR) {
+                if (v_seen[(size_t) n_act][(size_t) R] > 0) return v_ema[(size_t) n_act][(size_t) R];
+                int best_r = -1;
+                int best_dist = INT_MAX;
+                for (int r = 1; r <= kMaxR; ++r) {
+                    if (v_seen[(size_t) n_act][(size_t) r] > 0) {
+                        const int dist = std::abs(r - R);
+                        if (dist < best_dist) {
+                            best_dist = dist;
+                            best_r = r;
+                        }
+                    }
+                }
+                if (best_r > 0) {
+                    return std::max(8.0, v_ema[(size_t) n_act][(size_t) best_r] +
+                                             verify_per_row_ms * (double) (R - best_r));
+                }
+            }
+            return fallback_verify_cost(n_act, R);
+        }
+        double fallback_draft_cost(int n_act, int w) const {
+            const int p = std::max(1, n_act);
+            const int ww = std::max(1, w);
+            return std::max(0.5, draft_base_ms + draft_per_slot_ms * (double) (p - 1) * (0.55 + 0.22 * (double) ww));
+        }
+        double draft_cost(int n_act, int w = 2) const {
+            const int ww = std::clamp(w, 1, (int) kMaxW);
+            if (n_act >= 1 && n_act <= kMaxP) {
+                if (d_seen[(size_t) n_act][(size_t) ww] > 0) return d_ema[(size_t) n_act][(size_t) ww];
+                int best_w = -1;
+                int best_dist = INT_MAX;
+                for (int cw = 1; cw <= kMaxW; ++cw) {
+                    if (d_seen[(size_t) n_act][(size_t) cw] > 0) {
+                        const int dist = std::abs(cw - ww);
+                        if (dist < best_dist) {
+                            best_dist = dist;
+                            best_w = cw;
+                        }
+                    }
+                }
+                if (best_w > 0) {
+                    const double scale =
+                        fallback_draft_cost(n_act, ww) / std::max(0.5, fallback_draft_cost(n_act, best_w));
+                    return std::max(0.5, d_ema[(size_t) n_act][(size_t) best_w] * scale);
+                }
+            }
+            return fallback_draft_cost(n_act, ww);
+        }
+        void observe_verify(int n_act, int R, double ms, bool recorded = false) {
+            if (recorded || n_act <= 0 || R <= 0 || ms <= 2.0 || ms > 80.0) return;
+            const double fb = fallback_verify_cost(n_act, R);
+            if (n_act <= kMaxP && R <= kMaxR) {
+                uint16_t& cnt = v_seen[(size_t) n_act][(size_t) R];
+                double& ema = v_ema[(size_t) n_act][(size_t) R];
+                if (cnt == 0) {
+                    if (ms > std::max(60.0, 1.60 * fb)) return;
+                    ema = std::min(ms, 1.45 * fb);
+                    cnt = 1;
+                } else {
+                    const double clamped = std::min(ms, 1.60 * ema);
+                    ema += 0.20 * (clamped - ema);
+                    if (cnt < 65000) ++cnt;
+                }
+                for (int r2 = 1; r2 <= kMaxR; ++r2) {
+                    if (r2 == R || v_seen[(size_t) n_act][(size_t) r2] < 2 || cnt < 2) continue;
+                    const double obs_slope = (ema - v_ema[(size_t) n_act][(size_t) r2]) / (double) (R - r2);
+                    if (obs_slope > 0.05 && obs_slope < 2.0) {
+                        verify_per_row_ms =
+                            std::clamp(verify_per_row_ms + 0.08 * (obs_slope - verify_per_row_ms), 0.20, 1.20);
+                    }
+                    break;
+                }
+                if (cnt >= 2) {
+                    const double base_fb = verify_base_ms + verify_per_slot_ms * (double) n_act +
+                                           verify_per_row_ms * (double) std::max(0, R - n_act);
+                    verify_bias_ms = std::clamp(verify_bias_ms + 0.05 * ((ema - base_fb) - verify_bias_ms), -4.0, 20.0);
+                }
+            }
+        }
+        void observe_draft(int n_act, int w, double ms) {
+            if (n_act <= 0 || ms <= 0.2 || ms > 35.0) return;
+            const int ww = std::clamp(w, 1, (int) kMaxW);
+            const double fb = fallback_draft_cost(n_act, ww);
+            if (n_act <= kMaxP) {
+                uint16_t& cnt = d_seen[(size_t) n_act][(size_t) ww];
+                double& ema = d_ema[(size_t) n_act][(size_t) ww];
+                if (cnt == 0) {
+                    if (ms > std::max(30.0, 2.20 * fb)) return;
+                    ema = std::min(ms, 1.80 * fb);
+                    cnt = 1;
+                } else {
+                    const double clamped = std::min(ms, 1.80 * ema);
+                    ema += 0.20 * (clamped - ema);
+                    if (cnt < 65000) ++cnt;
+                }
+            }
+        }
 #else
+        double verify_cost(int R) const {
             return verify_base_ms + verify_per_row_ms * (double) R;
-#endif
         }
         double draft_cost(int n_act) const {
             return draft_base_ms + draft_per_slot_ms * (double) std::max(0, n_act - 1);
@@ -4128,11 +4268,7 @@ int serve(Session& ss) {
             const double err = ms - pred;
             verify_base_ms = std::clamp(verify_base_ms + 0.04 * err, 8.0, 40.0);
             if (R >= 4) {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-                verify_per_row_ms = std::clamp(verify_per_row_ms + 0.008 * err, 0.80, 2.50);
-#else
                 verify_per_row_ms = std::clamp(verify_per_row_ms + 0.002 * err, 0.35, 2.5);
-#endif
             }
         }
         void observe_draft(int n_act, double ms) {
@@ -4144,6 +4280,7 @@ int serve(Session& ss) {
                 draft_per_slot_ms = std::clamp(draft_per_slot_ms + 0.02 * err, 0.05, 3.0);
             }
         }
+#endif
     } batch_df2_adapt;
     auto sync_slot_sam = [](Slot& sl) {
         if (!sl.sam) sl.sam = std::make_unique<strata::poly::ContextSuffixAutomaton>();
@@ -4407,9 +4544,13 @@ int serve(Session& ss) {
                     ~RestoreBound() { rebind(); }
                 } restore_bound{bind_cur};
                 engine.bind(seq);
-
-                const Clock::time_point round = Clock::now();
                 Sampler& sp = samplers[b];
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                // Stay bound to `seq` across consecutive lone-slot rounds while no stdin command arrives:
+                // eliminates 2x per-round park_bound()/take_bound()/alloc_caches() and keeps full_graph_synced_=true.
+                for (;;) {
+#endif
+                const Clock::time_point round = Clock::now();
                 const char* fin = nullptr;
                 auto emit_tok = [&](int32_t tok) -> bool {
                     ++sl.produced;
@@ -4501,6 +4642,13 @@ int serve(Session& ss) {
                         }
                         std::fflush(stdout);
                         maybe_emit_cache();
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                        if (!fin && sl.active && !sl.stop && !sl.think_budget && (sl.max_new - sl.produced) >= 2 &&
+                            (long long) sl.held.size() + most + 1 <= engine.max_context() && !lines.has_waiting() &&
+                            !engine.basinkv_paged()) {
+                            continue;
+                        }
+#endif
                         return true;
                     }
 
@@ -4605,6 +4753,14 @@ int serve(Session& ss) {
                                 }
                                 std::fflush(stdout);
                                 maybe_emit_cache();
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                                if (!fin && sl.active && !sl.stop && !sl.think_budget &&
+                                    (sl.max_new - sl.produced) >= 2 &&
+                                    (long long) sl.held.size() + most + 1 <= engine.max_context() &&
+                                    !lines.has_waiting() && !engine.basinkv_paged()) {
+                                    continue;
+                                }
+#endif
                                 return true;
                             }
                         }
@@ -4656,6 +4812,11 @@ int serve(Session& ss) {
                             double ask_ms = 0.0;
                             int avail = 0;
                             if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
+#if defined(STRATA_USE_HIP)
+                                const Clock::time_point ft0 = Clock::now();
+                                engine.finish_fused_draft();
+                                solo_df2.guesses.add_fused_wait_ms(ms_since(ft0));
+#endif
                                 did_draft = true;
                                 avail = std::min(max_d, engine.block_drafts());
                                 for (int i = 0; i < avail; ++i) {
@@ -4673,9 +4834,19 @@ int serve(Session& ss) {
                                     dp[i] = engine.block_prob(i);
                                 }
                             }
+#if defined(STRATA_USE_HIP)
+                            const bool solo_prefetched = have_prefetched && solo_df2.guesses.has_ask_ms();
+                            n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut, solo_prefetched);
+#else
                             n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut);
+#endif
                             dcut_sent = n_d;
                         } else if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
+#if defined(STRATA_USE_HIP)
+                            const Clock::time_point ft0 = Clock::now();
+                            engine.finish_fused_draft();
+                            solo_df2.guesses.add_fused_wait_ms(ms_since(ft0));
+#endif
                             did_draft = max_d > 0;
                             const int avail = std::min(max_d, engine.block_drafts());
                             double df2_chain = 1.0;
@@ -4759,6 +4930,13 @@ int serve(Session& ss) {
                         }
                         std::fflush(stdout);
                         maybe_emit_cache();
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                        if (!fin && sl.active && !sl.stop && !sl.think_budget && (sl.max_new - sl.produced) >= 2 &&
+                            (long long) sl.held.size() + most + 1 <= engine.max_context() && !lines.has_waiting() &&
+                            !engine.basinkv_paged()) {
+                            continue;
+                        }
+#endif
                         return true;
                     }
 
@@ -4831,8 +5009,12 @@ int serve(Session& ss) {
                     sl.drafts_acc += acc_step;
                     if (!solo_sam_copy) {
                         if (use_dcut && dcut_sent > 0) solo_df2.guesses.observe_block(use.t - 1, right);
-                        solo_df2.policy.observe(false, use.t, right, 0,
-                                                count(use.t, kept_n, engine.fused_draft_ready()));
+#if defined(STRATA_USE_HIP)
+                        const bool solo_end_fused = false;
+#else
+                        const bool solo_end_fused = engine.fused_draft_ready();
+#endif
+                        solo_df2.policy.observe(false, use.t, right, 0, count(use.t, kept_n, solo_end_fused));
                     }
                     if (more && engine.fused_draft_ready()) {
                         solo_df2.prefetched = true;
@@ -4852,6 +5034,13 @@ int serve(Session& ss) {
                     }
                     std::fflush(stdout);
                     maybe_emit_cache();
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                    if (!fin && sl.active && !sl.stop && !sl.think_budget && (sl.max_new - sl.produced) >= 2 &&
+                        (long long) sl.held.size() + most + 1 <= engine.max_context() && !lines.has_waiting() &&
+                        !engine.basinkv_paged()) {
+                        continue;
+                    }
+#endif
                     return true;
                 } catch (const strata::poly::BasinKvBlockLost& e) {
                     flush_solo_df2_decode_window(true);
@@ -4907,6 +5096,9 @@ int serve(Session& ss) {
                     std::fflush(stdout);
                     return false;
                 }
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                }
+#endif
             }
         }
         solo_df2.prefetched = false;
@@ -5347,13 +5539,14 @@ int serve(Session& ss) {
             }
             auto max_neural_draft_for = [&](int slots_p) -> int {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-                if (slots_p <= 2) return std::min(block_cap, 3);  // keep C=2 within R<=8 (dp4a<8> + k2048_lds, no W=4/5 overshoot)
-                if (slots_p >= 4) return std::min(block_cap, 2);  // keep C=4/6/8 at W<=2 (R=12/18/24 < kStageRows(32), peak WMMA lockstep)
+                if (slots_p <= 2) return std::min(block_cap, 3);  // C=2: W<=3 -> R<=8 (moe_grouped<8> + k2048_lds + vhead<8>)
+                if (slots_p <= 4) return std::min(block_cap, 3);  // C=4: W<=3 -> R<=16 (exact 16-row WMMA tiles + vhead<16>)
+                return std::min(block_cap, 1);                    // C=6/8: W=1 -> R=12/16 (single 16-row WMMA tile; avoids 2nd tile spill)
 #else
                 if (slots_p <= 2) return std::min(block_cap, 5);
                 if (slots_p <= 4) return std::min(block_cap, 4);
-#endif
                 return std::min(block_cap, 3);
+#endif
             };
             const int neural_w_cap = std::min({max_neural_draft_for(P), row_w_cap, room_min});
 
@@ -5438,7 +5631,11 @@ int serve(Session& ss) {
                         if (engine.draft_batch_df2(pre_seqs.data(), pre_anc.data(), pre_pos0.data(), pre_nnew.data(),
                                                    n_pre, draft_w, pre_d.data(), pre_p.data(), false, nullptr)) {
                             pre_ms = ms_since(td0);
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                            batch_df2_adapt.observe_draft(n_pre, draft_w, pre_ms);
+#else
                             batch_df2_adapt.observe_draft(n_pre, pre_ms);
+#endif
                             for (int j = 0; j < n_pre; ++j) {
                                 Slot& sl = slots[pre_b[(size_t) j]];
                                 for (int d = 0; d < draft_w; ++d) {
@@ -5469,14 +5666,17 @@ int serve(Session& ss) {
                     } else {
                         // Calibrated adaptive verification width over graph-friendly buckets {1, 2, 3, 4, 5, 7}.
                         static constexpr int kAdaptW[] = {1, 2, 3, 4, 5, 7};
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
                         const double d_ms = batch_df2_adapt.draft_cost(n_act);
+#endif
                         double best_rate = -1.0;
                         int best_w = std::min(2, draft_w);
                         for (int cand_w : kAdaptW) {
                             if (cand_w > draft_w) break;
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-                            // On HIP C=4, avoid dipping to W=1 (R=8 scalar DP4A vs W=2 R=12 WMMA):
-                            // keeps all rounds inside the same WMMA kernel and avoids low-util W=1 rounds.
+                            // On HIP C=2, pin to W=3 (R=8 stays inside moe_grouped<8> + k2048_lds + vhead<8>);
+                            // on C=4, avoid dipping to W=1 (keeps rounds in W=2..3, R=12/16 WMMA).
+                            if (P == 2 && cand_w < 3 && draft_w >= 3) continue;
                             if (P == 4 && cand_w < 2 && draft_w >= 2) continue;
 #endif
                             double expect = 0.0;
@@ -5492,7 +5692,12 @@ int serve(Session& ss) {
                                 expect += e_i;
                             }
                             const int R_cand = P * (1 + cand_w);
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                            const double d_ms = batch_df2_adapt.draft_cost(n_act, cand_w);
+                            const double rate = expect / (d_ms + batch_df2_adapt.verify_cost(P, R_cand));
+#else
                             const double rate = expect / (d_ms + batch_df2_adapt.verify_cost(R_cand));
+#endif
                             if (rate > best_rate) {
                                 best_rate = rate;
                                 best_w = cand_w;
@@ -5555,6 +5760,9 @@ int serve(Session& ss) {
                 }
 
                 const Clock::time_point tv0 = Clock::now();
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                (void) engine.took_record();   // drain stale prefill record flag before timed step_batch
+#endif
                 bool reclaimed_df2 = false;
             retry_step_df2:
                 try {
@@ -5636,7 +5844,12 @@ int serve(Session& ss) {
 
                 // Per-slot verify (parallel across slots for non-greedy/grammar, direct for fast greedy).
                 const double verify_ms = ms_since(tv0);
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                const bool step_recorded = engine.took_record();
+                batch_df2_adapt.observe_verify(P, P * (1 + W), verify_ms, step_recorded);
+#else
                 batch_df2_adapt.observe_verify(P * (1 + W), verify_ms);
+#endif
                 struct VerifyRes {
                     std::array<int32_t, 64> toks{};
                     int n_toks = 0;
@@ -5892,7 +6105,11 @@ int serve(Session& ss) {
                                                    true, post_first.data())) {
                             post_ms = ms_since(td1);
                             post_nd = next_w;
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                            batch_df2_adapt.observe_draft(n_post, next_w, post_ms);
+#else
                             batch_df2_adapt.observe_draft(n_post, post_ms);
+#endif
                             for (int j = 0; j < n_post; ++j) {
                                 Slot& sl = slots[post_b[(size_t) j]];
                                 for (int d = 0; d < next_w; ++d) {

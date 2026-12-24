@@ -6898,7 +6898,7 @@ double Engine::default_dcut_min_slope() const noexcept {
 #if defined(STRATA_GPU_METAL)
     return solo_df2_chain_tuned() ? 0.05 : 0.16;
 #elif defined(STRATA_POLY_HIP_F16_WMMA)
-    return 0.20;
+    return 0.22;
 #else
     return 0.16;
 #endif
@@ -7287,6 +7287,9 @@ void Engine::drop_all_recordings() {
     full_window_passes_.clear();
     step_passes_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
+#if defined(STRATA_USE_HIP)
+    hip_draft_graphs_.clear();
+#endif
     rec_made_.clear();
     tail_ = tail_picks_ = tail_picks_logits_ = nullptr;
     for (Seq& q : seqs_) {
@@ -28692,6 +28695,9 @@ size_t Engine::drop_recordings() {
     st_host_srcs_idle_ = false;
 #endif
     drop_map(step_passes_);
+#if defined(STRATA_USE_HIP)
+    drop_map(hip_draft_graphs_);
+#endif
     drop(tail_);
     drop(tail_picks_);
     drop(tail_picks_logits_);
@@ -29561,6 +29567,9 @@ void Engine::run(const int32_t* tokens, int n) {
                 if (!g) return;
                 graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
                 rec_made_.erase(g);
+#if defined(STRATA_USE_HIP)
+                sync_st("a recording");
+#endif
                 ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
                 g = nullptr;
             };
@@ -30415,7 +30424,43 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     } clear{rows_of_};
     rows_of_ = rows.data();
     n_rows_of_ = R;
+#if defined(STRATA_USE_HIP)
+    const bool hip_defer_ple = hip_ple_split_layers_ > 0 && opt_.batch > 0 && R >= 4 && R < moe_stage_min_rows();
+    bool hip_ple_pending = hip_defer_ple;
+    struct HipPlePhaseReset {
+        int& phase;
+        ~HipPlePhaseReset() { phase = 0; }
+    } hip_ple_phase_reset{hip_ple_phase_};
+    const auto finish_hip_ple = [&] {
+        if (!hip_ple_pending) return;
+        hip_ple_pending = false;
+        const Row* prev_rows = rows_of_;
+        const int prev_n = n_rows_of_;
+        rows_of_ = rows.data();
+        n_rows_of_ = R;
+        hip_ple_phase_ = 2;
+        try {
+            begin_step(rtok.data(), R);
+        } catch (...) {
+            hip_ple_phase_ = 0;
+            rows_of_ = prev_rows;
+            n_rows_of_ = prev_n;
+            throw;
+        }
+        hip_ple_phase_ = 0;
+        rows_of_ = prev_rows;
+        n_rows_of_ = prev_n;
+    };
+    if (hip_defer_ple) {
+        hip_ple_phase_ = 1;
+        begin_step(rtok.data(), R);
+        hip_ple_phase_ = 0;
+    } else {
+        begin_step(rtok.data(), R);
+    }
+#else
     begin_step(rtok.data(), R);
+#endif
     rows_of_ = nullptr;
 
 #if defined(STRATA_GPU_METAL)
@@ -30507,6 +30552,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
 #else
         constexpr size_t kMaxWholeStepWinGraphs = 64;
 #endif
+#if !defined(STRATA_USE_HIP)
         const auto existing_it = step_passes_.find(wkey);
         const bool was_cached = (existing_it != step_passes_.end() && existing_it->second != nullptr);
         if (!was_cached && step_passes_.size() >= kMaxWholeStepWinGraphs) {
@@ -30533,6 +30579,187 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                 ++step_dropped_;
             }
         }
+#else
+        const int hip_split = (!tail_by_rows() && hip_defer_ple) ? hip_ple_split_layers_ : 0;
+        const auto destroy_step_win_graph = [&](void* g) {
+            if (!g) return;
+            graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+            step_used_.erase(g);
+            rec_made_.erase(g);
+            sync_st("a step_windows recording");
+            ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step_windows recording");
+        };
+        if (hip_split > 0) {
+            int post_start_il = lo_;
+            for (int d = 0; d < hip_split && post_start_il < hi_; ++d) post_start_il = next_layer(post_start_il);
+            // Distinct keys from warm single-graph `wkey`: pre uses INT_MIN+1, post uses INT_MIN.
+            std::vector<int> wkey_pre = wkey;
+            wkey_pre.push_back(INT_MIN + 1);
+            std::vector<int> wkey_post = wkey;
+            wkey_post.push_back(INT_MIN);
+            const auto win_range_work = [&](int start_il, int max_layers, bool do_logits) {
+                return [&, start_il, max_layers, do_logits] {
+                    struct RowsClear {
+                        const Row*& p;
+                        bool& chunk_end;
+                        ~RowsClear() {
+                            p = nullptr;
+                            chunk_end = false;
+                        }
+                    } rows_clear{rows_of_, whole_chunk_end_};
+                    whole_chunk_end_ = false;
+                    int il = start_il;
+                    for (int done = 0; il < hi_ && done < max_layers; ++done, il = next_layer(il)) {
+                        whole_chunk_end_ = (max_layers < INT_MAX && done + 1 == max_layers);
+                        Layer& L = layers_[(size_t) il];
+                        rows_of_ = rows.data();
+                        n_rows_of_ = R;
+                        layer_head(L, il, R);
+                        if (!tail_by_rows() || !L.moe) rows_of_ = nullptr;
+                        if (!L.moe) continue;
+                        moe_shared(L, il, R);
+                        moe_card(L, il, R);
+                        layer_tail(L, il, R);
+                        rows_of_ = nullptr;
+                    }
+                    if (do_logits) logits_rows(0, R);
+                };
+            };
+            auto it_pre = step_passes_.find(wkey_pre);
+            auto it_post = step_passes_.find(wkey_post);
+            const bool hit = it_pre != step_passes_.end() && it_pre->second != nullptr &&
+                             it_post != step_passes_.end() && it_post->second != nullptr;
+            constexpr size_t kMaxSplitWinGraphs = 2 * kMaxWholeStepWinGraphs;
+            while (!hit && step_passes_.size() + 2 > kMaxSplitWinGraphs) {
+                auto victim_it = step_passes_.end();
+                uint64_t oldest = UINT64_MAX;
+                for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                    if (it->first.empty() || it->first[0] >= 0) continue;
+                    if (it->first == wkey_pre || it->first == wkey_post) continue;
+                    const auto u = step_used_.find(it->second);
+                    const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                    if (seen < oldest) {
+                        oldest = seen;
+                        victim_it = it;
+                    }
+                }
+                if (victim_it == step_passes_.end()) break;
+                std::vector<int> sib = victim_it->first;
+                bool has_sib = false;
+                if (!sib.empty() && sib.back() == INT_MIN) {
+                    sib.back() = INT_MIN + 1;
+                    has_sib = true;
+                } else if (!sib.empty() && sib.back() == INT_MIN + 1) {
+                    sib.back() = INT_MIN;
+                    has_sib = true;
+                }
+                void* g1 = victim_it->second;
+                step_passes_.erase(victim_it);
+                destroy_step_win_graph(g1);
+                ++step_dropped_;
+                if (has_sib) {
+                    if (auto sit = step_passes_.find(sib); sit != step_passes_.end()) {
+                        void* g2 = sit->second;
+                        step_passes_.erase(sit);
+                        destroy_step_win_graph(g2);
+                        ++step_dropped_;
+                    }
+                }
+            }
+            void*& pre = step_passes_[wkey_pre];
+            void*& post = step_passes_[wkey_post];
+            std::function<void()> post_work;
+            if (!pre || !post) {
+                destroy_step_win_graph(pre);
+                pre = nullptr;
+                destroy_step_win_graph(post);
+                post = nullptr;
+                pre = record(win_range_work(lo_, hip_split, false));
+                const double pre_rec_ms = last_record_call_ms_;
+                post_work = win_range_work(post_start_il, INT_MAX, true);
+                post = record(post_work, false);
+                if (pre || post) {
+                    last_step_recorded_ = true;
+                    last_step_record_ms_ = pre_rec_ms + last_record_call_ms_;
+                }
+            }
+            if (pre) {
+                step_used_[pre] = step_no_;
+                on_graph_launch();
+                launch_graph(pre, "step_windows pre graph");
+            }
+            finish_hip_ple();
+            if (post) {
+                step_used_[post] = step_no_;
+                on_graph_launch();
+                launch_graph(post, "step_windows post graph");
+            } else if (post_work) {
+                run_direct(post_work);
+            }
+        } else {
+            finish_hip_ple();
+            const auto existing_it = step_passes_.find(wkey);
+            const bool was_cached = (existing_it != step_passes_.end() && existing_it->second != nullptr);
+            constexpr size_t kMaxSplitWinGraphs = 2 * kMaxWholeStepWinGraphs;
+            if (!was_cached && step_passes_.size() >= kMaxSplitWinGraphs) {
+                auto victim_it = step_passes_.end();
+                uint64_t oldest = UINT64_MAX;
+                for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                    if (it->first.empty() || it->first[0] >= 0) continue;
+                    const auto u = step_used_.find(it->second);
+                    const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                    if (seen < oldest) {
+                        oldest = seen;
+                        victim_it = it;
+                    }
+                }
+                if (victim_it != step_passes_.end()) {
+                    std::vector<int> sib = victim_it->first;
+                    bool has_sib = false;
+                    if (!sib.empty() && sib.back() == INT_MIN) {
+                        sib.back() = INT_MIN + 1;
+                        has_sib = true;
+                    } else if (!sib.empty() && sib.back() == INT_MIN + 1) {
+                        sib.back() = INT_MIN;
+                        has_sib = true;
+                    }
+                    void* g = victim_it->second;
+                    step_passes_.erase(victim_it);
+                    destroy_step_win_graph(g);
+                    ++step_dropped_;
+                    if (has_sib) {
+                        if (auto sit = step_passes_.find(sib); sit != step_passes_.end()) {
+                            void* g2 = sit->second;
+                            step_passes_.erase(sit);
+                            destroy_step_win_graph(g2);
+                            ++step_dropped_;
+                        }
+                    }
+                }
+            }
+            if (tail_by_rows()) {
+                if (step_replay(step_passes_, wkey, whole_work) && !was_cached) {
+                    last_step_recorded_ = true;
+                    last_step_record_ms_ = last_record_call_ms_;
+                }
+            } else {
+                void*& pass = step_passes_[wkey];
+                if (!pass) {
+                    pass = record(whole_work);
+                    if (pass) {
+                        last_step_recorded_ = true;
+                        last_step_record_ms_ = last_record_call_ms_;
+                    }
+                }
+                if (pass) {
+                    step_used_[pass] = step_no_;
+                    on_graph_launch();
+                    launch_graph(pass, "layer graph");
+                }
+            }
+        }
+#endif
+#if !defined(STRATA_USE_HIP)
         if (tail_by_rows()) {
             if (step_replay(step_passes_, wkey, whole_work) && !was_cached) {
                 last_step_recorded_ = true;
@@ -30553,9 +30780,13 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                 ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
             }
         }
+#endif
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
     } else {
+#if defined(STRATA_USE_HIP)
+        finish_hip_ple();
+#endif
 #if defined(STRATA_GPU_METAL)
         bool eager_wave = poly::metal_step_parallel_wave_enabled() && !opt_.dump && !replay && card && !bell_ && batch_heads();
         for (int il = lo_; il < hi_ && eager_wave; ++il) {
@@ -31000,7 +31231,44 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         rows_of_ = rows.data();
         n_rows_of_ = R;
     }
+#if defined(STRATA_USE_HIP)
+    const bool hip_defer_ple =
+        hip_ple_split_layers_ > 0 && opt_.batch > 0 && batch_heads() && R >= 4 && R < moe_stage_min_rows();
+    bool hip_ple_pending = hip_defer_ple;
+    struct HipPlePhaseReset {
+        int& phase;
+        ~HipPlePhaseReset() { phase = 0; }
+    } hip_ple_phase_reset{hip_ple_phase_};
+    const auto finish_hip_ple = [&] {
+        if (!hip_ple_pending) return;
+        hip_ple_pending = false;
+        const Row* prev_rows = rows_of_;
+        const int prev_n = n_rows_of_;
+        rows_of_ = rows.data();
+        n_rows_of_ = R;
+        hip_ple_phase_ = 2;
+        try {
+            begin_step(rtok.data(), R);
+        } catch (...) {
+            hip_ple_phase_ = 0;
+            rows_of_ = prev_rows;
+            n_rows_of_ = prev_n;
+            throw;
+        }
+        hip_ple_phase_ = 0;
+        rows_of_ = prev_rows;
+        n_rows_of_ = prev_n;
+    };
+    if (hip_defer_ple) {
+        hip_ple_phase_ = 1;
+        begin_step(rtok.data(), R);
+        hip_ple_phase_ = 0;
+    } else {
+        begin_step(rtok.data(), R);
+    }
+#else
     begin_step(rtok.data(), R);
+#endif
     rows_of_ = nullptr;
     for (int i = 0; i < R; ++i) on_seq_write(rseq[(size_t) i], at[(size_t) i] + 1);
     std::vector<int> key;
@@ -31406,6 +31674,175 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 logits_rows(0, R);
             };
         constexpr size_t kMaxWholeStepGraphs = 16;
+#if defined(STRATA_USE_HIP)
+        const int hip_split = (!tail_by_rows() && !bell_ && hip_defer_ple) ? hip_ple_split_layers_ : 0;
+        const auto destroy_step_graph = [&](void* g) {
+            if (!g) return;
+            graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+            step_used_.erase(g);
+            rec_made_.erase(g);
+            sync_st("a step's recording");
+            ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step's recording");
+        };
+        constexpr size_t kMaxSplitStepGraphs = 2 * kMaxWholeStepGraphs;
+        if (hip_split > 0) {
+            int post_start_il = lo_;
+            for (int d = 0; d < hip_split && post_start_il < hi_; ++d) post_start_il = next_layer(post_start_il);
+            // Distinct keys from warm single-graph `wkey`: pre uses INT_MIN+1, post uses INT_MIN.
+            std::vector<int> wkey_pre = wkey;
+            wkey_pre.push_back(INT_MIN + 1);
+            std::vector<int> wkey_post = wkey;
+            wkey_post.push_back(INT_MIN);
+            const auto step_range_work = [&](int start_il, int max_layers, bool do_logits) {
+                return [&, start_il, max_layers, do_logits] {
+                    struct Whole {
+                        bool& on;
+                        bool& chunk_end;
+                        bool pdl;
+                        ~Whole() {
+                            on = false;
+                            chunk_end = false;
+                            whole_pdl_scope() = pdl;
+                        }
+                    } whole_rec{whole_rec_, whole_chunk_end_, whole_pdl_scope()};
+                    whole_rec_ = whole_step_rec();
+                    whole_chunk_end_ = false;
+                    whole_pdl_scope() = whole_pdl();
+                    int prev_il = -1, prev_pass = 0;
+                    int il = start_il;
+                    for (int done = 0; il < hi_ && done < max_layers; ++done, il = next_layer(il)) {
+                        whole_chunk_end_ = (max_layers < INT_MAX && done + 1 == max_layers);
+                        Layer& L = layers_[(size_t) il];
+                        rows_of_ = rows.data();
+                        n_rows_of_ = R;
+                        layer_head(L, il, R);
+                        if (!tail_by_rows() || !L.moe) rows_of_ = nullptr;
+                        if (!L.moe) continue;
+                        moe_shared(L, il, R);
+                        moe_card(L, il, R, false, prev_il, prev_pass, false, false);
+                        prev_il = il;
+                        prev_pass = current_pass();
+                        layer_tail(L, il, R);
+                        rows_of_ = nullptr;
+                    }
+                    if (do_logits) logits_rows(0, R);
+                };
+            };
+            auto it_pre = step_passes_.find(wkey_pre);
+            auto it_post = step_passes_.find(wkey_post);
+            const bool hit = it_pre != step_passes_.end() && it_pre->second != nullptr &&
+                             it_post != step_passes_.end() && it_post->second != nullptr;
+            while (!hit && step_passes_.size() + 2 > kMaxSplitStepGraphs) {
+                auto victim_it = step_passes_.end();
+                uint64_t oldest = UINT64_MAX;
+                for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                    if (it->first == wkey_pre || it->first == wkey_post) continue;
+                    const auto u = step_used_.find(it->second);
+                    const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                    if (seen < oldest) {
+                        oldest = seen;
+                        victim_it = it;
+                    }
+                }
+                if (victim_it == step_passes_.end()) break;
+                std::vector<int> sib = victim_it->first;
+                bool has_sib = false;
+                if (!sib.empty() && sib.back() == INT_MIN) {
+                    sib.back() = INT_MIN + 1;
+                    has_sib = true;
+                } else if (!sib.empty() && sib.back() == INT_MIN + 1) {
+                    sib.back() = INT_MIN;
+                    has_sib = true;
+                }
+                void* g1 = victim_it->second;
+                step_passes_.erase(victim_it);
+                destroy_step_graph(g1);
+                ++step_dropped_;
+                if (has_sib) {
+                    if (auto sit = step_passes_.find(sib); sit != step_passes_.end()) {
+                        void* g2 = sit->second;
+                        step_passes_.erase(sit);
+                        destroy_step_graph(g2);
+                        ++step_dropped_;
+                    }
+                }
+            }
+            void*& pre = step_passes_[wkey_pre];
+            void*& post = step_passes_[wkey_post];
+            std::function<void()> post_work;
+            if (!pre || !post) {
+                destroy_step_graph(pre);
+                pre = nullptr;
+                destroy_step_graph(post);
+                post = nullptr;
+                pre = record(step_range_work(lo_, hip_split, false));
+                post_work = step_range_work(post_start_il, INT_MAX, true);
+                post = record(post_work, false);
+            }
+            if (pre) {
+                step_used_[pre] = step_no_;
+                on_graph_launch();
+                launch_graph(pre, "step pre graph");
+            }
+            finish_hip_ple();
+            if (post) {
+                step_used_[post] = step_no_;
+                on_graph_launch();
+                launch_graph(post, "step post graph");
+            } else if (post_work) {
+                run_direct(post_work);
+            }
+        } else {
+            finish_hip_ple();
+            if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxSplitStepGraphs) {
+                auto victim_it = step_passes_.end();
+                uint64_t oldest = UINT64_MAX;
+                for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                    const auto u = step_used_.find(it->second);
+                    const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                    if (seen < oldest) {
+                        oldest = seen;
+                        victim_it = it;
+                    }
+                }
+                if (victim_it != step_passes_.end()) {
+                    std::vector<int> sib = victim_it->first;
+                    bool has_sib = false;
+                    if (!sib.empty() && sib.back() == INT_MIN) {
+                        sib.back() = INT_MIN + 1;
+                        has_sib = true;
+                    } else if (!sib.empty() && sib.back() == INT_MIN + 1) {
+                        sib.back() = INT_MIN;
+                        has_sib = true;
+                    }
+                    void* g = victim_it->second;
+                    step_passes_.erase(victim_it);
+                    destroy_step_graph(g);
+                    ++step_dropped_;
+                    if (has_sib) {
+                        if (auto sit = step_passes_.find(sib); sit != step_passes_.end()) {
+                            void* g2 = sit->second;
+                            step_passes_.erase(sit);
+                            destroy_step_graph(g2);
+                            ++step_dropped_;
+                        }
+                    }
+                }
+            }
+            if (tail_by_rows()) {
+                if (step_replay(step_passes_, wkey, whole_work) && bell_) bell_pending_ = true;
+            } else {
+                void*& pass = step_passes_[wkey];
+                if (!pass) pass = record(whole_work);
+                if (pass) {
+                    step_used_[pass] = step_no_;
+                    on_graph_launch();
+                    launch_graph(pass, "layer graph");
+                    if (bell_) bell_pending_ = true;
+                }
+            }
+        }
+#else
         if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxWholeStepGraphs) {
             auto victim_it = step_passes_.end();
             uint64_t oldest = UINT64_MAX;
@@ -31439,12 +31876,16 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 if (bell_) bell_pending_ = true;
             }
         }
+#endif
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
         out_done[0] = out_done[1] = true;
         if (bell_) bell_serve();
 #endif
     }
+#if defined(STRATA_USE_HIP)
+    finish_hip_ple();
+#endif
     bool direct_bell = false;
 #if defined(STRATA_GPU_METAL)
     if (!whole && card && batch_heads() && !tail_by_rows()) {
@@ -32303,7 +32744,43 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
     } clear{rows_of_};
     rows_of_ = rows.data();
     n_rows_of_ = R;
+#if defined(STRATA_USE_HIP)
+    const bool hip_defer_ple = hip_ple_split_layers_ > 0 && opt_.batch > 0 && R >= 4 && R < moe_stage_min_rows();
+    bool hip_ple_pending = hip_defer_ple;
+    struct HipPlePhaseReset {
+        int& phase;
+        ~HipPlePhaseReset() { phase = 0; }
+    } hip_ple_phase_reset{hip_ple_phase_};
+    const auto finish_hip_ple = [&] {
+        if (!hip_ple_pending) return;
+        hip_ple_pending = false;
+        const Row* prev_rows = rows_of_;
+        const int prev_n = n_rows_of_;
+        rows_of_ = rows.data();
+        n_rows_of_ = R;
+        hip_ple_phase_ = 2;
+        try {
+            begin_step(rtok.data(), R);
+        } catch (...) {
+            hip_ple_phase_ = 0;
+            rows_of_ = prev_rows;
+            n_rows_of_ = prev_n;
+            throw;
+        }
+        hip_ple_phase_ = 0;
+        rows_of_ = prev_rows;
+        n_rows_of_ = prev_n;
+    };
+    if (hip_defer_ple) {
+        hip_ple_phase_ = 1;
+        begin_step(rtok.data(), R);
+        hip_ple_phase_ = 0;
+    } else {
+        begin_step(rtok.data(), R);
+    }
+#else
     begin_step(rtok.data(), R);
+#endif
     rows_of_ = nullptr;
     for (int i = 0; i < R; ++i) on_seq_write(rseq[(size_t) i], at[(size_t) i] + 1);
 
@@ -32375,6 +32852,171 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
             logits_rows(0, R);
         };
         constexpr size_t kMaxBatchStepGraphs = 64;
+#if defined(STRATA_USE_HIP)
+        const int hip_split = (!bell_ && hip_defer_ple) ? hip_ple_split_layers_ : 0;
+        const auto destroy_batch_graph = [&](void* g) {
+            if (!g) return;
+            graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+            step_used_.erase(g);
+            rec_made_.erase(g);
+            sync_st("a step_batch recording");
+            ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step_batch recording");
+        };
+        constexpr size_t kMaxSplitBatchGraphs = 2 * kMaxBatchStepGraphs;
+        if (hip_split > 0) {
+            int post_start_il = lo_;
+            for (int d = 0; d < hip_split && post_start_il < hi_; ++d) post_start_il = next_layer(post_start_il);
+            // Distinct keys from warm single-graph `wkey`: pre uses INT_MIN+1, post uses INT_MIN.
+            std::vector<int> wkey_pre = wkey;
+            wkey_pre.push_back(INT_MIN + 1);
+            std::vector<int> wkey_post = wkey;
+            wkey_post.push_back(INT_MIN);
+            const auto batch_range_work = [&](int start_il, int max_layers, bool do_logits) {
+                return [&, start_il, max_layers, do_logits] {
+                    struct Whole {
+                        bool& on;
+                        bool& chunk_end;
+                        bool pdl;
+                        ~Whole() {
+                            on = false;
+                            chunk_end = false;
+                            whole_pdl_scope() = pdl;
+                        }
+                    } whole_rec{whole_rec_, whole_chunk_end_, whole_pdl_scope()};
+                    whole_rec_ = whole_step_rec();
+                    whole_chunk_end_ = false;
+                    whole_pdl_scope() = whole_pdl();
+                    int prev_il = -1, prev_pass = 0;
+                    int il = start_il;
+                    for (int done = 0; il < hi_ && done < max_layers; ++done, il = next_layer(il)) {
+                        whole_chunk_end_ = (max_layers < INT_MAX && done + 1 == max_layers);
+                        Layer& L = layers_[(size_t) il];
+                        rows_of_ = rows.data();
+                        n_rows_of_ = R;
+                        layer_head(L, il, R);
+                        if (!tail_by_rows() || !L.moe) rows_of_ = nullptr;
+                        if (!L.moe) continue;
+                        moe_shared(L, il, R);
+                        moe_card(L, il, R, false, prev_il, prev_pass, false, false);
+                        prev_il = il;
+                        prev_pass = current_pass();
+                        layer_tail(L, il, R);
+                        rows_of_ = nullptr;
+                    }
+                    if (do_logits) logits_rows(0, R);
+                };
+            };
+            auto it_pre = step_passes_.find(wkey_pre);
+            auto it_post = step_passes_.find(wkey_post);
+            const bool hit = it_pre != step_passes_.end() && it_pre->second != nullptr &&
+                             it_post != step_passes_.end() && it_post->second != nullptr;
+            while (!hit && step_passes_.size() + 2 > kMaxSplitBatchGraphs) {
+                auto victim_it = step_passes_.end();
+                uint64_t oldest = UINT64_MAX;
+                for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                    if (it->first == wkey_pre || it->first == wkey_post) continue;
+                    const auto u = step_used_.find(it->second);
+                    const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                    if (seen < oldest) {
+                        oldest = seen;
+                        victim_it = it;
+                    }
+                }
+                if (victim_it == step_passes_.end()) break;
+                std::vector<int> sib = victim_it->first;
+                bool has_sib = false;
+                if (!sib.empty() && sib.back() == INT_MIN) {
+                    sib.back() = INT_MIN + 1;
+                    has_sib = true;
+                } else if (!sib.empty() && sib.back() == INT_MIN + 1) {
+                    sib.back() = INT_MIN;
+                    has_sib = true;
+                }
+                void* g1 = victim_it->second;
+                step_passes_.erase(victim_it);
+                destroy_batch_graph(g1);
+                ++step_dropped_;
+                if (has_sib) {
+                    if (auto sit = step_passes_.find(sib); sit != step_passes_.end()) {
+                        void* g2 = sit->second;
+                        step_passes_.erase(sit);
+                        destroy_batch_graph(g2);
+                        ++step_dropped_;
+                    }
+                }
+            }
+            void*& pre = step_passes_[wkey_pre];
+            void*& post = step_passes_[wkey_post];
+            std::function<void()> post_work;
+            if (!pre || !post) {
+                destroy_batch_graph(pre);
+                pre = nullptr;
+                destroy_batch_graph(post);
+                post = nullptr;
+                pre = record(batch_range_work(lo_, hip_split, false));
+                post_work = batch_range_work(post_start_il, INT_MAX, true);
+                post = record(post_work, false);
+            }
+            if (pre) {
+                step_used_[pre] = step_no_;
+                on_graph_launch();
+                launch_graph(pre, "step_batch pre graph");
+            }
+            finish_hip_ple();
+            if (post) {
+                step_used_[post] = step_no_;
+                on_graph_launch();
+                launch_graph(post, "step_batch post graph");
+            } else if (post_work) {
+                run_direct(post_work);
+            }
+        } else {
+            finish_hip_ple();
+            if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxSplitBatchGraphs) {
+                auto victim_it = step_passes_.end();
+                uint64_t oldest = UINT64_MAX;
+                for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                    const auto u = step_used_.find(it->second);
+                    const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                    if (seen < oldest) {
+                        oldest = seen;
+                        victim_it = it;
+                    }
+                }
+                if (victim_it != step_passes_.end()) {
+                    std::vector<int> sib = victim_it->first;
+                    bool has_sib = false;
+                    if (!sib.empty() && sib.back() == INT_MIN) {
+                        sib.back() = INT_MIN + 1;
+                        has_sib = true;
+                    } else if (!sib.empty() && sib.back() == INT_MIN + 1) {
+                        sib.back() = INT_MIN;
+                        has_sib = true;
+                    }
+                    void* g = victim_it->second;
+                    step_passes_.erase(victim_it);
+                    destroy_batch_graph(g);
+                    ++step_dropped_;
+                    if (has_sib) {
+                        if (auto sit = step_passes_.find(sib); sit != step_passes_.end()) {
+                            void* g2 = sit->second;
+                            step_passes_.erase(sit);
+                            destroy_batch_graph(g2);
+                            ++step_dropped_;
+                        }
+                    }
+                }
+            }
+            void*& pass = step_passes_[wkey];
+            if (!pass) pass = record(whole_work);
+            if (pass) {
+                step_used_[pass] = step_no_;
+                on_graph_launch();
+                launch_graph(pass, "step_batch graph");
+                if (bell_) bell_pending_ = true;
+            }
+        }
+#else
         if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxBatchStepGraphs) {
             auto victim_it = step_passes_.end();
             uint64_t oldest = UINT64_MAX;
@@ -32404,10 +33046,14 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
             launch_graph(pass, "step_batch graph");
             if (bell_) bell_pending_ = true;
         }
+#endif
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
         if (bell_) bell_serve();
     } else {
+#if defined(STRATA_USE_HIP)
+        finish_hip_ple();
+#endif
         for (int il = lo_; il < hi_; il = next_layer(il)) {
             Layer& L = layers_[(size_t) il];
             rows_of_ = rows.data();
@@ -32974,7 +33620,7 @@ bool Engine::full_graph_enabled() noexcept {
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_FULL_GRAPH");
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906)
         return !(v && v[0] == '0');
 #else
         return v && v[0] == '1';
@@ -33250,7 +33896,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
 
 bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
                                    const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16) {
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     (void) tokens;
     (void) t;
     (void) picks;
@@ -33259,6 +33905,285 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     (void) keep_logits;
     (void) tree16;
     return false;
+#elif defined(STRATA_USE_HIP)
+    const bool was_synced = std::exchange(full_graph_synced_, false);
+    if (!full_graph_enabled() || next_ || pass_ || block_pass_ || halves_ || !opt_.graphs ||
+        t < 1 || t > opt_.window || t >= moe_stage_min_rows() || t >= kStageRows ||
+        !can_record(t) || opt_.dump || prompt_scratch_ || !all_cached() || bell_on(t) ||
+        !window_full_graph_ready() || is_dmtp_active() || hip_ple_direct_) {
+        return false;
+    }
+    if (tree16 != nullptr && !tree16->is_linear && t >= 2 && t <= 16 && tree16_verify_active(t)) {
+        return false;
+    }
+    if (tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
+        return false;
+    }
+    for (int i = 0; i < t; ++i) {
+        if (image_at(pos_ + i)) return false;
+        if (tokens[i] < 0 || tokens[i] >= n_vocab_)
+            throw std::runtime_error("a token id is outside the vocabulary");
+    }
+    if (pos_ + t > opt_.max_context)
+        throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    lock_idle_.store(false, std::memory_order_relaxed);
+    mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
+    cover(want_fuse && block_guess_ ? std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()) : (pos_ + t));
+    graph_room();
+    if (!all_cached() || rec_off_ > 0 || rec_short_) return false;
+    if (!was_synced) sync_st("window");
+    moe_left_ = false;
+    moe_left_scale_ = nullptr;
+    reset_call_state();
+    lock_settle();
+    if (!card_moe(t)) return false;
+
+    for (int il = lo_; il < hi_; ++il) {
+        Layer& L = layers_[(size_t) il];
+        if (!L.fixed) return false;
+        if (!L.moe) continue;
+        if (L.card == -1 && card_route_supported() &&
+            kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+            kernels::native_mmvq_ids_supported((int) L.u_type) &&
+            kernels::native_mmvq_ids_supported((int) L.d_type)) {
+            L.card = 1;
+        }
+        if (L.card != 1) return false;
+    }
+
+    const bool use_ro = !next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t);
+    {
+        struct WinFlags {
+            bool& win;
+            bool& ro;
+            bool& tr;
+            bool& tr16;
+            unsigned& bits;
+            ~WinFlags() {
+                win = false;
+                ro = false;
+                tr = false;
+                tr16 = false;
+                bits = 0;
+            }
+        } win_flags{windowed_, ro_verify_, tree_verify_, tree16_verify_, snap_bits_};
+        windowed_ = true;
+        ro_verify_ = use_ro;
+        tree_verify_ = false;
+        tree16_verify_ = false;
+        snap_bits_ = use_ro ? 0u : snap_tokens(t);
+        snap_at_ = use_ro ? nullptr : snap_;
+
+        const void* h_extra = nullptr;
+        void* d_extra = nullptr;
+        int extra_words = 0;
+        if (!prepare_step_host_only(tokens, t, &h_extra, &d_extra, &extra_words)) return false;
+
+        on_seq_write(bound_, pos_ + t);
+        tok_ = tokens;
+        const size_t r_words = (size_t) t * (size_t) streams() * (size_t) n_embd_;
+        const int at_words = t * 2 * (int) (sizeof(long long) / 4);
+        embed_rows(tokens, pos_, t, h_r_);
+        for (int i = 0; i < t; ++i) {
+            h_at_[2 * i] = pos_ + i;
+            h_at_[2 * i + 1] = turn(pos_ + i);
+        }
+
+        const bool has_extra = h_extra && d_extra && extra_words > 0;
+        const bool raw_h = draft_ && draft_h_from_residual();
+        const bool copy_h_wlogits = !picks && (!wlogits_host_ || wlogits_host_ == h_wlogits_);
+        // For DFlash2 (block_guess_ && picks), split into [trunk graph -> on_trunk_done(ev_df2_tap_ + commit_after)
+        // -> tail LM-head graph] so df2_->commit_after() overlaps 100% with target LM head while still launching all
+        // post-trunk LM-head/pick kernels in 1 HIP graph instead of 12+ eager launches. Single-MTP stays 1 graph.
+        const bool split_for_df2 = block_guess_ && picks;
+        std::vector<int> key{t,
+                             picks ? (keep_logits ? 2 : 1) : 0,
+                             draft_ ? 1 : 0,
+                             raw_h ? 1 : 0,
+                             own_blocks() ? 1 : 0,
+                             has_extra ? 1 : 0,
+                             use_ro ? 1 : 0,
+                             (int) snap_bits_,
+                             (int) snap_dtype_,
+                             copy_h_wlogits ? 1 : 0};
+        for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, t));
+
+        auto run_trunk_body = [&] {
+            if (has_extra) {
+                copy3(h_r_, r_, (int) r_words, h_at_, at_, at_words, h_extra, d_extra, extra_words, st_);
+            } else {
+                copy2(h_r_, r_, (int) r_words, h_at_, at_, at_words, st_);
+            }
+            for (int il = lo_; il < hi_; il = next_layer(il)) {
+                Layer& L = layers_[(size_t) il];
+                layer_head(L, il, t);
+                if (!L.moe) continue;
+                moe_shared(L, il, t);
+                moe_card(L, il, t);
+                layer_tail(L, il, t);
+            }
+        };
+        auto run_tail_body = [&] {
+            if (raw_h) {
+                const size_t dh = (size_t) draft_h_floats();
+                copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
+            }
+            float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+            hip_xn_f16_rows_ = 0;
+            output_rows(0, t, h);
+            if (picks && !keep_logits && try_bitplane_picks(h, t, d_picks_)) {
+                ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+                   "logits");
+            } else {
+                lin(output_, h, wlogits_, t);
+                finish_logits(wlogits_, t);
+                if (picks) {
+                    likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+                    ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                       cs(st_)),
+                       "logits");
+                } else if (copy_h_wlogits) {
+                    ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float),
+                                       cudaMemcpyDeviceToHost, cs(st_)),
+                       "logits");
+                }
+            }
+        };
+
+        if (split_for_df2) {
+            std::vector<int> key_trunk = key;
+            key_trunk.push_back(INT_MIN + 1);
+            std::vector<int> key_tail = key;
+            key_tail.push_back(INT_MIN);
+            auto it_trunk = full_window_passes_.find(key_trunk);
+            auto it_tail = full_window_passes_.find(key_tail);
+            void* g_trunk = it_trunk != full_window_passes_.end() ? it_trunk->second : nullptr;
+            void* g_tail = it_tail != full_window_passes_.end() ? it_tail->second : nullptr;
+            auto trunk_work = [&] {
+                struct Whole {
+                    bool& on;
+                    bool& chunk_end;
+                    bool pdl;
+                    ~Whole() {
+                        on = false;
+                        chunk_end = false;
+                        whole_pdl_scope() = pdl;
+                    }
+                } whole_rec{whole_rec_, whole_chunk_end_, whole_pdl_scope()};
+                whole_rec_ = true;
+                whole_chunk_end_ = false;
+                whole_pdl_scope() = whole_pdl();
+                run_trunk_body();
+            };
+            auto tail_work = [&] {
+                struct Whole {
+                    bool& on;
+                    bool& chunk_end;
+                    bool pdl;
+                    ~Whole() {
+                        on = false;
+                        chunk_end = false;
+                        whole_pdl_scope() = pdl;
+                    }
+                } whole_rec{whole_rec_, whole_chunk_end_, whole_pdl_scope()};
+                whole_rec_ = true;
+                whole_chunk_end_ = false;
+                whole_pdl_scope() = whole_pdl();
+                run_tail_body();
+            };
+            if (!g_trunk || !g_tail) {
+                const auto forget_win = [&](void*& g) {
+                    if (!g) return;
+                    graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                    rec_made_.erase(g);
+                    sync_st("full window graph");
+                    ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "full window graph");
+                    g = nullptr;
+                };
+                forget_win(g_trunk);
+                forget_win(g_tail);
+                full_window_passes_.erase(key_trunk);
+                full_window_passes_.erase(key_tail);
+                g_trunk = record(trunk_work);
+                g_tail = record(tail_work, false);
+                if (g_trunk) full_window_passes_[key_trunk] = g_trunk;
+                if (g_tail) full_window_passes_[key_tail] = g_tail;
+            }
+            if (g_trunk) {
+                on_whole_window_graph_launch();
+                launch_graph(g_trunk, "full window trunk graph");
+            }
+            // Release WinFlags before on_trunk_done() / tail / fuse_draft_after_window() to match Engine::window().
+            windowed_ = false;
+            ro_verify_ = false;
+            tree_verify_ = false;
+            tree16_verify_ = false;
+            snap_bits_ = 0;
+            std::copy(tokens, tokens + t, win_tok_);
+            win_ro_verify_ = use_ro;
+            win_tree_verify_ = false;
+            win_tree16_verify_ = false;
+            on_trunk_done(pos_, t);
+            if (g_tail) {
+                on_graph_launch();
+                launch_graph(g_tail, "full window tail graph");
+            } else {
+                run_direct(tail_work);
+            }
+        } else {
+            auto it = full_window_passes_.find(key);
+            void* g = it != full_window_passes_.end() ? it->second : nullptr;
+            if (!g) {
+                auto work = [&] {
+                    struct Whole {
+                        bool& on;
+                        bool& chunk_end;
+                        bool pdl;
+                        ~Whole() {
+                            on = false;
+                            chunk_end = false;
+                            whole_pdl_scope() = pdl;
+                        }
+                    } whole_rec{whole_rec_, whole_chunk_end_, whole_pdl_scope()};
+                    whole_rec_ = true;
+                    whole_chunk_end_ = false;
+                    whole_pdl_scope() = whole_pdl();
+                    run_trunk_body();
+                    run_tail_body();
+                };
+                g = record(work);
+                if (g) full_window_passes_[key] = g;
+            }
+            if (g) {
+                on_whole_window_graph_launch();
+                launch_graph(g, "full window graph");
+            }
+            windowed_ = false;
+            ro_verify_ = false;
+            tree_verify_ = false;
+            tree16_verify_ = false;
+            snap_bits_ = 0;
+            std::copy(tokens, tokens + t, win_tok_);
+            win_ro_verify_ = use_ro;
+            win_tree_verify_ = false;
+            win_tree16_verify_ = false;
+            on_trunk_done(pos_, t);
+        }
+    }
+    picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
+    if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+    const bool folded_use = queue_fold_use();
+    sync_st("window");
+    finish_fold_use(folded_use);
+    async_rank_last_written_ = t;
+    kick_async_rank(t);
+    if (fused_draft_ready_) on_fused_draft_synced();
+    for (int il = lo_; il < hi_; il = next_layer(il))
+        stats_.gpu_experts += layers_[(size_t) il].moe ? t * n_used_ : 0;
+    win_ = t;
+    full_graph_synced_ = true;
+    return true;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
     if (!full_graph_enabled() || next_ || pass_ || block_pass_ || !opt_.graphs || !can_record(t) || opt_.dump ||
@@ -35816,7 +36741,13 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     }
     const int64_t kv_before = kv_rows_;
     cover(pos_ + i + 1);
+#if defined(STRATA_USE_HIP)
+    // On HIP, draft_h_from_residual() models (Qwen4) guard h_r_/h_tok_one_ with ev_hr_ inside draft_input_q4();
+    // skip the redundant full-stream sync_st("draft") on i == 0 unless cover() grew KV.
+    if ((!draft_h_from_residual() && i == 0) || kv_rows_ != kv_before) sync_st("draft");
+#else
     if (i == 0 || kv_rows_ != kv_before) sync_st("draft");
+#endif
 #if defined(STRATA_GPU_METAL)
     draft_bell_pending_ = false;
     struct DraftBellOff {
