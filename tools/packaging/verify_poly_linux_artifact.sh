@@ -5,8 +5,10 @@
 #   1. strata-poly and strata-vision exist and are executable x86-64 ELF binaries.
 #   2. cuobjdump --list-elf confirms all 5 required CUDA SM targets (75, 80, 86, 89, 120).
 #   3. readelf -V confirms max GLIBC <= 2.34 and max GLIBCXX <= 3.4.30 (Ubuntu 22.04 / GCC 12).
-#   4. readelf -d confirms DT_NEEDED stays within the expected OS + CUDA 13 allowlist, and ldd
-#      confirms no unexpected unresolved libraries (runtime-supplied CUDA 13 / driver libs allowed).
+#   4. readelf -d confirms DT_NEEDED stays within the expected OS + CUDA 13 allowlist, rejects
+#      legacy DT_RPATH and build-host DT_RUNPATH entries (requiring DT_RUNPATH=[$ORIGIN] whenever
+#      non-system DT_NEEDED libraries are present), and ldd confirms no unexpected unresolved
+#      libraries (runtime-supplied CUDA 13 / driver libs allowed).
 #   5. BUILD.json matches terminal/setup.py's get_poly_prebuilt() contract (source, version,
 #      archs=[75,80,86,89,120], cuda, optional toolkit=13, src, vision, vision_src, platform,
 #      commit, polystrata).
@@ -127,6 +129,7 @@ PYTHON3="${PYTHON3:-$(command -v python3 || true)}"
 REQUIRED_ARCHS=(sm_75 sm_80 sm_86 sm_89 sm_120)
 REQUIRED_BINS=(strata-poly strata-vision)
 ALLOWED_NEEDED_RE='^(libcublas\.so\.13|libcublasLt\.so\.13|libcudart\.so\.13|libcuda\.so\.1|libstdc\+\+\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libc\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|ld-linux-x86-64\.so\.2)$'
+SYSTEM_NEEDED_RE='^(libstdc\+\+\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libc\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|ld-linux-x86-64\.so\.2)$'
 RUNTIME_CUDA_LIBS_RE='lib(cuda\.so\.1|cudart\.so\.13|cublas\.so\.13|cublasLt\.so\.13)'
 
 if [[ -z "${CUOBJDUMP}" || ! -x "${CUOBJDUMP}" ]]; then
@@ -230,6 +233,7 @@ check_binary() {
   done < <(grep -oE 'GLIBCXX_[0-9]+\.[0-9]+(\.[0-9]+)?' <<< "${ver_output}" | sed 's/^GLIBCXX_//' | sort -u || true)
 
   local dyn_output needed
+  local has_non_system_needed=0
   dyn_output="$("${READELF}" -d "${bin_path}")"
   while IFS= read -r needed; do
     [[ -z "${needed}" ]] && continue
@@ -237,8 +241,41 @@ check_binary() {
       printf 'FAIL: %s imports unexpected shared library: %s\n' "${bin_path}" "${needed}" >&2
       exit 1
     fi
+    if [[ ! "${needed}" =~ ${SYSTEM_NEEDED_RE} ]]; then
+      has_non_system_needed=1
+    fi
     ALL_NEEDED_LIBS+=("${needed}")
   done < <(sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' <<< "${dyn_output}")
+
+  if grep -q '(RPATH)' <<< "${dyn_output}"; then
+    local rpath_entry
+    rpath_entry="$(sed -n 's/.*(RPATH).*\[\(.*\)\]/\1/p' <<< "${dyn_output}" | paste -sd ',' -)"
+    printf 'FAIL: %s sets legacy DT_RPATH [%s]; expected DT_RUNPATH=[$ORIGIN]\n' "${bin_path}" "${rpath_entry}" >&2
+    exit 1
+  fi
+
+  local runpaths=()
+  local runpath_entry
+  while IFS= read -r runpath_entry; do
+    runpaths+=("${runpath_entry}")
+  done < <(sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' <<< "${dyn_output}")
+
+  if [[ ${#runpaths[@]} -eq 0 ]] && grep -q '(RUNPATH)' <<< "${dyn_output}"; then
+    printf 'FAIL: %s has unparseable DT_RUNPATH entry; expected [$ORIGIN]\n' "${bin_path}" >&2
+    exit 1
+  fi
+  if [[ ${#runpaths[@]} -gt 1 ]]; then
+    printf 'FAIL: %s sets multiple DT_RUNPATH entries; expected only [$ORIGIN]\n' "${bin_path}" >&2
+    exit 1
+  fi
+  if [[ ${#runpaths[@]} -eq 1 && "${runpaths[0]}" != '$ORIGIN' ]]; then
+    printf 'FAIL: %s has unexpected DT_RUNPATH [%s]; expected [$ORIGIN]\n' "${bin_path}" "${runpaths[0]}" >&2
+    exit 1
+  fi
+  if [[ "${has_non_system_needed}" == "1" && ${#runpaths[@]} -eq 0 ]]; then
+    printf 'FAIL: %s is missing DT_RUNPATH=[$ORIGIN] required for non-system shared libraries\n' "${bin_path}" >&2
+    exit 1
+  fi
 
   local missing_libs
   missing_libs="$("${LDD}" "${bin_path}" | grep 'not found' | grep -Ev "${RUNTIME_CUDA_LIBS_RE}" || true)"

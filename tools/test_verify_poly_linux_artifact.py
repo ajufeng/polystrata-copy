@@ -87,6 +87,11 @@ case "$1" in
     ;;
   -d)
     printf '%b\n' "${FAKE_NEEDED:- 0x00000001 (NEEDED) Shared library: [libcublas.so.13]\n 0x00000001 (NEEDED) Shared library: [libcudart.so.13]\n 0x00000001 (NEEDED) Shared library: [libstdc++.so.6]\n 0x00000001 (NEEDED) Shared library: [libc.so.6]}"
+    if [ "${FAKE_RUNPATH+x}" = "x" ]; then
+      [ -n "${FAKE_RUNPATH}" ] && printf '%b\n' "${FAKE_RUNPATH}"
+    else
+      printf '%s\n' ' 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN]'
+    fi
     exit 0
     ;;
 esac
@@ -212,6 +217,66 @@ exit 0
         )
         self.assertNotEqual(r_ldd.returncode, 0)
         self.assertIn("unresolved shared library dependencies", r_ldd.stderr)
+
+    def test_enforces_origin_runpath_and_rejects_build_host_or_missing_runpath(self):
+        # Absolute build-host CUDA path in DT_RUNPATH must fail
+        r_abs = self._run(
+            str(self.stage),
+            env_extra={
+                "FAKE_RUNPATH": " 0x000000000000001d (RUNPATH) Library runpath: [/opt/build-host/cuda-13.0/lib]",
+            },
+        )
+        self.assertNotEqual(r_abs.returncode, 0)
+        self.assertIn("unexpected DT_RUNPATH [/opt/build-host/cuda-13.0/lib]; expected [$ORIGIN]", r_abs.stderr)
+
+        # Mixed $ORIGIN plus absolute path must fail
+        r_mixed = self._run(
+            str(self.stage),
+            env_extra={
+                "FAKE_RUNPATH": " 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN:/usr/local/cuda/lib64]",
+            },
+        )
+        self.assertNotEqual(r_mixed.returncode, 0)
+        self.assertIn("unexpected DT_RUNPATH [$ORIGIN:/usr/local/cuda/lib64]; expected [$ORIGIN]", r_mixed.stderr)
+
+        # Missing DT_RUNPATH on binary with non-system CUDA DT_NEEDED must fail
+        r_missing = self._run(
+            str(self.stage),
+            env_extra={"FAKE_RUNPATH": ""},
+        )
+        self.assertNotEqual(r_missing.returncode, 0)
+        self.assertIn("missing DT_RUNPATH=[$ORIGIN]", r_missing.stderr)
+
+        # Legacy DT_RPATH must fail even if set to $ORIGIN
+        r_rpath = self._run(
+            str(self.stage),
+            env_extra={
+                "FAKE_RUNPATH": " 0x000000000000000f (RPATH) Library rpath: [$ORIGIN]",
+            },
+        )
+        self.assertNotEqual(r_rpath.returncode, 0)
+        self.assertIn("legacy DT_RPATH [$ORIGIN]; expected DT_RUNPATH=[$ORIGIN]", r_rpath.stderr)
+
+        # Binary with only system DT_NEEDED passes without DT_RUNPATH, but still rejects absolute DT_RUNPATH
+        sys_needed = (
+            " 0x00000001 (NEEDED) Shared library: [libstdc++.so.6]\n"
+            " 0x00000001 (NEEDED) Shared library: [libc.so.6]"
+        )
+        r_sys_ok = self._run(
+            str(self.stage),
+            env_extra={"FAKE_NEEDED": sys_needed, "FAKE_RUNPATH": ""},
+        )
+        self.assertEqual(r_sys_ok.returncode, 0, r_sys_ok.stdout + r_sys_ok.stderr)
+
+        r_sys_abs = self._run(
+            str(self.stage),
+            env_extra={
+                "FAKE_NEEDED": sys_needed,
+                "FAKE_RUNPATH": " 0x000000000000001d (RUNPATH) Library runpath: [/opt/build-host/cuda-13.0/lib]",
+            },
+        )
+        self.assertNotEqual(r_sys_abs.returncode, 0)
+        self.assertIn("unexpected DT_RUNPATH [/opt/build-host/cuda-13.0/lib]; expected [$ORIGIN]", r_sys_abs.stderr)
 
     def test_rejects_invalid_build_json_and_unexpected_archive_member(self):
         bad_meta = dict(self.build_meta, toolkit=12)

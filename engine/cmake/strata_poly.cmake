@@ -797,6 +797,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   _strata_poly_attach_stack(strata-poly)
+  if(UNIX AND NOT APPLE)
+    # Relocatable package layout: resolve bundled runtime libraries beside strata-poly via $ORIGIN.
+    set_target_properties(strata-poly PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+    target_link_options(strata-poly PRIVATE -Wl,--enable-new-dtags)
+  endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
