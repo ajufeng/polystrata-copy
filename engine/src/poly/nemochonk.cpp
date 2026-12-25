@@ -3,6 +3,7 @@
 
 #include "basinkv_paged.hpp"
 #include "cpu_experts.hpp"
+#include "join_guard.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "vram_physical.hpp"
@@ -2902,10 +2903,13 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             const char* v = std::getenv("STRATA_NEMO_ROUTES");
             return v != nullptr && v[0] != '0';
         }();
-        std::thread copy_thr;
         cudaError_t copy_err = cudaSuccess;
         std::atomic<double> copy_elapsed{0.0};
         const double copy_t0 = route_stats ? nemo_now_ms() : 0.0;
+        std::thread copy_thr;
+        // Declared after copy_thr and every local captured by reference so unwinding joins
+        // copy_thr before any referenced stack variable is destroyed.
+        strata::poly::JoinGuard copy_guard(copy_thr);
         if (!copy_list.empty()) {
             const int copy_dev = device_;
             copy_thr = std::thread([&, copy_dev]() {
@@ -2979,7 +2983,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                       lat_h, nullptr, nullptr, nullptr, 0.f, 0.f, true);
         if (pmode) nemo_prof_add(19, nemo_now_ms() - cc0);
         const double join_t0 = route_stats ? nemo_now_ms() : 0.0;
-        if (copy_thr.joinable()) copy_thr.join();
+        copy_guard.join();
         if (route_stats)
             std::fprintf(stderr, "nemo stream il=%d selected=%d hits=%d misses=%d bytes=%.1fMiB copy=%.2f join=%.2f ms\n",
                          il, n_selected_stream, stream_hits, (int) copy_list.size(),

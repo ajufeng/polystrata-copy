@@ -309,6 +309,17 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(sampler_fast_topp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   target_link_libraries(sampler_fast_topp_test PRIVATE Threads::Threads)
   add_test(NAME sampler_fast_topp_test COMMAND sampler_fast_topp_test)
+  add_executable(poly_join_guard_test src/poly/join_guard_test.cpp)
+  target_include_directories(poly_join_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_join_guard_test PRIVATE Threads::Threads)
+  add_test(NAME poly_join_guard_test COMMAND poly_join_guard_test)
+  add_executable(poly_session_file_io_test src/poly/session_file_io_test.cpp)
+  target_include_directories(poly_session_file_io_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                               ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  if(WIN32)
+    target_link_libraries(poly_session_file_io_test PRIVATE advapi32)
+  endif()
+  add_test(NAME poly_session_file_io_test COMMAND poly_session_file_io_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
@@ -780,6 +791,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                            ${_strata_poly_driver}
                                            Threads::Threads)
+  if(WIN32)
+    target_link_libraries(strata-poly PRIVATE advapi32)
+  endif()
   _strata_poly_attach_stack(strata-poly)
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
