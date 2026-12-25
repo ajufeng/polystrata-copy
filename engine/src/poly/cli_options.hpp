@@ -77,7 +77,7 @@ void usage();
 void apply_startup_env_defaults();
 int parse_cli_options(int argc, char** argv, CliConfig& out);
 int apply_cli_auto_profile(CliConfig& cli);
-bool load_control_vectors(const Options& o, std::string& err);
+bool load_control_vectors(const Options& o, std::string& err, uint64_t* out_fingerprint = nullptr);
 void log_loaded_summary(const Engine& engine, const Options& o, double load_ms);
 void finalize_post_load_config(const Engine& engine, CliConfig& cfg);
 int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger,

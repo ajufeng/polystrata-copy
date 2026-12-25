@@ -9956,9 +9956,11 @@ int serve(Session& ss) {
                 continue;
             }
             // A cvec switch makes every held KV/GDN state stale, not just the current conversation: parked,
-            // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all and
-            // reset every GPU sequence before changing the device flag, so no steered residual is ever restored.
+            // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all,
+            // re-bind the .bcs disk-tier identity, and reset every GPU sequence before changing the device
+            // flag, so no steered residual is ever restored.
             ss.kept.drop_all();
+            ss.kept.set_cvec_enabled(want_cvec);
             for (auto& bslot : slots) reset_slot(bslot);
             for (int b = 0; b < engine.sequences(); ++b) {
                 engine.bind(b);
@@ -11756,7 +11758,6 @@ void on_terminate() {
     std::abort();
 }
 
-
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     install_poly_stop_signals();
@@ -11810,10 +11811,13 @@ int main(int argc, char** argv) {
 #endif
         // Upload control vectors before Engine::open() captures any CUDA graph.
         std::string cvec_err;
-        if (!strata::poly::cli::load_control_vectors(o, cvec_err)) {
+        uint64_t cvec_fp = 0;
+        if (!strata::poly::cli::load_control_vectors(o, cvec_err, &cvec_fp)) {
             std::fprintf(stderr, "strata-poly: control vector: %s\n", cvec_err.c_str());
             return 2;
         }
+        cache.o.cvec_fingerprint = cvec_fp;
+        cache.o.cvec_enabled = (cvec_fp != 0);
 
         o.host_min_free_bytes =
             strata::core::HostRamPressurePolicy(Session::min_free_mib_to_bytes(cache.min_free_mib)).soft_floor_bytes();

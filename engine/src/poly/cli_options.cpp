@@ -18,6 +18,7 @@
 #include "solo_tree16_leviathan.hpp"
 #include "ttrace.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/poly/cpu_topology.hpp"
@@ -565,7 +566,8 @@ void usage() {
 
 // Load llama.cpp-compatible control vectors (--control-vector*) and upload them to the kernel tables.
 // Called after the model is opened, before any CUDA graph is captured.
-bool load_control_vectors(const Options& o, std::string& err) {
+bool load_control_vectors(const Options& o, std::string& err, uint64_t* out_fingerprint) {
+    if (out_fingerprint) *out_fingerprint = 0;
     if (o.cvec_files.empty()) return true;
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     err = "--control-vector is supported on CUDA and HIP builds only";
@@ -645,6 +647,20 @@ bool load_control_vectors(const Options& o, std::string& err) {
     if (!steered) { err = "no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
     if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, hc, err)) return false;
     if (!strata::kernels::cvec_replicate(err)) return false;
+    if (out_fingerprint) {
+        strata::core::SessionIdentityBuilder b(0x504f4c5943564543ull);  // "POLYCVEC"
+        b.i64("mode", o.cvec_mode);
+        b.i64("first", first);
+        b.i64("last", last);
+        b.i64("L", L);
+        b.i64("N", N);
+        b.i64("hc", hc);
+        b.bytes("dir", dir.data(), dir.size() * sizeof(float));
+        b.bytes("s", s.data(), s.size() * sizeof(float));
+        uint64_t fp = b.digest();
+        if (fp == 0) fp = 1;
+        *out_fingerprint = fp;
+    }
     std::fprintf(stderr, "strata-poly: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
                  o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer",
                  first, last, steered);
