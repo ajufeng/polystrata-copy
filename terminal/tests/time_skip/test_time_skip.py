@@ -12,7 +12,9 @@ whether the gate is honest.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -168,6 +170,51 @@ class TestTimeoutsAndHardErrors(TimeSkipCase):
         self.assertEqual(r.outcome, "unknown")
         self.assertIn("timed out", r.detail)
         self.assertLess(time.time() - started, 20, "the program the shell started must be stopped too")
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group timeout cleanup")
+    def test_posix_timeout_kills_background_descendants_holding_pipes(self):
+        pid_file = self.ws / "grandchild.pid"
+        # Background child inherits stdout/stderr pipes; killing only /bin/sh would hang communicate() for 30s.
+        cmd = f'sleep 30 & echo $! > "{pid_file}"; wait'
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ts._run_shell(cmd, str(self.ws), 0.3, dict(os.environ))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 5.0, f"_run_shell hung on background descendant holding pipes ({elapsed:.2f}s)")
+        self.assertTrue(pid_file.exists(), "background grandchild never recorded its PID")
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Give the kernel a brief moment to finish reaping after SIGKILL, then verify the grandchild is gone.
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        self.assertFalse(alive, f"background descendant PID {grandchild_pid} survived timeout")
+
+        # Also verify when the shell itself exits while the background descendant keeps stdout open.
+        pid_file2 = self.ws / "orphan_pipe.pid"
+        cmd2 = f'sleep 30 & echo $! > "{pid_file2}"'
+        started2 = time.monotonic()
+        r = ts.run_check(ts.CheckSpec(id="bg-pipe", command=cmd2, timeout_s=0.3), self.ws)
+        elapsed2 = time.monotonic() - started2
+        self.assertEqual(r.outcome, "unknown")
+        self.assertLess(elapsed2, 5.0, f"run_check hung when shell exited leaving descendant on pipe ({elapsed2:.2f}s)")
+        self.assertTrue(pid_file2.exists())
+        grandchild_pid2 = int(pid_file2.read_text(encoding="utf-8").strip())
+        deadline2 = time.monotonic() + 2.0
+        alive2 = True
+        while time.monotonic() < deadline2:
+            try:
+                os.kill(grandchild_pid2, 0)
+            except ProcessLookupError:
+                alive2 = False
+                break
+            time.sleep(0.02)
+        self.assertFalse(alive2, f"background descendant PID {grandchild_pid2} survived shell exit + timeout")
 
     def test_an_existing_program_that_fails_is_failed_not_unknown(self):
         r = ts.run_check(ts.CheckSpec(id="real", command=_py("import sys; sys.exit(1)")), self.ws)

@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -157,12 +158,28 @@ def _shell_could_not_run(command: str, returncode: int, env: dict[str, str]) -> 
 def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
     """``subprocess.run(shell=True)`` that also stops what the shell started when the check times out.
 
-    ``cmd.exe /c`` is a parent process: killing it leaves the real program holding the output pipes,
-    so a hung check would block here until it ended on its own. On Windows the whole tree is killed.
+    Both ``/bin/sh -c`` and ``cmd.exe /c`` are parent processes: killing only the shell leaves
+    descendants holding the output pipes, so a hung check would block here until they ended on
+    their own. On POSIX the shell runs in its own session so the whole process group is killed on
+    timeout; on Windows the whole tree is killed via ``taskkill``.
     """
     if os.name != "nt":
-        return subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, errors="replace",
-                              timeout=timeout, env=env)
+        with subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, errors="replace", env=env, start_new_session=True) as process:
+            try:
+                out, err = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    pgid = os.getpgid(process.pid)
+                except ProcessLookupError:
+                    pgid = process.pid
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                raise
+        return subprocess.CompletedProcess(command, process.returncode, out, err)
     with subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, errors="replace", env=env, **windows_no_window_kwargs()) as process:
         try:

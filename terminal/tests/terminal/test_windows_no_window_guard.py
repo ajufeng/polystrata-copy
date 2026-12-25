@@ -190,7 +190,7 @@ POSIX_OR_GUI_SUBPROCESS_ALLOWLIST: dict[tuple[str, str, str], tuple[int, str]] =
         1,
         "POSIX-only else branch of if WINDOWS: (pass_fds + start_new_session); Windows branch uses windows_no_window_kwargs",
     ),
-    ("terminal/strata_control/time_skip.py", "_run_shell", "run"): (
+    ("terminal/strata_control/time_skip.py", "_run_shell", "Popen"): (
         1,
         "POSIX-only early return branch (if os.name != 'nt':); Windows branch uses windows_no_window_kwargs",
     ),
@@ -1699,7 +1699,7 @@ def _allowed_nodes_for_file(rel: str, tree: ast.Module) -> dict[tuple[str, str],
         guards = [s for s in fn.body if isinstance(s, ast.If) and _is_os_name_check(s.test, ast.NotEq, "nt") and _stmts_terminate(s.body)]
         assert len(guards) == 1, "strata_control/time_skip.py:_run_shell missing terminating `if os.name != 'nt':`"
         # ONLY the POSIX `if os.name != "nt":` body is exempted; Windows Popen/taskkill below are never exempted!
-        out[("_run_shell", "run")] = _call_ids_in(guards[0].body)
+        out[("_run_shell", "Popen")] = _call_ids_in(guards[0].body)
 
     elif rel == "terminal/strata_control/tune_engine.py":
         fn = _find_func(tree, "process_tree_peak_mib")
@@ -1836,8 +1836,8 @@ class WindowsNoWindowGuardTest(unittest.TestCase):
                 "strata_control.time_skip",
                 'text=True, errors="replace", env=env, **windows_no_window_kwargs()) as process:',
                 'text=True, errors="replace", env=env) as process:',
-                "timeout=timeout, env=env)",
-                "timeout=timeout, env=env, **windows_no_window_kwargs())",
+                'text=True, errors="replace", env=env, start_new_session=True) as process:',
+                'text=True, errors="replace", env=env, start_new_session=True, **windows_no_window_kwargs()) as process:',
             ),
         ]
         for rel, mod_name, win_old, win_new, posix_old, posix_new in cases:

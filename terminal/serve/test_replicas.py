@@ -550,6 +550,166 @@ class SharedArena(unittest.TestCase):
             self.assertFalse(svc.pin_start(make=True))
             self.assertEqual((e0.pin_called, e1.pin_called), ([], []))
 
+    def test_sweep_stale_arenas_handles_suffixed_unique_names(self):
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            dead = Path(d) / f"strata-split-{uid}-2999999-1.bin"
+            live = Path(d) / f"strata-split-{uid}-{os.getpid()}-2.bin"
+            other = Path(d) / f"strata-split-{uid + 1}-2999999-1.bin"
+            for f in (dead, live, other):
+                f.write_bytes(b"x")
+            with mock.patch("serve.replicas._pid_alive", side_effect=lambda pid: pid != 2999999):
+                gone = sweep_stale_arenas(d, uid, prefix="strata-split-")
+            self.assertEqual(gone, [dead.name])
+            self.assertFalse(dead.exists())
+            self.assertTrue(live.exists() and other.exists())
+
+
+class HealConcurrencyAndLifecycle(unittest.TestCase):
+    def _wait_heal_done(self, rep: ReplicaEngine, k: int, timeout: float = 5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with rep.lock:
+                if not rep.healing.get(k):
+                    return
+            time.sleep(0.01)
+        self.fail(f"heal thread for replica {k} did not finish in time")
+
+    def test_concurrent_heal_launches_at_most_once_per_replica(self):
+        started = threading.Event()
+        release = threading.Event()
+        restart_calls = 0
+        count_lock = threading.Lock()
+
+        class SlowReplica(FakeEngine):
+            def __init__(self, up=True):
+                super().__init__()
+                self.up = up
+                self.unloaded = False
+
+            def restart(self, tries=3):
+                nonlocal restart_calls
+                with count_lock:
+                    restart_calls += 1
+                started.set()
+                release.wait(timeout=5.0)
+                self.up = True
+
+            def close(self):
+                self.up = False
+
+        r0, r1 = SlowReplica(up=False), SlowReplica(up=True)
+        rep = ReplicaEngine([r0, r1])
+        try:
+            n_threads = 8
+            barrier = threading.Barrier(n_threads)
+            threads = [threading.Thread(target=lambda: (barrier.wait(), rep.heal())) for _ in range(n_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertTrue(started.wait(timeout=5.0))
+            release.set()
+            self._wait_heal_done(rep, 0)
+            self.assertEqual(restart_calls, 1)
+            self.assertTrue(r0.alive())
+        finally:
+            release.set()
+            rep.close()
+
+    def test_close_racing_with_inflight_heal_terminates_resurrected_replica(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class RacingReplica(FakeEngine):
+            def __init__(self, up=True):
+                super().__init__()
+                self.up = up
+                self.unloaded = False
+                self.restart_calls = 0
+                self.close_calls = 0
+                self.events = []
+
+            def restart(self, tries=3):
+                self.restart_calls += 1
+                self.events.append("restart_start")
+                entered.set()
+                release.wait(timeout=5.0)
+                self.up = True
+                self.events.append("restart_end")
+
+            def close(self):
+                self.close_calls += 1
+                self.up = False
+                self.events.append("close")
+
+        r0, r1 = RacingReplica(up=False), RacingReplica(up=True)
+        rep = ReplicaEngine([r0, r1])
+        rep.heal()
+        self.assertTrue(entered.wait(timeout=5.0))
+        rep.close()
+        release.set()
+        self._wait_heal_done(rep, 0)
+
+        self.assertFalse(r0.alive(), "resurrected replica process must be closed/reaped on close()")
+        self.assertEqual(r0.restart_calls, 1)
+        self.assertGreaterEqual(r0.close_calls, 2)
+        self.assertEqual(r0.events[-1], "close")
+        # Calling heal() after close() must be a no-op.
+        rep.heal_at[0] = 0.0
+        rep.heal()
+        self.assertEqual(r0.restart_calls, 1)
+
+    def test_unload_racing_with_inflight_heal_terminates_resurrected_replica(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class RacingReplica(FakeEngine):
+            def __init__(self, up=True):
+                super().__init__()
+                self.up = up
+                self.unloaded = False
+                self.restart_calls = 0
+                self.unload_calls = 0
+                self.events = []
+
+            def restart(self, tries=3):
+                self.restart_calls += 1
+                self.events.append("restart_start")
+                entered.set()
+                release.wait(timeout=5.0)
+                self.up = True
+                self.unloaded = False
+                self.events.append("restart_end")
+
+            def unload(self):
+                self.unload_calls += 1
+                self.up = False
+                self.unloaded = True
+                self.events.append("unload")
+
+            def close(self):
+                self.up = False
+
+        r0, r1 = RacingReplica(up=False), RacingReplica(up=True)
+        rep = ReplicaEngine([r0, r1])
+        try:
+            rep.heal()
+            self.assertTrue(entered.wait(timeout=5.0))
+            rep.unload()
+            release.set()
+            self._wait_heal_done(rep, 0)
+
+            self.assertFalse(r0.alive(), "resurrected replica process must be unloaded/reaped on unload()")
+            self.assertTrue(r0.unloaded)
+            self.assertEqual(r0.restart_calls, 1)
+            self.assertGreaterEqual(r0.unload_calls, 2)
+            self.assertEqual(r0.events[-1], "unload")
+        finally:
+            release.set()
+            rep.close()
+
 
 if __name__ == "__main__":
     unittest.main()

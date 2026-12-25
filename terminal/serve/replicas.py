@@ -95,6 +95,8 @@ def _cards(g) -> list[int]:
 
 
 ARENA_PREFIX = "strata-replicas-"
+_ARENA_LOCK = threading.Lock()
+_ARENA_SEQ = 0
 _MEMFDS: dict = {}                   # the memfds this server created: path (/proc/<pid>/fd/<n>) -> fd
 ARENA_MIN_RAM = 8 << 30              # a memfd arena: at least this much free RAM to try (the engine reserves the real size)
 ARENA_MIN_FREE = 8 << 30             # /dev/shm must have at least this much free to try (the engine reserves the real size)
@@ -111,7 +113,7 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def sweep_stale_arenas(shm: str = "/dev/shm", uid: int | None = None) -> list[str]:
+def sweep_stale_arenas(shm: str = "/dev/shm", uid: int | None = None, prefix: str = ARENA_PREFIX) -> list[str]:
     """Remove the arena files of servers that no longer run (a killed server cannot unlink its own).  A file of a living
     server, or of another user, is never touched; a mapping an engine still holds stays valid either way."""
     if uid is None:
@@ -121,12 +123,13 @@ def sweep_stale_arenas(shm: str = "/dev/shm", uid: int | None = None) -> list[st
         names = os.listdir(shm)
     except OSError:
         return gone
-    head = f"{ARENA_PREFIX}{uid}-"
+    head = f"{prefix}{uid}-"
     for n in names:
         if not (n.startswith(head) and n.endswith(".bin")):
             continue
+        pid_part = n[len(head):-4].split("-", 1)[0]
         try:
-            pid = int(n[len(head):-4])
+            pid = int(pid_part)
         except ValueError:
             continue
         if _pid_alive(pid):
@@ -159,11 +162,14 @@ def _mem_available() -> int:
 
 
 def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", platform: str | None = None,
-                      environ=None, free_bytes=None, use_memfd: bool | None = None) -> tuple[str | None, str]:
+                      environ=None, free_bytes=None, use_memfd: bool | None = None,
+                      prefix: str = ARENA_PREFIX, min_free: int = ARENA_MIN_FREE,
+                      unique: bool = False) -> tuple[str | None, str]:
     """(the file for --shared-expert-arena or None, a line for the log).  Opt-in: "replica_shared_arena": true (or
     STRATA_REPLICA_SHARED_ARENA=1).  Only on Linux (the engine's MAP_SHARED backing), for Qwen's arena (not
     the mapped or budgeted RAM modes, which have no arena), and with room in /dev/shm.  The engine checks the real
     size and reserves it before it loads (a tmpfs that is too small is an error at start, not a bus error later)."""
+    global _ARENA_SEQ
     environ = os.environ if environ is None else environ
     platform = sys.platform if platform is None else platform
     want = cfg.get("replica_shared_arena")
@@ -173,7 +179,13 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
         return None, ""
     if platform.startswith("win"):
         # a named pagefile-backed section the engines open by name (src/core/pinned.cu); it lives while any engine holds it
-        name = f"Local{chr(92)}strata-replicas-{os.getpid()}"
+        if unique:
+            with _ARENA_LOCK:
+                _ARENA_SEQ += 1
+                seq = _ARENA_SEQ
+            name = f"Local{chr(92)}{prefix}{os.getpid()}-{seq}"
+        else:
+            name = f"Local{chr(92)}{prefix}{os.getpid()}"
         return f"win:{name}", (f"one shared expert arena for {n_replicas} replicas (a Windows section, {name}): "
                                "the experts are in RAM once")
     if not platform.startswith("linux"):
@@ -193,12 +205,13 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
             return None, (f"shared expert arena: only {avail / 2**30:.1f} GiB of RAM is free; each replica keeps its own "
                           "copy of the experts in RAM")
         try:
-            fd = os.memfd_create("strata-replicas-arena", os.MFD_CLOEXEC)
+            fd = os.memfd_create(f"{prefix}arena", os.MFD_CLOEXEC)
         except OSError:
             fd = -1
         if fd >= 0:
             path = f"/proc/{os.getpid()}/fd/{fd}"
-            _MEMFDS[path] = fd
+            with _ARENA_LOCK:
+                _MEMFDS[path] = fd
             warn = ""
             try:                 # the arena once plus about 7 GB of private RAM per engine (measured); a warning, never a refusal
                 from strata_control import replica_profile as _rp
@@ -215,12 +228,18 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
     if not (os.path.isdir(shm) and os.access(shm, os.W_OK)):
         return None, f"shared expert arena: {shm} is not usable; each replica keeps its own copy of the experts in RAM"
     free = free_bytes if free_bytes is not None else _free(shm)
-    if free < ARENA_MIN_FREE:
+    if free < min_free:
         return None, (f"shared expert arena: {shm} has only {free / 2**30:.1f} GiB free (a tmpfs is half the RAM by "
                       "default); each replica keeps its own copy of the experts in RAM")
-    sweep_stale_arenas(shm)
+    sweep_stale_arenas(shm, prefix=prefix)
     uid = os.getuid() if hasattr(os, "getuid") else 0
-    path = os.path.join(shm, f"{ARENA_PREFIX}{uid}-{os.getpid()}.bin")
+    if unique:
+        with _ARENA_LOCK:
+            _ARENA_SEQ += 1
+            seq = _ARENA_SEQ
+        path = os.path.join(shm, f"{prefix}{uid}-{os.getpid()}-{seq}.bin")
+    else:
+        path = os.path.join(shm, f"{prefix}{uid}-{os.getpid()}.bin")
     return path, f"one shared expert arena for {n_replicas} replicas ({path}): the experts are in RAM once"
 
 
@@ -229,7 +248,8 @@ def remove_arena(path: str | None) -> None:
     their pages."""
     if not path or path.startswith("win:"):      # (a Windows section goes with its last handle)
         return
-    fd = _MEMFDS.pop(path, None)
+    with _ARENA_LOCK:
+        fd = _MEMFDS.pop(path, None)
     if fd is not None:
         try:
             os.close(fd)
@@ -352,6 +372,9 @@ class ReplicaEngine:
         d["tl"] = threading.local()
         d["healing"] = {}
         d["heal_at"] = [0.0] * len(engines)
+        d["_closed"] = False
+        d["_unloaded"] = False
+        d["_lifecycle_gen"] = 0
         d["routed"] = [0] * len(engines)
         d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
         d["_grammar_stop_ids"] = ()
@@ -411,7 +434,7 @@ class ReplicaEngine:
 
     @property
     def unloaded(self) -> bool:
-        return all(getattr(e, "unloaded", False) for e in self.engines)
+        return self._unloaded or all(getattr(e, "unloaded", False) for e in self.engines)
 
     @property
     def starting(self) -> bool:
@@ -529,6 +552,11 @@ class ReplicaEngine:
 
     # ---- life cycle
     def restart(self, tries: int = 3):
+        with self.lock:
+            if self._closed:
+                raise RuntimeError("ReplicaEngine is closed")
+            self._unloaded = False
+            self._lifecycle_gen += 1
         dead = [k for k, e in enumerate(self.engines) if not e.alive()]
         errors: dict[int, BaseException] = {}
 
@@ -549,12 +577,18 @@ class ReplicaEngine:
             print(f"[strata] replica {k} did not start ({e}); the others serve", flush=True)
 
     def unload(self):
+        with self.lock:
+            self._unloaded = True
+            self._lifecycle_gen += 1
         for e in self.engines:
             e.unload()
         for k in range(len(self.engines)):
             self.router.forget(k)
 
     def close(self):
+        with self.lock:
+            self._closed = True
+            self._lifecycle_gen += 1
         err = None
         for e in self.engines:
             try:
@@ -564,6 +598,16 @@ class ReplicaEngine:
         remove_arena(self.__dict__.get("arena_file"))   # (an engine that still maps it keeps its pages)
         if err:
             raise err
+
+    @staticmethod
+    def _discard_healed(e, teardown: str) -> None:
+        try:
+            if teardown == "unload" and hasattr(e, "unload"):
+                e.unload()
+            else:
+                e.close()
+        except BaseException:                    # noqa: BLE001
+            pass
 
     # ---- routing
     def route(self, ids) -> int:
@@ -584,25 +628,48 @@ class ReplicaEngine:
 
     def heal(self) -> None:
         """Start a replica that died again, in the background (the others keep serving)."""
+        to_start: list[tuple[int, int]] = []
         now = time.monotonic()
-        for k, e in enumerate(self.engines):
-            if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
-                continue
-            if now < self.heal_at[k]:
-                continue
-            self.heal_at[k] = now + HEAL_COOLDOWN_S
-            self.healing[k] = True
+        with self.lock:
+            if self._closed or self._unloaded:
+                return
+            gen = self._lifecycle_gen
+            for k, e in enumerate(self.engines):
+                if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
+                    continue
+                if now < self.heal_at[k]:
+                    continue
+                self.heal_at[k] = now + HEAL_COOLDOWN_S
+                self.healing[k] = True
+                to_start.append((k, gen))
 
-            def run(k=k):
+        for k, gen in to_start:
+            def run(k=k, gen=gen):
+                e = self.engines[k]
                 try:
+                    with self.lock:
+                        if self._closed or self._unloaded or self._lifecycle_gen != gen:
+                            return
                     print(f"[strata] replica {k} had stopped; starting it again", flush=True)
-                    self.engines[k].restart()
+                    e.restart()
+                    with self.lock:
+                        stale = self._closed or self._unloaded or self._lifecycle_gen != gen
+                        teardown = "close" if self._closed else ("unload" if self._unloaded else "close")
+                    if stale:
+                        self._discard_healed(e, teardown)
+                        return
                     self.router.forget(k)
                     print(f"[strata] replica {k} is running again", flush=True)
                 except BaseException as x:       # noqa: BLE001
+                    with self.lock:
+                        stale = self._closed or self._unloaded or self._lifecycle_gen != gen
+                        teardown = "close" if self._closed else ("unload" if self._unloaded else "close")
+                    if stale and e.alive():
+                        self._discard_healed(e, teardown)
                     print(f"[strata] replica {k} did not start again: {x}", flush=True)
                 finally:
-                    self.healing[k] = False
+                    with self.lock:
+                        self.healing[k] = False
             threading.Thread(target=run, daemon=True).start()
 
     _compile_accepts_cancel = True

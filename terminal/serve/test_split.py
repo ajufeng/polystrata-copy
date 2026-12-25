@@ -1,9 +1,12 @@
 """Split serving (serve/split.py): the config, the decision, the hand-over with two fake engines, and every fallback.
 The engine-side proof (the continuation after a hand-over equals a single engine's) is tests/split_serve_exact.py."""
 import os
+import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 from serve import split as sp
 from serve.server import EngineDied, SessionRefused
@@ -272,6 +275,264 @@ class Handover(unittest.TestCase):
         self.assertEqual(self.e.reused, 400)                        # the prompt is read on the prefill card
         self.e.__dict__["cur"] = self.d
         self.assertEqual(self.e.reused, 7)                          # on the decode side: that engine's count
+
+
+class SafetyAndIsolation(unittest.TestCase):
+    def test_session_dir_isolates_user_dir_and_preserves_siblings_on_close_and_start_failure(self):
+        import serve.server as server
+
+        with tempfile.TemporaryDirectory(prefix="split-user-dir-") as user_dir:
+            sentinel = os.path.join(user_dir, "keep.txt")
+            nested_dir = os.path.join(user_dir, "subdir")
+            os.makedirs(nested_dir, exist_ok=True)
+            nested_file = os.path.join(nested_dir, "important.dat")
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write("do not delete")
+            with open(nested_file, "wb") as f:
+                f.write(b"valuable")
+
+            spec = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "dir": user_dir, "shared_arena": False}})
+            work = sp.session_dir(spec)
+            self.assertNotEqual(os.path.abspath(work), os.path.abspath(user_dir))
+            self.assertEqual(os.path.dirname(os.path.abspath(work)), os.path.abspath(user_dir))
+            self.assertTrue(os.path.basename(work).startswith("strata-split-"), work)
+
+            eng = SplitEngine(FakeEngine("p"), FakeEngine("d"), min_tokens=100, work_dir=work, say=lambda *_: None)
+            eng.close()
+            self.assertFalse(os.path.exists(work))
+            self.assertTrue(os.path.isdir(user_dir))
+            with open(sentinel, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "do not delete")
+            with open(nested_file, "rb") as f:
+                self.assertEqual(f.read(), b"valuable")
+
+            # Simulated startup failure inside server.start_split() must also only delete the per-session child dir.
+            created = []
+
+            class FailingOnSecond:
+                def __init__(self, *a, **kw):
+                    if len(created) == 1:
+                        raise EngineDied("decode failed to start")
+                    self.closed = False
+                    created.append(self)
+
+                def close(self):
+                    self.closed = True
+
+            cfg = {"exe": "strata", "args": [], "gpu": [0, 1],
+                   "split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "dir": user_dir, "shared_arena": False}}
+            with mock.patch.object(server, "StrataEngine", FailingOnSecond):
+                with self.assertRaises(EngineDied):
+                    server.start_split(cfg, spec, "strata", [], False)
+            self.assertEqual(len(created), 1)
+            self.assertTrue(created[0].closed)
+            self.assertTrue(os.path.isdir(user_dir))
+            with open(sentinel, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "do not delete")
+            with open(nested_file, "rb") as f:
+                self.assertEqual(f.read(), b"valuable")
+            leftovers = [name for name in os.listdir(user_dir) if name.startswith("strata-split-")]
+            self.assertEqual(leftovers, [])
+
+    def test_two_split_instances_get_distinct_devshm_arenas_and_close_is_isolated(self):
+        with tempfile.TemporaryDirectory(prefix="split-pack-") as pack_dir, \
+                tempfile.TemporaryDirectory(prefix="split-shm-") as shm_dir:
+            with open(os.path.join(pack_dir, "experts.bin"), "wb") as f:
+                f.write(b"x" * 1024)
+            spec = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1}})
+            cfg = {"args": ["--pack", pack_dir]}
+            path1, _ = sp.arena_path(cfg, spec, shm=shm_dir, platform="linux", free_bytes=100 << 30, use_memfd=False)
+            path2, _ = sp.arena_path(cfg, spec, shm=shm_dir, platform="linux", free_bytes=100 << 30, use_memfd=False)
+            self.assertTrue(path1 and path2)
+            self.assertNotEqual(path1, path2)
+            self.assertNotIn("strata-split-arena.bin", path1)
+            self.assertNotIn("strata-split-arena.bin", path2)
+            self.assertTrue(path1.startswith(shm_dir) and path2.startswith(shm_dir))
+
+            with open(path1, "wb") as f:
+                f.write(b"arena-1")
+            with open(path2, "wb") as f:
+                f.write(b"arena-2")
+
+            e1 = SplitEngine(FakeEngine("p1"), FakeEngine("d1"), arena_file=path1, say=lambda *_: None)
+            e2 = SplitEngine(FakeEngine("p2"), FakeEngine("d2"), arena_file=path2, say=lambda *_: None)
+            e1.close()
+            self.assertFalse(os.path.exists(path1))
+            self.assertTrue(os.path.exists(path2))
+            with open(path2, "rb") as f:
+                self.assertEqual(f.read(), b"arena-2")
+            e2.close()
+            self.assertFalse(os.path.exists(path2))
+
+            # A user-named shared_arena file must never be unlinked on close().
+            user_arena = os.path.join(shm_dir, "user-shared-arena.bin")
+            with open(user_arena, "wb") as f:
+                f.write(b"keep-me")
+            named_spec = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "shared_arena": user_arena}})
+            named_path, _ = sp.arena_path({"args": []}, named_spec, platform="linux")
+            self.assertEqual(named_path, os.path.abspath(user_arena))
+            e3 = SplitEngine(FakeEngine("p3"), FakeEngine("d3"), arena_file=named_path, say=lambda *_: None)
+            e3.close()
+            self.assertTrue(os.path.exists(user_arena))
+
+    @unittest.skipUnless(hasattr(os, "memfd_create") and sys.platform.startswith("linux"), "Linux memfd")
+    def test_two_split_instances_get_distinct_memfd_arenas_and_close_is_isolated(self):
+        with tempfile.TemporaryDirectory(prefix="split-pack-") as pack_dir:
+            with open(os.path.join(pack_dir, "experts.bin"), "wb") as f:
+                f.write(b"x" * 1024)
+            spec = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1}})
+            cfg = {"args": ["--pack", pack_dir]}
+            path1, _ = sp.arena_path(cfg, spec, platform="linux", free_bytes=100 << 30, use_memfd=True)
+            path2, _ = sp.arena_path(cfg, spec, platform="linux", free_bytes=100 << 30, use_memfd=True)
+            self.assertTrue(path1 and path2)
+            self.assertNotEqual(path1, path2)
+            self.assertTrue(path1.startswith(f"/proc/{os.getpid()}/fd/"))
+            self.assertTrue(path2.startswith(f"/proc/{os.getpid()}/fd/"))
+            fd1 = int(path1.rsplit("/", 1)[1])
+            fd2 = int(path2.rsplit("/", 1)[1])
+
+            e1 = SplitEngine(FakeEngine("p1"), FakeEngine("d1"), arena_file=path1, say=lambda *_: None)
+            e2 = SplitEngine(FakeEngine("p2"), FakeEngine("d2"), arena_file=path2, say=lambda *_: None)
+            try:
+                e1.close()
+                with self.assertRaises(OSError):
+                    os.fstat(fd1)
+                self.assertGreaterEqual(os.fstat(fd2).st_size, 0)
+            finally:
+                e2.close()
+            with self.assertRaises(OSError):
+                os.fstat(fd2)
+
+    def _wait_heal_done(self, eng: SplitEngine, timeout: float = 5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with eng.lock:
+                if not eng.healing:
+                    return
+            time.sleep(0.01)
+        self.fail("heal thread did not finish in time")
+
+    def test_concurrent_heal_launches_at_most_once(self):
+        started = threading.Event()
+        release = threading.Event()
+        restart_calls = 0
+        count_lock = threading.Lock()
+
+        class SlowPrefill(FakeEngine):
+            def restart(self, tries=3):
+                nonlocal restart_calls
+                with count_lock:
+                    restart_calls += 1
+                started.set()
+                release.wait(timeout=5.0)
+                self.up = True
+
+        p, d = SlowPrefill("p"), FakeEngine("d")
+        p.up = False
+        eng = SplitEngine(p, d, say=lambda *_: None)
+        try:
+            n_threads = 8
+            barrier = threading.Barrier(n_threads)
+            threads = [threading.Thread(target=lambda: (barrier.wait(), eng.heal())) for _ in range(n_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertTrue(started.wait(timeout=5.0))
+            release.set()
+            self._wait_heal_done(eng)
+            self.assertEqual(restart_calls, 1)
+            self.assertTrue(p.alive())
+        finally:
+            release.set()
+            eng.close()
+
+    def test_close_racing_with_inflight_heal_terminates_resurrected_engine(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class RacingPrefill(FakeEngine):
+            def __init__(self):
+                super().__init__("p")
+                self.up = False
+                self.restart_calls = 0
+                self.close_calls = 0
+                self.events = []
+
+            def restart(self, tries=3):
+                self.restart_calls += 1
+                self.events.append("restart_start")
+                entered.set()
+                release.wait(timeout=5.0)
+                self.up = True
+                self.events.append("restart_end")
+
+            def close(self):
+                self.close_calls += 1
+                self.up = False
+                self.events.append("close")
+
+        p, d = RacingPrefill(), FakeEngine("d")
+        eng = SplitEngine(p, d, say=lambda *_: None)
+        eng.heal()
+        self.assertTrue(entered.wait(timeout=5.0))
+        eng.close()
+        release.set()
+        self._wait_heal_done(eng)
+
+        self.assertFalse(p.alive(), "resurrected prefill process must be terminated on close()")
+        self.assertEqual(p.restart_calls, 1)
+        self.assertGreaterEqual(p.close_calls, 2)
+        self.assertEqual(p.events[-1], "close")
+        # Calling heal() after close() must never spawn another restart.
+        eng.heal_at = 0.0
+        eng.heal()
+        self.assertEqual(p.restart_calls, 1)
+
+    def test_unload_racing_with_inflight_heal_terminates_resurrected_engine(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class RacingPrefill(FakeEngine):
+            def __init__(self):
+                super().__init__("p")
+                self.up = False
+                self.restart_calls = 0
+                self.unload_calls = 0
+                self.events = []
+
+            def restart(self, tries=3):
+                self.restart_calls += 1
+                self.events.append("restart_start")
+                entered.set()
+                release.wait(timeout=5.0)
+                self.up = True
+                self.unloaded = False
+                self.events.append("restart_end")
+
+            def unload(self):
+                self.unload_calls += 1
+                self.up = False
+                self.unloaded = True
+                self.events.append("unload")
+
+        p, d = RacingPrefill(), FakeEngine("d")
+        eng = SplitEngine(p, d, say=lambda *_: None)
+        try:
+            eng.heal()
+            self.assertTrue(entered.wait(timeout=5.0))
+            eng.unload()
+            release.set()
+            self._wait_heal_done(eng)
+
+            self.assertFalse(p.alive(), "resurrected prefill process must be unloaded/reaped on unload()")
+            self.assertTrue(p.unloaded)
+            self.assertEqual(p.restart_calls, 1)
+            self.assertGreaterEqual(p.unload_calls, 2)
+            self.assertEqual(p.events[-1], "unload")
+        finally:
+            release.set()
+            eng.close()
 
 
 if __name__ == "__main__":
