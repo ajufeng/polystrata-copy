@@ -26,11 +26,12 @@ winget install -e --id Python.Python.3.12 --scope user --silent --source winget 
 call :findpy
 if defined PY goto venv
 :pyorg
-echo  Downloading the Python installer from python.org ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; Invoke-WebRequest -UseBasicParsing https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe -OutFile \"$env:TEMP\strata-python-setup.exe\""
-if exist "%TEMP%\strata-python-setup.exe" "%TEMP%\strata-python-setup.exe" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0
+echo  Downloading and verifying the Python installer from python.org ...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $url='https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe'; $want='67b5635e80ea51072b87941312d00ec8927c4db9ba18938f7ad2d27b328b95fb'; $dir=Join-Path ([IO.Path]::GetTempPath()) ('strata-python-' + [IO.Path]::GetRandomFileName()); [void](New-Item -ItemType Directory -Path $dir -ErrorAction Stop); try { $exe=Join-Path $dir 'python-3.12.10-amd64.exe'; Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe -ErrorAction Stop; $got=(Get-FileHash -Algorithm SHA256 -LiteralPath $exe -ErrorAction Stop).Hash.ToLowerInvariant(); if ($got -ne $want) { [Console]::Error.WriteLine(('Python installer SHA-256 mismatch (got ' + $got + ', expected ' + $want + '). Aborting.')); exit 1 }; $p=Start-Process -FilePath $exe -ArgumentList '/quiet','InstallAllUsers=0','PrependPath=1','Include_launcher=1','Include_test=0' -Wait -PassThru -ErrorAction Stop; if ($p.ExitCode -ne 0) { exit $p.ExitCode } } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }"
+if errorlevel 1 goto pyfail
 call :findpy
 if defined PY goto venv
+:pyfail
 echo.
 echo  Python could not be installed automatically.
 echo  Install 64-bit Python 3.12 from https://www.python.org/downloads/ ("Add python.exe to PATH"),

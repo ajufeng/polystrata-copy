@@ -127,14 +127,32 @@ class Feed(unittest.TestCase):
                 v = subprocess.run([str(home / ".local" / "bin" / "strata"), "--version"], capture_output=True, text=True, env=env, timeout=60)
                 self.assertEqual(v.returncode, 0, v.stderr)
                 # an archive with one top folder (a terminal archive, not the feed's control package) installs too
+                # when it is legitimately signed in the feed
+                import feed_tool as ft
+                from strata_control import signing
                 data = archive.read_bytes()
                 (feed / "top.tar.gz").write_bytes(data)
-                (feed / "install-manifest.txt").write_text(f"{PLAT} 9.9.9 top.tar.gz {hashlib.sha256(data).hexdigest()} {len(data)}" + chr(10))
+                top_sha = hashlib.sha256(data).hexdigest()
+                orig_feed_bytes = (feed / "strata-feed.json").read_bytes()
+                orig_sig_bytes = (feed / "strata-feed.json.sig").read_bytes()
+                top_doc = json.loads(orig_feed_bytes.decode("utf-8"))
+                top_doc["control"]["packages"][0].update({"url": "top.tar.gz", "sha256": top_sha, "size": len(data)})
+                top_payload = (json.dumps(top_doc, indent=1, sort_keys=True) + "\n").encode("utf-8")
+                top_key = ft._load_key(work / "keys" / "feed-key.json")
+                top_sig = (json.dumps(signing.sign_bytes(top_key, top_payload)) + "\n").encode("utf-8")
+                feed_names = ("strata-feed.json", "strata-feed-linux-aarch64.json") if PLAT == "linux-aarch64" else ("strata-feed.json",)
+                for fname in feed_names:
+                    (feed / fname).write_bytes(top_payload)
+                    (feed / (fname + ".sig")).write_bytes(top_sig)
+                (feed / "install-manifest.txt").write_text(f"{PLAT} 9.9.9 top.tar.gz {top_sha} {len(data)}" + chr(10))
                 home3 = work / "home3"
                 home3.mkdir()
                 r = subprocess.run(["sh", str(feed / "install.sh")], capture_output=True, text=True, env={**env, "HOME": str(home3)}, timeout=240)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertTrue((home3 / ".local" / "share" / "strata" / "terminal" / "9.9.9" / "bin" / "strata").exists())
+                for fname in feed_names:
+                    (feed / fname).write_bytes(orig_feed_bytes)
+                    (feed / (fname + ".sig")).write_bytes(orig_sig_bytes)
                 (feed / "install-manifest.txt").write_text(" ".join(line) + chr(10))
                 # a damaged download is refused and nothing is installed
                 data = (feed / line[2]).read_bytes()

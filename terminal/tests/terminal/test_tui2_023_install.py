@@ -3,6 +3,7 @@ old state and one next step, and the installer prints the whole cause; #12 (A04)
 accented letters."""
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from strata_control import feed as feedmod, updater
+from strata_control import feed as feedmod, signing, updater
 from tests.terminal import test_updater
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,8 +42,34 @@ def stub_release(folder: Path, body: str) -> str:
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("strata-terminal-0.1.48-windows-x86_64/bin/strata.cmd", body)
         z.writestr("strata-terminal-0.1.48-windows-x86_64/strata.py", "# stub\n")
-    (folder / "install-manifest.txt").write_text(
-        f"windows-x86_64 0.1.48 terminal.zip {hashlib.sha256(archive.read_bytes()).hexdigest()} {archive.stat().st_size}\n")
+    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    size = archive.stat().st_size
+    (folder / "install-manifest.txt").write_text(f"windows-x86_64 0.1.48 terminal.zip {sha} {size}\n", encoding="utf-8")
+    key = signing.generate_key()
+    doc = {
+        "schema_version": 1,
+        "feed": "strata-updates",
+        "channel": "stable",
+        "sequence": 1,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "expires_at": None,
+        "control": {
+            "version": "0.1.48",
+            "packages": [{
+                "platform": "windows-x86_64",
+                "format": "zip",
+                "url": "terminal.zip",
+                "size": size,
+                "sha256": sha,
+                "installed_bytes": size,
+                "entry": "strata.py",
+            }],
+        },
+    }
+    payload = (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    (folder / "strata-feed.json").write_bytes(payload)
+    (folder / "strata-feed.json.sig").write_text(json.dumps(signing.sign_bytes(key, payload)) + "\n", encoding="utf-8")
+    (folder / "test-trust.json").write_text(json.dumps({"keys": [signing.public_part(key)]}, indent=1) + "\n", encoding="utf-8")
     return "file:///" + folder.as_posix()
 
 
@@ -56,7 +83,7 @@ class WindowsInstaller(unittest.TestCase):
     def run_installer(self, feed: str, data: Path):
         runner = self.root / "run.ps1"
         runner.write_text("$ErrorActionPreference = 'Continue'\n"
-                          f"$env:STRATA_FEED = '{feed}'; $env:STRATA_DATA_DIR = '{data}'; $env:STRATA_NO_PATH = '1'\n"
+                          f"$env:STRATA_FEED = '{feed}'; $env:STRATA_DATA_DIR = '{data}'; $env:STRATA_NO_PATH = '1'; $env:STRATA_INSTALL_TEST_TRUST = '1'\n"
                           f"try {{ Invoke-Expression (Get-Content -Raw -LiteralPath '{INSTALL_PS1}') }} catch {{ Write-Host \"STOPPED\" }}\n",
                           encoding="utf-8-sig")
         done = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner)], capture_output=True, text=True,

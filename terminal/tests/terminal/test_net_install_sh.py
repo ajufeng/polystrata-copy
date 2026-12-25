@@ -114,7 +114,8 @@ class InstallPs1Text(unittest.TestCase):
     def test_every_download_goes_through_fetch_with_the_limits(self):
         self.assertNotIn("Invoke-WebRequest", self.ps1)
         self.assertNotIn("Invoke-RestMethod", self.ps1)
-        self.assertEqual(len(re.findall(r"\bFetch \"\$feed/", self.ps1)), 3)
+        # 5 downloads: install-manifest.txt, test-trust.json (optional), strata-feed.json, strata-feed.json.sig, archive
+        self.assertEqual(len(re.findall(r"\bFetch \"\$feed/", self.ps1)), 5)
         for text in ("$req.Timeout = 15000", "$req.ReadWriteTimeout = 60000", "Start-Sleep -Seconds 2", "$try -lt 2 -and $timedOut",
                      "[Net.WebExceptionStatus]::Timeout", "$ProgressPreference = 'SilentlyContinue'", "DefaultNetworkCredentials"):
             self.assertIn(text, self.ps1)

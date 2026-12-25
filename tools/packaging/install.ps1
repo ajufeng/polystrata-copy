@@ -4,10 +4,12 @@
 #
 # What it does, in order (and nothing else):
 #   1. finds out which computer this is (Windows, processor, graphics card);
-#   2. downloads the Terminal archive named in the release folder's install-manifest.txt and checks its SHA-256 against it;
+#   2. fetches install-manifest.txt and the signed feed (strata-feed.json + .sig), verifies the feed's Ed25519 signature
+#      against the pinned release public key BEFORE downloading or unpacking anything, downloads the Terminal archive and
+#      checks its SHA-256 against the signed feed;
 #   3. unpacks it into  %LOCALAPPDATA%\Strata\terminal\<version>  (no administrator rights);
-#   4. checks the release's signed feed with the Terminal it just unpacked (`strata update --check`); if that fails it removes what it
-#      unpacked and stops;
+#   4. runs `strata update --check` from the verified Terminal to enforce local anti-downgrade and feed policy checks; if
+#      that fails it removes what it unpacked and stops;
 #   5. adds  %LOCALAPPDATA%\Strata\terminal\current\bin  to your user PATH and prints:  Installed. Run: strata launch
 #
 # The engine and the model are not part of this: `strata launch` fetches the engine for your graphics card the first time you choose
@@ -20,6 +22,176 @@
 & {   # a child scope: `irm | iex` runs in the caller's scope, and this script's variables must not overwrite the caller's
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# Pinned Ed25519 release feed public key (matches terminal/strata_control/update_keys.json).
+$releaseKeyId = '5d1bc23abbeffd0d'
+$releaseKeyPub = 'KjnXZB0T1r3dmBNot8h+c4rTicRtllg1LH9fUlTw4ZY='
+
+# <ed25519-verify>
+function Get-Ed25519KeyId([byte[]]$pub) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha256.ComputeHash($pub)
+        return ([BitConverter]::ToString($digest, 0, 8).Replace('-', '').ToLowerInvariant())
+    }
+    finally { $sha256.Dispose() }
+}
+
+function Verify-Ed25519([byte[]]$pub, [byte[]]$msg, [byte[]]$sig) {
+    if ($null -eq $pub -or $null -eq $sig -or $pub.Length -ne 32 -or $sig.Length -ne 64) { return $false }
+    try { Add-Type -AssemblyName System.Numerics -ErrorAction SilentlyContinue } catch { }
+    $P   = [bigint]::Parse('57896044618658097711785492504343953926634992332820282019728792003956564819949')
+    $Pm2 = [bigint]::Parse('57896044618658097711785492504343953926634992332820282019728792003956564819947')
+    $P38 = [bigint]::Parse('7237005577332262213973186563042994240829374041602535252466099000494570602494')
+    $L   = [bigint]::Parse('7237005577332262213973186563042994240857116359379907606001950938285454250989')
+    $D   = [bigint]::Parse('37095705934669439343138083508754565189542113879843219016388785533085940283555')
+    $I   = [bigint]::Parse('19681161376707505956807079304988542015446066515923890162744021073123829784752')
+    $G   = @(
+        [bigint]::Parse('15112221349535400772501151409588531511454012693041857206046113283949847762202'),
+        [bigint]::Parse('46316835694926478169428394003475163141307993866256225615783033603165251855960'),
+        [bigint]::One,
+        [bigint]::Parse('46827403850823179245072216630277197565144205554125654976674165829533817101731')
+    )
+    $two = [bigint]2
+    $modP = {
+        param([bigint]$x)
+        $r = $x % $P
+        if ($r.Sign -lt 0) { $r += $P }
+        return $r
+    }
+    $fromLE = {
+        param([byte[]]$b, [int]$offset, [int]$count)
+        $buf = New-Object byte[] ($count + 1)
+        [Array]::Copy($b, $offset, $buf, 0, $count)
+        return (New-Object System.Numerics.BigInteger (,$buf))
+    }
+    $decompress = {
+        param([byte[]]$b, [int]$offset)
+        $buf = New-Object byte[] 33
+        [Array]::Copy($b, $offset, $buf, 0, 32)
+        $sign = if (($buf[31] -band 0x80) -ne 0) { 1 } else { 0 }
+        $buf[31] = [byte]($buf[31] -band 0x7F)
+        $y = New-Object System.Numerics.BigInteger (,$buf)
+        if ($y -ge $P) { return $null }
+        $y2 = & $modP ($y * $y)
+        $u = & $modP ($y2 - [bigint]::One)
+        $v = & $modP ($D * $y2 + [bigint]::One)
+        $xx = & $modP ($u * [bigint]::ModPow($v, $Pm2, $P))
+        $x = [bigint]::ModPow($xx, $P38, $P)
+        if ((& $modP ($x * $x - $xx)) -ne [bigint]::Zero) { $x = & $modP ($x * $I) }
+        if ((& $modP ($x * $x - $xx)) -ne [bigint]::Zero) { return $null }
+        if ($x -eq [bigint]::Zero -and $sign -eq 1) { return $null }
+        $xOdd = if ($x.IsEven) { 0 } else { 1 }
+        if ($xOdd -ne $sign) { $x = $P - $x }
+        return @($x, $y, [bigint]::One, (& $modP ($x * $y)))
+    }
+    $ptAdd = {
+        param($a, $b)
+        $a1 = & $modP (($a[1] - $a[0]) * ($b[1] - $b[0]))
+        $b1 = & $modP (($a[1] + $a[0]) * ($b[1] + $b[0]))
+        $c1 = & $modP ($two * $a[3] * $b[3] * $D)
+        $d1 = & $modP ($two * $a[2] * $b[2])
+        $e = & $modP ($b1 - $a1)
+        $f = & $modP ($d1 - $c1)
+        $g = & $modP ($d1 + $c1)
+        $h = & $modP ($b1 + $a1)
+        return @((& $modP ($e * $f)), (& $modP ($g * $h)), (& $modP ($f * $g)), (& $modP ($e * $h)))
+    }
+    $ptMul = {
+        param([bigint]$scalar, $pt)
+        $res = @([bigint]::Zero, [bigint]::One, [bigint]::One, [bigint]::Zero)
+        $cur = $pt
+        while ($scalar.Sign -gt 0) {
+            if (-not $scalar.IsEven) { $res = & $ptAdd $res $cur }
+            $cur = & $ptAdd $cur $cur
+            $scalar = [bigint]::Divide($scalar, $two)
+        }
+        return $res
+    }
+    $ptA = & $decompress $pub 0
+    $ptR = & $decompress $sig 0
+    if ($null -eq $ptA -or $null -eq $ptR) { return $false }
+    $s = & $fromLE $sig 32 32
+    if ($s -ge $L) { return $false }
+    $sha512 = [Security.Cryptography.SHA512]::Create()
+    try {
+        $ms = New-Object IO.MemoryStream
+        try {
+            $ms.Write($sig, 0, 32)
+            $ms.Write($pub, 0, 32)
+            if ($msg.Length -gt 0) { $ms.Write($msg, 0, $msg.Length) }
+            $hash = $sha512.ComputeHash($ms.ToArray())
+        }
+        finally { $ms.Dispose() }
+    }
+    finally { $sha512.Dispose() }
+    $h = (& $fromLE $hash 0 64) % $L
+    if ($h.Sign -lt 0) { $h += $L }
+    $lhs = & $ptMul $s $G
+    $rhs = & $ptAdd $ptR (& $ptMul $h $ptA)
+    $eqX = (& $modP ($lhs[0] * $rhs[2] - $rhs[0] * $lhs[2])) -eq [bigint]::Zero
+    $eqY = (& $modP ($lhs[1] * $rhs[2] - $rhs[1] * $lhs[2])) -eq [bigint]::Zero
+    return ($eqX -and $eqY)
+}
+# </ed25519-verify>
+
+function Verify-SignedFeed([string]$feedPath, [string]$sigPath, [string]$plat, [string]$ver, [string]$relUrl, [string]$wantSha, [long]$wantSize, [string]$extraKeysPath) {
+    $trusted = @{}
+    $relPub = [Convert]::FromBase64String($releaseKeyPub)
+    if ($relPub.Length -ne 32 -or (Get-Ed25519KeyId $relPub) -ne $releaseKeyId) {
+        Die 'internal error: pinned release key is invalid.'
+    }
+    $trusted[$releaseKeyId] = $relPub
+    if ($extraKeysPath) {
+        try {
+            $rawKeys = [IO.File]::ReadAllText($extraKeysPath, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+            $parsedKeys = $rawKeys | ConvertFrom-Json
+        }
+        catch { Die "trusted key file cannot be read ($($_.Exception.Message)). Nothing was installed." }
+        $entries = if ($parsedKeys -is [System.Collections.IEnumerable] -and -not ($parsedKeys -is [string]) -and -not ($parsedKeys.PSObject.Properties['keys'])) { @($parsedKeys) } else { @($parsedKeys.keys) }
+        if ($entries.Count -eq 0) { Die 'trusted key file has no list of keys. Nothing was installed.' }
+        foreach ($entry in $entries) {
+            if ($null -eq $entry -or $entry.alg -ne 'ed25519') { Die 'trusted key entry must have alg ed25519. Nothing was installed.' }
+            try { $pub = [Convert]::FromBase64String([string]$entry.public) }
+            catch { Die 'trusted key entry has invalid base64 public key. Nothing was installed.' }
+            if ($pub.Length -ne 32 -or [string]$entry.key_id -ne (Get-Ed25519KeyId $pub)) {
+                Die 'trusted key entry key_id does not match public key. Nothing was installed.'
+            }
+            $trusted[[string]$entry.key_id] = $pub
+        }
+    }
+    $payload = [IO.File]::ReadAllBytes($feedPath)
+    try {
+        $sigText = [IO.File]::ReadAllText($sigPath, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $sigObj = $sigText | ConvertFrom-Json
+    }
+    catch { Die 'the update feed signature file is not valid JSON. Nothing was installed.' }
+    if ($null -eq $sigObj -or $sigObj.alg -ne 'ed25519') { Die 'the feed signature is not an ed25519 signature. Nothing was installed.' }
+    $kid = [string]$sigObj.key_id
+    if (-not $trusted.ContainsKey($kid)) { Die "the feed signature was made by an untrusted key ('$kid'). Nothing was installed." }
+    try { $sigRaw = [Convert]::FromBase64String([string]$sigObj.value) }
+    catch { Die 'the feed signature value is not valid base64. Nothing was installed.' }
+    if ($sigRaw.Length -ne 64 -or -not (Verify-Ed25519 $trusted[$kid] $payload $sigRaw)) {
+        Die 'the feed signature does not match the signed feed. Nothing was installed.'
+    }
+    try {
+        $feedObj = ([Text.Encoding]::UTF8.GetString($payload).TrimStart([char]0xFEFF)) | ConvertFrom-Json
+    }
+    catch { Die 'the signed feed is not valid JSON. Nothing was installed.' }
+    if ($null -eq $feedObj -or [int]$feedObj.schema_version -ne 1) { Die 'the signed feed has an unsupported schema_version. Nothing was installed.' }
+    if ($null -eq $feedObj.control -or [string]$feedObj.control.version -ne $ver) {
+        Die 'the signed feed does not match the version in install-manifest.txt. Nothing was installed.'
+    }
+    $matched = $false
+    foreach ($pkg in @($feedObj.control.packages)) {
+        if ($null -eq $pkg) { continue }
+        if ([string]$pkg.platform -eq $plat -and [string]$pkg.format -eq 'zip' -and [string]$pkg.url -eq $relUrl -and ([string]$pkg.sha256).ToLowerInvariant() -eq $wantSha -and [long]$pkg.size -eq $wantSize) {
+            $matched = $true
+            break
+        }
+    }
+    if (-not $matched) { Die "install-manifest.txt does not match the signed feed entry for $plat. Nothing was installed." }
+}
 
 function Die([string]$msg) { [Console]::Error.WriteLine("strata installer: $msg"); throw "strata installer stopped" }
 # older Windows 10 builds offer only TLS 1.0/1.1 to Windows PowerShell 5.1, and GitHub accepts only 1.2; a company proxy may want the Windows sign-in
@@ -123,8 +295,31 @@ try {
     }
     $line = Get-Content (Join-Path $work 'manifest.txt') | Where-Object { $_ -match "^$platform\s" } | Select-Object -First 1
     if (-not $line) { Die "this release has no Terminal for $platform." }
-    $f = -split $line
-    $version, $rel, $want, $size = $f[1], $f[2], $f[3].ToLower(), $f[4]
+    $f = @($line.Trim() -split '\s+')
+    if ($f.Count -ne 5 -or $f[0] -ne $platform) { Die "install-manifest.txt has a malformed entry for $platform. Nothing was installed." }
+    $version, $rel, $want, $sizeText = $f[1], $f[2], $f[3].ToLowerInvariant(), $f[4]
+    if ([string]::IsNullOrEmpty($version) -or $version -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$' -or $version.Contains('..') -or $version.Contains('/') -or $version.Contains('\')) {
+        Die "install-manifest.txt names an invalid version ($version). Nothing was installed."
+    }
+    if ([string]::IsNullOrEmpty($rel) -or $rel -match '\s|://' -or $rel.StartsWith('/') -or $rel.Contains('\') -or (($rel -split '/') -contains '..') -or $rel.Contains('//') -or $rel -notmatch '^[A-Za-z0-9._/@%+-]+$') {
+        Die "install-manifest.txt names an invalid archive path ($rel). Nothing was installed."
+    }
+    if ($want -notmatch '^[0-9a-f]{64}$') { Die 'install-manifest.txt has an invalid SHA-256 checksum. Nothing was installed.' }
+    if ($sizeText -notmatch '^[0-9]+$') { Die 'install-manifest.txt has an invalid archive size. Nothing was installed.' }
+    $size = [long]$sizeText
+
+    if ($env:STRATA_INSTALL_TEST_TRUST -eq '1') {
+        $trust = Join-Path $work 'test-trust.json'
+        try { Fetch "$feed/test-trust.json" $trust } catch { Die 'the test feed has no test-trust.json' }
+        $env:STRATA_UPDATE_TRUSTED_KEYS = $trust
+    }
+    Write-Host "Checking the release's signature..."
+    $feedJson = Join-Path $work 'strata-feed.json'
+    $feedSig = Join-Path $work 'strata-feed.json.sig'
+    try { Fetch "$feed/strata-feed.json" $feedJson } catch { Die 'the release folder has no signed feed (strata-feed.json), so nothing was installed.' }
+    try { Fetch "$feed/strata-feed.json.sig" $feedSig } catch { Die 'the release folder has no feed signature (strata-feed.json.sig), so nothing was installed.' }
+    Verify-SignedFeed $feedJson $feedSig $platform $version $rel $want $size $env:STRATA_UPDATE_TRUSTED_KEYS
+
     Write-Host "  Terminal $version ($([math]::Round([double]$size / 1MB)) MB)"
     Write-Host 'Downloading...'
     $zip = Join-Path $work 'terminal.zip'
@@ -133,13 +328,18 @@ try {
         [Console]::Error.WriteLine("    $($_.Exception.Message)")
         Die "the download stopped: $feedHost did not answer, or no data came for 60 seconds. Run the same line again; nothing was installed."
     }
-    $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+    $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
     if ($got -ne $want) { Die "the download does not match the release's checksum (got $got, wanted $want). It was not installed; try again." }
     Write-Host '  Checksum ok.'
 
-    $dest = Join-Path $data "terminal\$version"
+    $terminalDir = Join-Path $data 'terminal'
+    New-Item -ItemType Directory -Force -Path $terminalDir | Out-Null
+    $terminalRoot = [IO.Path]::GetFullPath($terminalDir).TrimEnd('\', '/')
+    $dest = [IO.Path]::GetFullPath((Join-Path $terminalRoot $version))
+    if ([IO.Path]::GetDirectoryName($dest).TrimEnd('\', '/') -ine $terminalRoot) {
+        Die "refusing unsafe install destination ($dest). Nothing was installed."
+    }
     $incoming = "$dest.incoming"
-    New-Item -ItemType Directory -Force -Path (Join-Path $data 'terminal') | Out-Null
     if (Test-Path $incoming) { Remove-Item -Recurse -Force $incoming }
     $tooLong = 'If it says a path is too long, set $env:STRATA_DATA_DIR to a short folder such as C:\Strata and run this again; otherwise check the free disk space.'
     try {
@@ -152,7 +352,6 @@ try {
         if (-not $tar) { $tar = Get-Command tar.exe -ErrorAction SilentlyContinue }
         if ($tar) {
             $tag = 'u' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
-            $terminalDir = Join-Path $data 'terminal'
             Push-Location -LiteralPath $terminalDir
             try {
                 Copy-Item -LiteralPath $zip -Destination "$tag.zip"
@@ -176,12 +375,6 @@ try {
         $moved = "$dest.moved"; Move-Item $inner.FullName $moved; Remove-Item -Recurse -Force $incoming; Move-Item $moved $incoming
     }
 
-    if ($env:STRATA_INSTALL_TEST_TRUST -eq '1') {
-        $trust = Join-Path $work 'test-trust.json'
-        try { Fetch "$feed/test-trust.json" $trust } catch { Remove-Item -Recurse -Force $incoming; Die 'the test feed has no test-trust.json' }
-        $env:STRATA_UPDATE_TRUSTED_KEYS = $trust
-    }
-    Write-Host "Checking the release's signature..."
     $strata = Join-Path $incoming 'bin\strata.cmd'
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'      # a native program's stderr note must not stop the script
     $out = & $strata update --check --no-engine --feed $feed 2>&1 | Out-String
