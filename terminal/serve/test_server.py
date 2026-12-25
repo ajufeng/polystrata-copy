@@ -7046,13 +7046,15 @@ class ImageSources(unittest.TestCase):
 
     def test_network_paths_are_refused_before_any_look(self):
         from serve.server import Vision
-        with mock.patch("os.path.isfile") as isfile, mock.patch.object(Path, "read_bytes") as read:
+        with mock.patch("os.open") as os_open, mock.patch("os.path.isfile") as isfile, \
+                mock.patch.object(Path, "read_bytes") as read:
             for src in self.NETWORK:
                 with self.subTest(src=src), self.assertRaisesRegex(ValueError, "network paths"):
                     Vision.load(src)
+        os_open.assert_not_called()
         isfile.assert_not_called()
         read.assert_not_called()
-        with tempfile.TemporaryDirectory() as d:                    # files on this computer load as before
+        with tempfile.TemporaryDirectory() as d:                    # files on this computer load directly via Vision.load
             f = Path(d) / "x.png"
             f.write_bytes(b"\x89PNG\r\n\x1a\n")
             for src in (str(f), "file://" + str(f), "data:image/png;base64,iVBORw0KGgo="):
@@ -7068,7 +7070,8 @@ class ImageSources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "x.png"
             f.write_bytes(b"x")
-            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
+            with mock.patch("os.open", side_effect=PermissionError("denied")), \
+                    self.assertRaisesRegex(ValueError, "could not be read from"):
                 Vision.load(str(f))
 
     def test_a_url_is_read_up_to_the_cap(self):
@@ -7097,7 +7100,9 @@ class ImageSources(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            with mock.patch.object(server, "IMAGE_URL_MAX", 1000):
+            # Loopback is blocked by default SSRF checks (verified in test_security.py); allow it only here to test caps.
+            with mock.patch.object(server, "IMAGE_URL_MAX", 1000), \
+                    mock.patch.object(server, "_is_public_image_ip", return_value=True):
                 for q in ("", "?length"):
                     with self.subTest(q=q):
                         self.assertEqual(server.Vision.load(base + "/small" + q), b"x" * 100)
@@ -7171,6 +7176,21 @@ class ImageSources(unittest.TestCase):
                 self.assertEqual(vision.got, [])                    # nothing was read
                 svc.trusted_origins = ["https://app.example"]
                 data = "data:image/png;base64,iVBORw0KGgo="
+                # Local filesystem paths are disabled over the HTTP API by default, even without Origin (curl/SDKs).
+                for headers in ({"Content-Type": "application/json"},
+                                {"Content-Type": "application/json", "Origin": "http://" + host},
+                                {"Content-Type": "application/json", "Origin": "https://app.example"}):
+                    with self.subTest(mode="default-deny", headers=headers):
+                        status, b = post("/v1/chat/completions", f, headers)
+                        self.assertEqual(status, 400, b)
+                        self.assertIn("disabled", b["error"]["message"])
+                self.assertEqual(vision.got, [])                    # nothing was read
+                # Explicit opt-in allowlist (svc.image_dirs) permits files strictly inside that directory for
+                # non-foreign callers, while foreign origins and outside paths stay refused.
+                svc.image_dirs = [Path(d)]
+                status, b = post("/v1/chat/completions", f, page)
+                self.assertEqual(status, 400, b)
+                self.assertIn("another origin", b["error"]["message"])
                 for src, headers in ((data, page),                  # the page's own picture
                                      (f, {"Content-Type": "application/json"}),           # curl, SDKs, agents
                                      (f, {"Content-Type": "application/json", "Origin": "http://" + host}),
@@ -9755,7 +9775,7 @@ class M21LoadsPinAndStateArenaTests(unittest.TestCase):
                         {"role": "system", "content": "System rules before screenshot."},
                         {"role": "user", "content": [
                             {"type": "text", "text": "Look at screenshot"},
-                            {"type": "image_url", "image_url": {"url": "screen1.png"}},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
                         ]},
                     ],
                     "strata_pin": {"name": "turn0", "resident": "ram", "prefill_only": False},

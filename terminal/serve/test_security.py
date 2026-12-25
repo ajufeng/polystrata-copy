@@ -8,18 +8,24 @@ from __future__ import annotations
 import contextlib
 import errno
 import http.client
+import http.server
 import io
 import json
+import os
 import socket
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import server as serve_server  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (ByteTokenizer, MockEngine, Server, Service, allowed_hosts_of, host_allowed,  # noqa: E402
+from serve.server import (ByteTokenizer, MockEngine, Server, Service, Vision, allowed_hosts_of, host_allowed,  # noqa: E402
                           host_name, host_names_for, origin_allowed, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -400,6 +406,407 @@ class OverHttp(unittest.TestCase):
                                                            "Origin": f"http://127.0.0.1:{self.port}"})[0], 501, path)
         self.assertEqual(self.req("POST", "/slots/0?action=save", body, {"Content-Type": "application/json"},
                                   host="rebind.example.com")[0], 403)
+
+    # --- POST /api/cvec CSRF guard (WHI-1927 / A1-04)
+    def test_cvec_needs_json_from_the_own_page(self):
+        self.start()
+        cleared = []
+        self.svc.engine._clear_recent_seqs = lambda: cleared.append(True)
+        old_state = dict(serve_server.CVEC_STATE)
+        try:
+            serve_server.CVEC_STATE["loaded"] = True
+            serve_server.CVEC_STATE["enabled"] = True
+            # Non-JSON simple-request content types (cross-site form POST) -> 415 without mutating state
+            for ctype in ("application/x-www-form-urlencoded", "text/plain", None):
+                hdrs = {"Content-Type": ctype} if ctype else {}
+                code, _, _ = self.req("POST", "/api/cvec", b'{"on":false}', hdrs)
+                self.assertEqual(code, 415, ctype)
+                self.assertTrue(serve_server.CVEC_STATE["enabled"], ctype)
+                self.assertEqual(cleared, [], ctype)
+            # Cross-origin JSON requests -> 403 without mutating state
+            for origin in ("http://evil.example.com", "https://attacker.test", "null"):
+                code, _, _ = self.req("POST", "/api/cvec", {"on": False},
+                                      {"Content-Type": "application/json", "Origin": origin})
+                self.assertEqual(code, 403, origin)
+                self.assertTrue(serve_server.CVEC_STATE["enabled"], origin)
+                self.assertEqual(cleared, [], origin)
+            # Even when no control vector is loaded, foreign/non-JSON POST is blocked before touching CVEC_STATE
+            serve_server.CVEC_STATE["loaded"] = False
+            self.assertEqual(self.req("POST", "/api/cvec", {"on": False},
+                                      {"Content-Type": "application/json", "Origin": "http://evil.example.com"})[0], 403)
+            self.assertEqual(self.req("POST", "/api/cvec", b"on=false",
+                                      {"Content-Type": "application/x-www-form-urlencoded"})[0], 415)
+            # Legitimate same-origin, trusted-origin, and non-browser JSON requests succeed
+            serve_server.CVEC_STATE["loaded"] = True
+            serve_server.CVEC_STATE["enabled"] = True
+            self.svc.trusted_origins = ["https://app.example.com"]
+            code, body, _ = self.req("POST", "/api/cvec", {"on": False},
+                                     {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"})
+            self.assertEqual((code, body), (200, {"loaded": True, "enabled": False}))
+            self.assertFalse(serve_server.CVEC_STATE["enabled"])
+            self.assertEqual(len(cleared), 1)
+            code, body, _ = self.req("POST", "/api/cvec", {"on": True},
+                                     {"Content-Type": "application/json", "Origin": "https://app.example.com"})
+            self.assertEqual((code, body), (200, {"loaded": True, "enabled": True}))
+            self.assertTrue(serve_server.CVEC_STATE["enabled"])
+            self.assertEqual(len(cleared), 2)
+            code, body, _ = self.req("POST", "/api/cvec", {"on": False}, {"Content-Type": "application/json"})
+            self.assertEqual((code, body), (200, {"loaded": True, "enabled": False}))
+            self.assertEqual(len(cleared), 3)
+        finally:
+            serve_server.CVEC_STATE.clear()
+            serve_server.CVEC_STATE.update(old_state)
+
+    # --- Local image path default-deny & allowlist over HTTP API (WHI-1927 / A1-03)
+    def test_local_image_paths_blocked_by_default_for_non_browser_clients(self):
+        self.start()
+        with tempfile.TemporaryDirectory() as d:
+            existing = Path(d) / "secret.png"
+            existing.write_bytes(b"\x89PNG\r\n\x1a\n")
+            missing = Path(d) / "does_not_exist.png"
+            routes = [
+                ("/v1/chat/completions", lambda src: {
+                    "model": "m", "max_tokens": 8,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": src}},
+                    ]}],
+                }),
+                ("/v1/messages", lambda src: {
+                    "model": "m", "max_tokens": 8,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image", "source": {"type": "url", "url": src}},
+                    ]}],
+                }),
+                ("/v1/responses", lambda src: {
+                    "model": "m",
+                    "input": [{"role": "user", "content": [
+                        {"type": "input_text", "text": "describe"},
+                        {"type": "input_image", "image_url": src},
+                    ]}],
+                }),
+            ]
+            with mock.patch.object(Vision, "load", side_effect=AssertionError("Vision.load must not be called")):
+                for path, make_body in routes:
+                    # No Origin header (curl / non-browser client): existing and missing paths yield identical 400
+                    c1, b1, _ = self.req("POST", path, make_body(str(existing)), {"Content-Type": "application/json"})
+                    c2, b2, _ = self.req("POST", path, make_body(str(missing)), {"Content-Type": "application/json"})
+                    c3, b3, _ = self.req("POST", path, make_body("file://" + str(existing)),
+                                         {"Content-Type": "application/json"})
+                    self.assertEqual((c1, c2, c3), (400, 400, 400), path)
+                    self.assertEqual(b1["error"]["message"], b2["error"]["message"], path)
+                    self.assertEqual(b1["error"]["message"], b3["error"]["message"], path)
+                    self.assertIn("disabled", b1["error"]["message"])
+
+    def test_local_image_allowlist_enforces_directory_and_size_bounds(self):
+        class RecordingVision:
+            def __init__(self, workdir):
+                self.dir = Path(workdir)
+                self.max_size = None
+                self.loaded = []
+
+            def encode(self, source):
+                raw = source if isinstance(source, bytes) else Vision.load(source)
+                self.loaded.append(raw)
+                out = self.dir / "emb.sve"
+                out.write_bytes(b"emb")
+                return out, 1
+
+        with tempfile.TemporaryDirectory() as allowed_dir, tempfile.TemporaryDirectory() as outside_dir, \
+                tempfile.TemporaryDirectory() as vdir:
+            vision = RecordingVision(vdir)
+            self.start(vision=vision, image_dirs=[Path(allowed_dir)], cors_origins=["*"])
+            ok_file = Path(allowed_dir) / "ok.png"
+            ok_file.write_bytes(b"small-image")
+            big_file = Path(allowed_dir) / "big.png"
+            big_file.write_bytes(b"x" * 2048)
+            outside_existing = Path(outside_dir) / "secret.png"
+            outside_existing.write_bytes(b"top-secret")
+            outside_missing = Path(outside_dir) / "missing.png"
+
+            def body(src):
+                return {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "what"}, {"type": "image_url", "image_url": {"url": src}}]}]}
+
+            # Allowed regular file works for non-browser caller
+            code, _, _ = self.req("POST", "/v1/chat/completions", body(str(ok_file)),
+                                  {"Content-Type": "application/json"})
+            self.assertEqual(code, 200)
+            self.assertEqual(vision.loaded, [b"small-image"])
+
+            # Foreign origin is still rejected even for a file inside image_dirs
+            code, b, _ = self.req("POST", "/v1/chat/completions", body(str(ok_file)),
+                                  {"Content-Type": "application/json", "Origin": "https://evil.example.com"})
+            self.assertEqual(code, 400)
+            self.assertIn("another origin", b["error"]["message"])
+
+            # Paths outside allowlist produce identical 400 error for existing vs missing (no existence oracle)
+            c1, b1, _ = self.req("POST", "/v1/chat/completions", body(str(outside_existing)),
+                                 {"Content-Type": "application/json"})
+            c2, b2, _ = self.req("POST", "/v1/chat/completions", body(str(outside_missing)),
+                                 {"Content-Type": "application/json"})
+            self.assertEqual((c1, c2), (400, 400))
+            self.assertEqual(b1["error"]["message"], b2["error"]["message"])
+
+            # Symlinks inside allowlist (pointing outside or inside) are rejected
+            if hasattr(os, "symlink"):
+                esc_link = Path(allowed_dir) / "escape.png"
+                in_link = Path(allowed_dir) / "alias.png"
+                try:
+                    os.symlink(outside_existing, esc_link)
+                    os.symlink(ok_file, in_link)
+                except OSError:
+                    pass
+                else:
+                    self.assertEqual(self.req("POST", "/v1/chat/completions", body(str(esc_link)),
+                                              {"Content-Type": "application/json"})[0], 400)
+                    self.assertEqual(self.req("POST", "/v1/chat/completions", body(str(in_link)),
+                                              {"Content-Type": "application/json"})[0], 400)
+
+            # Oversized file inside allowlist is rejected before full read
+            with mock.patch.object(serve_server, "IMAGE_URL_MAX", 1024):
+                code, b, _ = self.req("POST", "/v1/chat/completions", body(str(big_file)),
+                                      {"Content-Type": "application/json"})
+                self.assertEqual(code, 400)
+                self.assertIn("is over", b["error"]["message"])
+
+
+class ImageUrlSecurity(unittest.TestCase):
+    """SSRF, redirect, DNS rebinding, size-cap, and bounded local-file guards in Vision (WHI-1927 / A1-03)."""
+
+    def test_download_rejects_disallowed_schemes_and_malformed_urls(self):
+        bad_urls = [
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "ftp://93.184.216.34/a.png",
+            "gopher://127.0.0.1:70/x",
+            "data:image/png;base64,AA==",
+            "http:///no-host.png",
+            "http://user:pass@93.184.216.34/a.png",
+            "http://93.184.216.34/a.png\r\nX-Injected: 1",
+            "http://93.184.216.34:99999/a.png",
+        ]
+        with mock.patch("socket.socket", side_effect=AssertionError("socket must not be created")):
+            for url in bad_urls:
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    Vision.download(url)
+
+    def test_download_rejects_non_public_ips_before_connecting(self):
+        blocked = [
+            "http://127.0.0.1/a.png",
+            "http://127.1.2.3/a.png",
+            "http://[::1]/a.png",
+            "http://10.0.0.1/a.png",
+            "http://172.16.0.1/a.png",
+            "http://192.168.1.1/a.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/a.png",
+            "http://100.64.0.1/a.png",
+            "http://0.0.0.0/a.png",
+            "http://[::]/a.png",
+            "http://224.0.0.1/a.png",
+            "http://[::ffff:127.0.0.1]/a.png",
+            "http://[::ffff:169.254.169.254]/a.png",
+            "http://[::ffff:10.0.0.1]/a.png",
+            "http://[::ffff:100.64.0.1]/a.png",
+            "http://[64:ff9b::127.0.0.1]/a.png",
+        ]
+        with mock.patch("socket.socket", side_effect=AssertionError("socket must not be created")):
+            for url in blocked:
+                with self.subTest(url=url), self.assertRaisesRegex(ValueError, "non-public"):
+                    Vision.download(url)
+
+    def test_download_rejects_mixed_public_and_private_dns_results(self):
+        mixed = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80)),
+        ]
+        with mock.patch("socket.getaddrinfo", return_value=mixed), \
+                mock.patch("socket.socket", side_effect=AssertionError("socket must not be created")):
+            with self.assertRaisesRegex(ValueError, "non-public"):
+                Vision.download("http://dual.example.test/a.png")
+
+    def test_download_rejects_redirect_to_non_public_ip_or_disallowed_scheme(self):
+        secret_hits = []
+        redirect_target = {"location": ""}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", redirect_target["location"])
+                    self.end_headers()
+                    return
+                if self.path == "/secret":
+                    secret_hits.append(self.path)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"secret")
+                    return
+                self.send_error(404)
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        real_resolve = serve_server._resolve_public_image_addrs
+
+        def fake_resolve(hostname, p):
+            if hostname == "public.example.test":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))]
+            return real_resolve(hostname, p)
+
+        try:
+            targets = [
+                f"http://127.0.0.1:{port}/secret",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/secret",
+                "http://100.64.0.1/secret",
+                "http://[::1]/secret",
+                "file:///etc/passwd",
+                "ftp://93.184.216.34/a.png",
+            ]
+            with mock.patch.object(serve_server, "_resolve_public_image_addrs", side_effect=fake_resolve):
+                for loc in targets:
+                    redirect_target["location"] = loc
+                    with self.subTest(location=loc), self.assertRaises(ValueError):
+                        Vision.download(f"http://public.example.test:{port}/redir")
+            self.assertEqual(secret_hits, [])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_download_enforces_max_redirects(self):
+        class LoopHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "/loop")
+                self.end_headers()
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LoopHandler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(serve_server, "_is_public_image_ip", return_value=True):
+                with self.assertRaisesRegex(ValueError, "redirected more than"):
+                    Vision.download(f"http://127.0.0.1:{port}/loop")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_download_pins_validated_ip_against_dns_rebinding(self):
+        dns_calls = []
+        connected_addrs = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            dns_calls.append((host, port))
+            # If a second DNS lookup were ever made during connect, it would return loopback (rebinding)
+            ip = "93.184.216.34" if len(dns_calls) == 1 else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+        def fake_connect_pinned(addrs, timeout):
+            connected_addrs.extend(a[4] for a in addrs)
+            raise OSError("synthetic stop after pinning check")
+
+        with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+                mock.patch.object(serve_server, "_connect_pinned_addrs", side_effect=fake_connect_pinned):
+            with self.assertRaisesRegex(ValueError, "synthetic stop"):
+                Vision.download("http://rebind.example.test/image.png")
+        self.assertEqual(len(dns_calls), 1)
+        self.assertEqual(connected_addrs, [("93.184.216.34", 80)])
+
+    def test_download_enforces_size_limit_and_timeout(self):
+        class StreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/slow":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    time.sleep(0.5)
+                    return
+                if self.path == "/huge-chunked":
+                    self.send_response(200)
+                    self.end_headers()
+                    try:
+                        for _ in range(10):
+                            self.wfile.write(b"a" * 512)
+                            self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+                self.send_error(404)
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(serve_server, "_is_public_image_ip", return_value=True):
+                with mock.patch.object(serve_server, "IMAGE_URL_MAX", 1024):
+                    with self.assertRaisesRegex(ValueError, "is over"):
+                        Vision.download(f"http://127.0.0.1:{port}/huge-chunked")
+                with mock.patch.object(serve_server, "IMAGE_URL_READ_TIMEOUT", 0.1), \
+                        mock.patch.object(serve_server, "IMAGE_URL_TIMEOUT", 0.15):
+                    with self.assertRaises(ValueError):
+                        Vision.download(f"http://127.0.0.1:{port}/slow")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_local_file_load_is_bounded_and_rejects_symlinks_and_special_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            big = Path(d) / "big.png"
+            big.write_bytes(b"a" * 4096)
+            # Oversized file must be rejected via fstat BEFORE opening a file stream / reading bytes
+            with mock.patch.object(serve_server, "IMAGE_URL_MAX", 1024), \
+                    mock.patch("os.fdopen", side_effect=AssertionError("must reject via fstat before reading")):
+                with self.assertRaisesRegex(ValueError, "is over"):
+                    Vision.load(str(big))
+
+            # Even if st_size reports 0 (e.g. pseudo-file or growing file), chunked read still caps at IMAGE_URL_MAX
+            real_fstat = os.fstat
+
+            def zero_size_fstat(fd):
+                st = real_fstat(fd)
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
+                                       0, st.st_atime, st.st_mtime, st.st_ctime))
+
+            with mock.patch.object(serve_server, "IMAGE_URL_MAX", 1024), \
+                    mock.patch("os.fstat", side_effect=zero_size_fstat):
+                with self.assertRaisesRegex(ValueError, "is over"):
+                    Vision.load(str(big))
+
+            # Directories are rejected
+            with self.assertRaises(ValueError):
+                Vision.load(d)
+
+            # Symlinks are rejected
+            if hasattr(os, "symlink"):
+                small = Path(d) / "small.png"
+                small.write_bytes(b"png")
+                link = Path(d) / "link.png"
+                try:
+                    os.symlink(small, link)
+                except OSError:
+                    pass
+                else:
+                    with self.assertRaisesRegex(ValueError, "symlinks"):
+                        Vision.load(str(link))
+
+            # Named pipes (FIFOs) are rejected without blocking
+            if hasattr(os, "mkfifo"):
+                fifo = Path(d) / "pipe.png"
+                os.mkfifo(fifo)
+                with self.assertRaises(ValueError):
+                    Vision.load(str(fifo))
 
 
 class NoApiKey(unittest.TestCase):
