@@ -240,7 +240,11 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def inventory(root: Path, ignore: Iterable[str] = (".git", "__pycache__", ".strata")) -> list[dict[str, Any]]:
+DEFAULT_IGNORE: tuple[str, ...] = (".git", "__pycache__", ".strata")
+_STAGING_DIRS: frozenset[str] = frozenset(("baseline", "checkpoints", "candidates", "rollback"))
+
+
+def inventory(root: Path, ignore: Iterable[str] = DEFAULT_IGNORE) -> list[dict[str, Any]]:
     """A sorted relative-path/digest inventory of a directory tree.
 
     Digests are what make a checkpoint an identity rather than a label. Directories that belong to
@@ -249,7 +253,7 @@ def inventory(root: Path, ignore: Iterable[str] = (".git", "__pycache__", ".stra
     skip = set(ignore)
     out: list[dict[str, Any]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip and not (Path(dirpath) / d).is_symlink())
         for name in sorted(filenames):
             p = Path(dirpath) / name
             if p.is_symlink():
@@ -270,13 +274,18 @@ def inventory_digest(items: Sequence[dict[str, Any]]) -> str:
     return h.hexdigest()
 
 
-def copy_tree(src: Path, dst: Path, ignore: Iterable[str] = (".git", "__pycache__", ".strata")) -> None:
+def copy_tree(src: Path, dst: Path, ignore: Iterable[str] = DEFAULT_IGNORE) -> None:
+    """Copy tracked files into a fresh run-private staging directory (replaces ``dst`` wholesale).
+
+    Never pass a user workspace as ``dst``: use ``sync_tree`` so ignored directories (``.git``,
+    ``.strata``, ``__pycache__``) and symlinks in the destination are preserved.
+    """
     skip = set(ignore)
     if dst.exists():
         shutil.rmtree(dst)
     dst.mkdir(parents=True, exist_ok=True)
     for dirpath, dirnames, filenames in os.walk(src):
-        dirnames[:] = [d for d in dirnames if d not in skip]
+        dirnames[:] = [d for d in dirnames if d not in skip and not (Path(dirpath) / d).is_symlink()]
         rel = Path(dirpath).relative_to(src)
         (dst / rel).mkdir(parents=True, exist_ok=True)
         for name in filenames:
@@ -284,6 +293,61 @@ def copy_tree(src: Path, dst: Path, ignore: Iterable[str] = (".git", "__pycache_
             if s.is_symlink():
                 continue
             shutil.copy2(s, dst / rel / name, follow_symlinks=False)
+
+
+def _prune_empty_parents(folder: Path, stop_at: Path) -> None:
+    """Remove empty directories upward from ``folder``, never removing ``stop_at`` itself."""
+    root = stop_at.resolve()
+    cur = folder
+    while True:
+        try:
+            if cur.is_symlink():
+                return
+            resolved = cur.resolve()
+            if resolved == root or root not in resolved.parents:
+                return
+            cur.rmdir()
+        except OSError:
+            return
+        cur = cur.parent
+
+
+def _has_symlink_component(path: Path, root: Path) -> bool:
+    """True when ``path`` or any directory between ``root`` (exclusive) and ``path`` is a symlink."""
+    cur = path
+    while cur != root and cur.parent != cur:
+        if cur.is_symlink():
+            return True
+        cur = cur.parent
+    return False
+
+
+def sync_tree(src: Path, dst: Path, ignore: Iterable[str] = DEFAULT_IGNORE) -> None:
+    """Sync inventory-scoped files from ``src`` into ``dst`` without touching ignored paths or symlinks.
+
+    Only non-symlink files outside ``ignore`` are added, updated or removed; ``.git``, ``.strata``,
+    ``__pycache__``, symlinks, and untracked excluded directories in ``dst`` are never deleted.
+    """
+    dst.mkdir(parents=True, exist_ok=True)
+    target_by_path = {it["path"]: it for it in inventory(src, ignore=ignore)}
+    current_by_path = {it["path"]: it for it in inventory(dst, ignore=ignore)}
+
+    for rel in sorted(set(current_by_path) - set(target_by_path)):
+        target = dst / rel
+        if target.exists() and not target.is_symlink():
+            target.unlink()
+            _prune_empty_parents(target.parent, dst)
+
+    for rel in sorted(target_by_path):
+        cur = current_by_path.get(rel)
+        want = target_by_path[rel]
+        if cur is not None and cur["sha256"] == want["sha256"] and cur["bytes"] == want["bytes"]:
+            continue
+        dest_file = dst / rel
+        if _has_symlink_component(dest_file, dst):
+            raise TimeSkipError(f"refusing to write through symbolic link at {rel}")
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src / rel, dest_file, follow_symlinks=False)
 
 
 # --------------------------------------------------------------------------- the run
@@ -407,13 +471,20 @@ class TimeSkipRun:
 
     # ---- phases ----------------------------------------------------------
 
+    def _stage_copy(self, src: Path, *parts: str) -> Path:
+        """Copy into a run-private staging directory under ``self.root`` (never a workspace)."""
+        if not parts or parts[0] not in _STAGING_DIRS:
+            raise TimeSkipError(f"refusing to stage outside run-private directories: {'/'.join(parts)}")
+        dest = self.root.joinpath(*parts)
+        copy_tree(src, dest)
+        return dest
+
     def checkpoint(self, label: str, source: Path | None = None, parent: str | None = None) -> Checkpoint:
         """Snapshot a directory and record what it contained."""
         src = Path(source or (self.workspace if label == "baseline" else self.workspace))
         # `pending` holds speculative work; the workspace itself is only read here.
         cp_id = f"cp{len(self.checkpoints) + 1}-{label}"
-        dest = self.root / "checkpoints" / cp_id
-        copy_tree(src, dest)
+        dest = self._stage_copy(src, "checkpoints", cp_id)
         items = inventory(dest)
         cp = Checkpoint(id=cp_id, label=label, path=str(dest), digest=inventory_digest(items),
                         inventory=items, parent=parent)
@@ -430,8 +501,7 @@ class TimeSkipRun:
         try:
             self._enter("checkpointing")
             # 1. Retain the current good version before any speculative work.
-            baseline_dir = self.root / "baseline"
-            copy_tree(self.workspace, baseline_dir)
+            baseline_dir = self._stage_copy(self.workspace, "baseline")
             baseline = self.checkpoint("baseline", source=baseline_dir)
             self.selected_checkpoint = baseline.id
             self._check_cancel()
@@ -445,8 +515,8 @@ class TimeSkipRun:
             for index in range(1, self.max_attempts + 1):
                 self._check_cancel()
                 self._enter("generating", attempt=index)
-                attempt_dir = self.root / "candidates" / f"attempt{index}"
-                copy_tree(self._source_of(self.selected_checkpoint), attempt_dir)
+                attempt_dir = self._stage_copy(self._source_of(self.selected_checkpoint),
+                                               "candidates", f"attempt{index}")
                 note = revise(attempt_dir, self.prompt, index)
                 attempt = Attempt(index=index, prompt=self.prompt, path=str(attempt_dir),
                                   checkpoint=self.selected_checkpoint,
@@ -628,25 +698,17 @@ class TimeSkipRun:
                     "reason": "the destination changed since the run started; refusing to overwrite it",
                     "changed_path": changed}
 
-        applied = [it["path"] for it in inventory(kept) if not _same_in(baseline.inventory, it)]
-        removed = [it["path"] for it in baseline.inventory if not _exists_in(inventory(kept), it["path"])]
+        kept_inv = inventory(kept)
+        applied = [it["path"] for it in kept_inv if not _same_in(baseline.inventory, it)]
+        removed = [it["path"] for it in baseline.inventory if not _exists_in(kept_inv, it["path"])]
         if dry_run:
             return {"applied": False, "dry_run": True, "would_write": applied, "would_remove": removed}
 
-        rollback = self.root / "rollback"
-        copy_tree(dest, rollback)
+        rollback = self._stage_copy(dest, "rollback")
         try:
-            for rel in removed:
-                target = dest / rel
-                if target.exists():
-                    target.unlink()
-            for dirpath, _dirnames, filenames in os.walk(kept):
-                rel = Path(dirpath).relative_to(kept)
-                (dest / rel).mkdir(parents=True, exist_ok=True)
-                for name in filenames:
-                    shutil.copy2(Path(dirpath) / name, dest / rel / name, follow_symlinks=False)
+            sync_tree(kept, dest)
         except Exception as e:  # noqa: BLE001 - restore and report, never leave a half-applied tree
-            copy_tree(rollback, dest)
+            sync_tree(rollback, dest)
             return {"applied": False, "rolled_back": True,
                     "reason": f"apply failed and was rolled back: {type(e).__name__}: {e}"}
         return {"applied": True, "wrote": applied, "removed": removed,
@@ -654,12 +716,12 @@ class TimeSkipRun:
                 "checkpoint": self.selected_checkpoint if attempt is None else f"attempt{attempt}"}
 
     def restore_original(self, destination: Path | None = None) -> dict[str, Any]:
-        """Put the baseline back, whatever else has happened."""
+        """Put the baseline back without touching ignored paths (``.git``, ``.strata``, symlinks)."""
         dest = Path(destination or self.workspace)
         baseline = next((c for c in self.checkpoints if c.label == "baseline"), None)
         if baseline is None:
             raise TimeSkipError("this run has no baseline to restore")
-        copy_tree(Path(baseline.path), dest)
+        sync_tree(Path(baseline.path), dest)
         self.selected_checkpoint = baseline.id
         self.decision = self._final_decision() if self.decision else None
         self.save()

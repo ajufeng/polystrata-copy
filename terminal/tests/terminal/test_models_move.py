@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -394,6 +395,151 @@ class CommandLineTests(MoveCase):
         self.assertEqual(code, 6)
         self.assertTrue(json.loads(out.getvalue().splitlines()[-1])["stopped"])
         self.assertTrue((self.old / "models/coder/c.gguf").exists())
+
+
+class ConcurrencyAndIdleGateTests(MoveCase):
+    def test_refuses_when_serving_now_is_active(self):
+        from strata_control import updater
+        before_old = self.tree(self.old)
+        before_cfg = self.config.read_text()
+        with self.copy_mode(), mock.patch.object(updater, "serving_now",
+                                                 return_value=[{"profile": "qwen", "state": "ready"}]):
+            with self.assertRaises(mm.MoveError) as caught:
+                self.run_move()
+        self.assertEqual(caught.exception.code, "busy")
+        self.assertIn("qwen", str(caught.exception))
+        self.assertEqual(self.tree(self.old), before_old)
+        self.assertEqual(self.config.read_text(), before_cfg)
+        self.assertFalse((self.old / mm.STATE_FILE).exists())
+        self.assertFalse((self.new / mm.STATE_FILE).exists())
+
+    def test_cli_refuses_with_busy_exit_code_when_serving(self):
+        from strata_cli import cli
+        from strata_control import updater
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.copy_mode(), mock.patch.object(
+                updater, "serving_now", return_value=[{"profile": "qwen", "state": "ready"}]):
+            code = cli.main(["models", "move", str(self.new), "--from", str(self.old),
+                             "--install-dir", str(self.install), "--output", "json"])
+        self.assertEqual(code, 7, out.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "busy")
+        self.assertTrue((self.old / "models/coder/c.gguf").exists())
+
+    def test_wait_lets_serving_engine_stop_before_moving(self):
+        answers = [[{"profile": "qwen", "state": "ready"}], []]
+        with self.copy_mode():
+            summary, events = self.run_move(
+                serving=lambda: answers.pop(0) if answers else [],
+                wait=5.0,
+                poll=0.01,
+            )
+        self.assertTrue(summary["done"])
+        self.assertTrue(any(e.get("event") == "waiting" for e in events), events)
+        self.assertTrue((self.new / "models/coder/c.gguf").exists())
+
+    def test_wait_times_out_when_engine_stays_serving(self):
+        with self.copy_mode():
+            with self.assertRaises(mm.MoveError) as caught:
+                self.run_move(serving=lambda: [{"profile": "qwen", "state": "ready"}], wait=0.03, poll=0.01)
+        self.assertEqual(caught.exception.code, "busy")
+        self.assertTrue((self.old / "models/coder/c.gguf").exists())
+        self.assertFalse((self.new / "models/coder/c.gguf").exists())
+
+    def test_concurrent_move_lock_contention_blocks_second_mover_and_preserves_part_files(self):
+        entered = threading.Event()
+        release = threading.Event()
+        real_copy = mm._copy_verified
+        first_call = {"seen": False}
+        part_seen: list[Path] = []
+
+        def slow_copy(src, dst, size, stop, tick):
+            if not first_call["seen"]:
+                first_call["seen"] = True
+                part = dst.with_name(dst.name + ".part")
+                part.parent.mkdir(parents=True, exist_ok=True)
+                part.write_bytes(b"in-flight")
+                part_seen.append(part)
+                entered.set()
+                release.wait(timeout=10)
+            return real_copy(src, dst, size, stop, tick)
+
+        first_result: dict = {}
+
+        def run_first():
+            try:
+                first_result["summary"], _ = self.run_move(serving=lambda: [])
+            except BaseException as exc:  # noqa: BLE001
+                first_result["error"] = exc
+
+        with self.copy_mode(), mock.patch.object(mm, "_copy_verified", side_effect=slow_copy):
+            t = threading.Thread(target=run_first)
+            t.start()
+            self.assertTrue(entered.wait(timeout=5), "first move did not reach copy stage")
+            try:
+                # A second concurrent move against the same source or destination must fail with busy
+                # without touching the first mover's in-flight .part file.
+                with self.assertRaises(mm.MoveError) as caught_same:
+                    mm.move(self.old, self.new, serving=lambda: [])
+                self.assertEqual(caught_same.exception.code, "busy")
+                self.assertTrue(part_seen[0].exists(), "concurrent mover deleted in-flight .part file")
+
+                with self.assertRaises(mm.MoveError) as caught_other_dst:
+                    mm.move(self.old, self.base / "other", serving=lambda: [])
+                self.assertEqual(caught_other_dst.exception.code, "busy")
+
+                with self.assertRaises(mm.MoveError) as caught_leave:
+                    mm.leave(self.old, self.new, serving=lambda: [])
+                self.assertEqual(caught_leave.exception.code, "busy")
+                self.assertTrue(part_seen[0].exists(), "concurrent leave deleted in-flight .part file")
+            finally:
+                release.set()
+            t.join(timeout=10)
+
+        self.assertNotIn("error", first_result, first_result.get("error"))
+        self.assertTrue(first_result["summary"]["done"])
+        self.assertTrue((self.new / "models/coder/c.gguf").exists())
+        self.assertFalse((self.old / mm.LOCK_FILE).exists())
+        self.assertFalse((self.new / mm.LOCK_FILE).exists())
+
+    def test_leave_refuses_while_serving_and_when_locked(self):
+        from strata_control import updater
+        self.cut_off(1)
+        with mock.patch.object(updater, "serving_now", return_value=[{"profile": "qwen", "state": "ready"}]):
+            with self.assertRaises(mm.MoveError) as caught:
+                mm.leave(self.old, self.new, configs=[self.config])
+        self.assertEqual(caught.exception.code, "busy")
+        self.assertIsNotNone(mm.interrupted(self.old))
+
+        with mm.move_lock(self.old):
+            with self.assertRaises(mm.MoveError) as caught_lock:
+                mm.leave(self.old, self.new, configs=[self.config], serving=lambda: [])
+        self.assertEqual(caught_lock.exception.code, "busy")
+        self.assertIsNotNone(mm.interrupted(self.old))
+
+    def test_cli_wait_handles_waiting_event_in_human_mode(self):
+        from strata_cli import cli
+        from strata_control import updater
+        import contextlib
+        import io
+        answers = [[{"profile": "qwen", "state": "ready"}], []]
+        out = io.StringIO()
+        real_wait = updater.wait_until_idle
+
+        def fast_wait(check, *, wait, emit, cancel=None, poll=3.0):
+            return real_wait(check, wait=wait, emit=emit, cancel=cancel, poll=0.01)
+
+        with contextlib.redirect_stdout(out), self.copy_mode(), \
+                mock.patch.object(updater, "serving_now", side_effect=lambda: answers.pop(0) if answers else []), \
+                mock.patch.object(updater, "wait_until_idle", side_effect=fast_wait):
+            code = cli.main(["models", "move", str(self.new), "--from", str(self.old),
+                             "--install-dir", str(self.install), "--wait", "5"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("waiting", out.getvalue().lower())
+        self.assertTrue((self.new / "models/coder/c.gguf").exists())
 
 
 if __name__ == "__main__":

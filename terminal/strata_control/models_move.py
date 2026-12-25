@@ -14,6 +14,7 @@ The desktop app and the Terminal both use this: ``strata models move``.  Rules, 
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -28,6 +29,7 @@ from typing import Callable
 
 ITEMS = ("models", "packs", "mtp")
 STATE_FILE = "models-move.json"
+LOCK_FILE = ".models-move.lock"
 MARGIN = 1.05                       # room beside the files themselves: 5 %
 CHUNK = 8 * 1024 * 1024
 
@@ -376,8 +378,137 @@ def _prune(folder: Path, stop_at: Path) -> None:
         p = p.parent
 
 
+def _acquire_file_lock(lock_path: Path):
+    """Non-blocking exclusive lock on ``lock_path``, raising ``MoveError('busy', ...)`` on contention."""
+    if os.name == "nt":
+        import msvcrt
+        try:
+            handle = open(lock_path, "a+b")
+        except OSError as e:
+            raise MoveError("not_writable", f"Strata can't lock {lock_path.parent}.", f"{type(e).__name__}: {e}") from e
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            handle.close()
+            raise MoveError("busy", "Another model move is already running for this folder.", str(lock_path)) from None
+        return handle
+
+    import fcntl
+    for _ in range(16):
+        try:
+            handle = open(lock_path, "a+b")
+        except OSError as e:
+            raise MoveError("not_writable", f"Strata can't lock {lock_path.parent}.", f"{type(e).__name__}: {e}") from e
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            raise MoveError("busy", "Another model move is already running for this folder.", str(lock_path)) from None
+        try:
+            st_fd = os.fstat(handle.fileno())
+            st_path = os.stat(lock_path)
+            if st_fd.st_ino == st_path.st_ino and st_fd.st_dev == st_path.st_dev:
+                return handle
+        except OSError:
+            pass
+        handle.close()
+    raise MoveError("busy", "Another model move is already running for this folder.", str(lock_path))
+
+
+def _release_file_lock(lock_path: Path, handle) -> None:
+    if os.name == "nt":
+        try:
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
+        _quiet_remove(lock_path)
+        return
+    try:
+        st_fd = os.fstat(handle.fileno())
+        st_path = os.stat(lock_path)
+        if st_fd.st_ino == st_path.st_ino and st_fd.st_dev == st_path.st_dev:
+            os.unlink(lock_path)
+    except OSError:
+        pass
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def move_lock(*roots: Path):
+    """One model move at a time per data folder (``<data>/.models-move.lock``)."""
+    seen: dict[str, Path] = {}
+    for root in roots:
+        p = Path(root)
+        key = os.path.normcase(os.path.abspath(p))
+        seen.setdefault(key, p)
+    ordered = [seen[k] for k in sorted(seen)]
+    acquired: list[tuple[Path, object]] = []
+    try:
+        for folder in ordered:
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise MoveError("not_writable", f"Strata can't lock {folder}.", f"{type(e).__name__}: {e}") from e
+            lock_path = folder / LOCK_FILE
+            handle = _acquire_file_lock(lock_path)
+            acquired.append((lock_path, handle))
+        yield
+    finally:
+        for lock_path, handle in reversed(acquired):
+            _release_file_lock(lock_path, handle)
+
+
+def _busy_message(serving: list[dict]) -> str:
+    if any(str(item.get("profile", "")).startswith("launch-") for item in serving):
+        return ("A model is still running (`strata launch --stop`). Stop it first, then run "
+                "`strata models move` again. Nothing was moved.")
+    names = ", ".join(str(item.get("profile") or "an engine") for item in serving) or "an engine"
+    return (f"{names} is serving. Stop it (or pass --wait to wait until it stops) and run "
+            "`strata models move` again; moving model files while an engine is running would "
+            "break reload and restart. Nothing was moved.")
+
+
+def _wait_until_idle(serving: Callable[[], list[dict]] | None, *, wait: float,
+                     emit: Callable[[dict], None], stop: Callable[[], bool], poll: float) -> None:
+    """Reuse ``updater.wait_until_idle`` / ``serving_now`` so files are never moved under a live engine."""
+    from strata_control import updater
+    check = updater.serving_now if serving is None else serving
+    if stop():
+        raise Stopped()
+
+    class _CancelFlag:
+        def is_set(self) -> bool:
+            return bool(stop())
+
+    def forward(event: dict) -> None:
+        if event.get("event") == "waiting":
+            emit({**event, "message": "An engine is serving; waiting for it to stop before moving models."})
+        else:
+            emit(event)
+
+    try:
+        updater.wait_until_idle(check, wait=wait, emit=forward, cancel=_CancelFlag(), poll=poll)
+    except updater.Busy as exc:
+        if stop():
+            raise Stopped() from None
+        names = ", ".join(str(item.get("profile") or "engine") for item in exc.serving)
+        raise MoveError("busy", _busy_message(exc.serving), names) from None
+
+
 def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = None, cancelled: Callable[[], bool] | None = None,
-         configs: list[Path] | None = None, now: Callable[[], float] = time.time) -> dict:
+         configs: list[Path] | None = None, now: Callable[[], float] = time.time,
+         serving: Callable[[], list[dict]] | None = None, wait: float = 0.0, poll: float = 3.0) -> dict:
     """Move the model files from ``old`` to ``new``. Returns the summary; raises MoveError (nothing lost) or Stopped.
 
     ``summary = {done: bool, stopped: bool, moved: [group], remaining: [group], bytes_moved, total_bytes, files_moved, same_drive}``.
@@ -388,150 +519,158 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
     p = plan(old, new, write_test=True)
     if p["issue"]:
         raise MoveError(p["issue"]["code"], p["issue"]["message"], p["issue"]["details"])
-    entries = inventory(old)
-    total = sum(e.size for e in entries)
-    if not p["choices"]["move"]["possible"] and entries:
-        raise MoveError("disk_full", p["choices"]["move"]["reason"])
-    # unfinished copies of an earlier run are never trusted
-    for top in _item_dirs(new):
-        for root, _d, files in os.walk(top):
-            for name in files:
-                if name.endswith(".part"):
-                    _quiet_remove(Path(root) / name)
-    same = p["same_drive"]
-    todo = {e.group: [] for e in entries}
-    for e in entries:
-        todo[e.group].append(e)
-    left = {g: len(v) for g, v in todo.items()}
-    moved_groups: list[str] = []
-    before = _read_state(old)
-    if not (_same_path(before.get("from", ""), old) and _same_path(before.get("to", ""), new)):
-        before = {}
-    try:
-        from strata_control import procs
-        token = procs.start_token(os.getpid())
-    except Exception:
-        token = None
-    state = {"state": "running", "from": str(old), "to": str(new), "started": now(), "bytes": total, "pid": os.getpid(), "token": token,
-             "files": sorted({e.rel for e in entries} | set(before.get("files") or []))}
-    _save_state(old, new, **state)
-    done_bytes = 0
-    files_moved = 0
-    last_emit = [0.0]
-    started = now()
-    seen_inodes: dict[tuple, Path] = {}
-    base_event = lambda **kw: {"event": "progress", "total": total, "same_drive": same, **kw}
+    lock_roots = [old, new] if old.is_dir() else [new]
+    with move_lock(*lock_roots):
+        entries = inventory(old)
+        total = sum(e.size for e in entries)
+        if not p["choices"]["move"]["possible"] and entries:
+            raise MoveError("disk_full", p["choices"]["move"]["reason"])
+        same = p["same_drive"]
+        todo = {e.group: [] for e in entries}
+        for e in entries:
+            todo[e.group].append(e)
+        left = {g: len(v) for g, v in todo.items()}
+        try:
+            _wait_until_idle(serving, wait=wait, emit=emit, stop=stop, poll=poll)
+        except Stopped:
+            return {"done": False, "stopped": True, "moved": [], "remaining": list(todo), "bytes_moved": 0,
+                    "total_bytes": total, "files_moved": 0, "same_drive": same}
+        # unfinished copies of an earlier run are never trusted
+        for top in _item_dirs(new):
+            for root, _d, files in os.walk(top):
+                for name in files:
+                    if name.endswith(".part"):
+                        _quiet_remove(Path(root) / name)
+        moved_groups: list[str] = []
+        before = _read_state(old)
+        if not (_same_path(before.get("from", ""), old) and _same_path(before.get("to", ""), new)):
+            before = {}
+        try:
+            from strata_control import procs
+            token = procs.start_token(os.getpid())
+        except Exception:
+            token = None
+        state = {"state": "running", "from": str(old), "to": str(new), "started": now(), "bytes": total, "pid": os.getpid(), "token": token,
+                 "files": sorted({e.rel for e in entries} | set(before.get("files") or []))}
+        _save_state(old, new, **state)
+        done_bytes = 0
+        files_moved = 0
+        last_emit = [0.0]
+        started = now()
+        seen_inodes: dict[tuple, Path] = {}
+        base_event = lambda **kw: {"event": "progress", "total": total, "same_drive": same, **kw}
 
-    def progress(current: str, group: str, index: int, force: bool = False):
-        t = now()
-        if not force and t - last_emit[0] < 0.25:
-            return
-        last_emit[0] = t
-        rate = done_bytes / max(t - started, 0.001)
-        emit(base_event(done=done_bytes, file=current, group=group, index=index, count=len(entries),
-                        seconds_left=(int((total - done_bytes) / rate) if rate > 0 and not same else 0)))
+        def progress(current: str, group: str, index: int, force: bool = False):
+            t = now()
+            if not force and t - last_emit[0] < 0.25:
+                return
+            last_emit[0] = t
+            rate = done_bytes / max(t - started, 0.001)
+            emit(base_event(done=done_bytes, file=current, group=group, index=index, count=len(entries),
+                            seconds_left=(int((total - done_bytes) / rate) if rate > 0 and not same else 0)))
 
-    def repoint(only_whole: bool = True):
-        for cfg in (configs or []):
-            try:
-                repoint_config(cfg, old, new)
-            except OSError:
-                pass
+        def repoint(only_whole: bool = True):
+            for cfg in (configs or []):
+                try:
+                    repoint_config(cfg, old, new)
+                except OSError:
+                    pass
 
-    try:
-        for index, e in enumerate(entries, 1):
-            if stop():
-                raise Stopped()
-            src, dst = old / e.rel, new / e.rel
-            progress(e.rel, e.group, index, force=True)
-            if not src.exists():
-                done_bytes += e.size
-                left[e.group] -= 1
-            else:
-                if same:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        if dst.exists():
-                            os.remove(dst)
-                        os.replace(src, dst)
-                    except OSError as err:
-                        raise MoveError("io", f"Strata could not move {src.name}.", f"{type(err).__name__}: {err}") from err
+        try:
+            for index, e in enumerate(entries, 1):
+                if stop():
+                    raise Stopped()
+                src, dst = old / e.rel, new / e.rel
+                progress(e.rel, e.group, index, force=True)
+                if not src.exists():
                     done_bytes += e.size
+                    left[e.group] -= 1
                 else:
-                    ino = None
-                    try:
-                        st = src.stat()
-                        ino = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino else None
-                    except OSError:
-                        pass
-                    if ino and ino in seen_inodes and seen_inodes[ino].exists():
-                        # the same file under two names (a shared pack): one copy, the second name links to it
+                    if same:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
                         try:
-                            dst.parent.mkdir(parents=True, exist_ok=True)
                             if dst.exists():
                                 os.remove(dst)
-                            os.link(seen_inodes[ino], dst)
-                        except OSError:
-                            _copy_verified(src, dst, e.size, stop, lambda n: None)
+                            os.replace(src, dst)
+                        except OSError as err:
+                            raise MoveError("io", f"Strata could not move {src.name}.", f"{type(err).__name__}: {err}") from err
                         done_bytes += e.size
                     else:
-                        resumed = False
-                        if dst.exists() and dst.stat().st_size == e.size:
-                            # a crash between the rename and the delete: the copy may be whole; prove it before the original goes
-                            resumed = _sha256_of(dst, stop) == _sha256_of(src, stop)
-                        if resumed:
+                        ino = None
+                        try:
+                            st = src.stat()
+                            ino = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino else None
+                        except OSError:
+                            pass
+                        if ino and ino in seen_inodes and seen_inodes[ino].exists():
+                            # the same file under two names (a shared pack): one copy, the second name links to it
+                            try:
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                if dst.exists():
+                                    os.remove(dst)
+                                os.link(seen_inodes[ino], dst)
+                            except OSError:
+                                _copy_verified(src, dst, e.size, stop, lambda n: None)
                             done_bytes += e.size
                         else:
-                            def tick(n, group=e.group, rel=e.rel, idx=index):
-                                nonlocal done_bytes
-                                done_bytes += n
-                                progress(rel, group, idx)
-                            before = done_bytes
-                            try:
-                                _copy_verified(src, dst, e.size, stop, tick)
-                            except BaseException:
-                                done_bytes = before
-                                raise
-                    if ino:
-                        seen_inodes[ino] = dst
-                    try:
-                        os.remove(src)
-                    except OSError as err:
-                        raise MoveError("io", f"Strata copied {src.name} but could not remove the old copy.", f"{type(err).__name__}: {err}") from err
-                _prune(src.parent, old)
-                files_moved += 1
-                left[e.group] -= 1
-            if left[e.group] == 0:
-                moved_groups.append(e.group)
-                repoint()
-        repoint()
-        state.update(state="done", finished=now())
-        _clear_state(old, new)
-        return {"done": True, "stopped": False, "moved": moved_groups, "remaining": [], "bytes_moved": done_bytes, "total_bytes": total,
-                "files_moved": files_moved, "same_drive": same}
-    except Stopped:
-        repoint()
-        state.update(state="stopped")
-        if files_moved:
-            _save_state(old, new, **state)
-        else:
+                            resumed = False
+                            if dst.exists() and dst.stat().st_size == e.size:
+                                # a crash between the rename and the delete: the copy may be whole; prove it before the original goes
+                                resumed = _sha256_of(dst, stop) == _sha256_of(src, stop)
+                            if resumed:
+                                done_bytes += e.size
+                            else:
+                                def tick(n, group=e.group, rel=e.rel, idx=index):
+                                    nonlocal done_bytes
+                                    done_bytes += n
+                                    progress(rel, group, idx)
+                                before_bytes = done_bytes
+                                try:
+                                    _copy_verified(src, dst, e.size, stop, tick)
+                                except BaseException:
+                                    done_bytes = before_bytes
+                                    raise
+                        if ino:
+                            seen_inodes[ino] = dst
+                        try:
+                            os.remove(src)
+                        except OSError as err:
+                            raise MoveError("io", f"Strata copied {src.name} but could not remove the old copy.", f"{type(err).__name__}: {err}") from err
+                    _prune(src.parent, old)
+                    files_moved += 1
+                    left[e.group] -= 1
+                if left[e.group] == 0:
+                    moved_groups.append(e.group)
+                    repoint()
+            repoint()
+            state.update(state="done", finished=now())
             _clear_state(old, new)
-        remaining = [g for g, n in left.items() if n > 0]
-        return {"done": False, "stopped": True, "moved": moved_groups, "remaining": remaining, "bytes_moved": done_bytes, "total_bytes": total,
-                "files_moved": files_moved, "same_drive": same}
-    except MoveError as err:
-        repoint()
-        state.update(state="failed", error=err.code)
-        if files_moved:
-            _save_state(old, new, **state)
-        else:
-            _clear_state(old, new)
-        err.summary = {"moved": moved_groups, "remaining": [g for g, n in left.items() if n > 0], "bytes_moved": done_bytes, "total_bytes": total,
-                       "files_moved": files_moved}
-        raise
+            return {"done": True, "stopped": False, "moved": moved_groups, "remaining": [], "bytes_moved": done_bytes, "total_bytes": total,
+                    "files_moved": files_moved, "same_drive": same}
+        except Stopped:
+            repoint()
+            state.update(state="stopped")
+            if files_moved:
+                _save_state(old, new, **state)
+            else:
+                _clear_state(old, new)
+            remaining = [g for g, n in left.items() if n > 0]
+            return {"done": False, "stopped": True, "moved": moved_groups, "remaining": remaining, "bytes_moved": done_bytes, "total_bytes": total,
+                    "files_moved": files_moved, "same_drive": same}
+        except MoveError as err:
+            repoint()
+            state.update(state="failed", error=err.code)
+            if files_moved:
+                _save_state(old, new, **state)
+            else:
+                _clear_state(old, new)
+            err.summary = {"moved": moved_groups, "remaining": [g for g, n in left.items() if n > 0], "bytes_moved": done_bytes, "total_bytes": total,
+                           "files_moved": files_moved}
+            raise
 
 
-def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
+def leave(old: Path, new: Path, *, configs: list[Path] | None = None,
+          serving: Callable[[], list[dict]] | None = None, wait: float = 0.0, poll: float = 3.0) -> dict:
     """'Leave it': give up an unfinished move and keep the old folder as the complete one.
 
     Only the files the move itself listed are touched.  A copy in the new folder whose original is still in the old one is removed; a file
@@ -539,35 +678,39 @@ def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
     ``.part`` files are removed and the run configs point at the old folder again.  Returns ``{removed, restored, bytes_removed}``.
     """
     old, new = Path(old), Path(new)
-    st = _read_state(old) or _read_state(new)
-    rels = [r for r in (st.get("files") or []) if isinstance(r, str) and r and ".." not in Path(r).parts and not Path(r).is_absolute()]
-    removed = restored = bytes_removed = 0
-    for rel in rels:
-        src, dst = old / rel, new / rel
-        _quiet_remove(Path(str(dst) + ".part"))
-        if not dst.exists():
-            continue
-        try:
-            size = dst.stat().st_size
-            if src.exists():
-                os.remove(dst)
-                removed += 1
-                bytes_removed += size
-            else:
-                src.parent.mkdir(parents=True, exist_ok=True)
-                if same_drive(old, new):
-                    os.replace(dst, src)
-                else:
-                    _copy_verified(dst, src, size, lambda: False, lambda n: None)
+    lock_roots = [p for p in (old, new) if p.is_dir()]
+    lock_ctx = move_lock(*lock_roots) if lock_roots else contextlib.nullcontext()
+    with lock_ctx:
+        _wait_until_idle(serving, wait=wait, emit=lambda _e: None, stop=lambda: False, poll=poll)
+        st = _read_state(old) or _read_state(new)
+        rels = [r for r in (st.get("files") or []) if isinstance(r, str) and r and ".." not in Path(r).parts and not Path(r).is_absolute()]
+        removed = restored = bytes_removed = 0
+        for rel in rels:
+            src, dst = old / rel, new / rel
+            _quiet_remove(Path(str(dst) + ".part"))
+            if not dst.exists():
+                continue
+            try:
+                size = dst.stat().st_size
+                if src.exists():
                     os.remove(dst)
-                restored += 1
-        except OSError as e:
-            raise MoveError("io", f"Strata could not clean up {dst.name}.", f"{type(e).__name__}: {e}") from e
-        _prune(dst.parent, new)
-    for cfg in (configs or []):
-        try:
-            repoint_config(cfg, new, old)
-        except OSError:
-            pass
-    _clear_state(old, new)
-    return {"removed": removed, "restored": restored, "bytes_removed": bytes_removed}
+                    removed += 1
+                    bytes_removed += size
+                else:
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    if same_drive(old, new):
+                        os.replace(dst, src)
+                    else:
+                        _copy_verified(dst, src, size, lambda: False, lambda n: None)
+                        os.remove(dst)
+                    restored += 1
+            except OSError as e:
+                raise MoveError("io", f"Strata could not clean up {dst.name}.", f"{type(e).__name__}: {e}") from e
+            _prune(dst.parent, new)
+        for cfg in (configs or []):
+            try:
+                repoint_config(cfg, new, old)
+            except OSError:
+                pass
+        _clear_state(old, new)
+        return {"removed": removed, "restored": restored, "bytes_removed": bytes_removed}

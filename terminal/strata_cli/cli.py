@@ -195,6 +195,8 @@ def parser() -> argparse.ArgumentParser:
     models_move.add_argument("--install-dir", help="absolute path to a Strata installation whose run configs should follow the files")
     models_move.add_argument("--plan", action="store_true", help="say what would happen and change nothing")
     models_move.add_argument("--cancel-file", metavar="PATH", help="stop (safely) when this file appears")
+    models_move.add_argument("--wait", type=float, default=0.0, metavar="SECONDS",
+                             help="if an engine is serving, wait up to this long for it to stop instead of refusing")
     models_move.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
     from strata_cli import drafting_cmd
     drafting_cmd.add_parser(sp)
@@ -677,21 +679,26 @@ def _models_move(a: argparse.Namespace) -> int:
         installs = []
     configs = [c for i in installs for c in mm.config_files(i)]
     cancel = Path(a.cancel_file) if a.cancel_file else None
+    wait_s = max(0.0, float(getattr(a, "wait", 0.0) or 0.0))
 
     def show(event: dict) -> None:
         if a.output == "jsonl":
             print(json.dumps(event, ensure_ascii=False, allow_nan=False), flush=True)
         elif not machine:
-            print(f"\r{event['done'] / 1e9:.1f} of {event['total'] / 1e9:.1f} GB  {event['file']}", end="", flush=True)
+            if event.get("event") == "waiting":
+                print(f"\r{event.get('message', 'Waiting for serving engine to stop...')}", end="", flush=True)
+            else:
+                print(f"\r{event['done'] / 1e9:.1f} of {event['total'] / 1e9:.1f} GB  {event['file']}", end="", flush=True)
     try:
-        summary = mm.move(old, new, on_progress=show, cancelled=(lambda: cancel.exists()) if cancel else None, configs=configs)
+        summary = mm.move(old, new, on_progress=show, cancelled=(lambda: cancel.exists()) if cancel else None,
+                          configs=configs, wait=wait_s)
     except mm.MoveError as e:
         extra = getattr(e, "summary", {})
         if machine:
             print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": e.code, "message": str(e), "details": e.details}, **extra}, ensure_ascii=False))
         else:
             print(f"\nstrata: {e} {e.details}".rstrip(), file=sys.stderr)
-        return 5
+        return 7 if e.code == "busy" else 5
     if machine:
         print(json.dumps({"schema_version": 1, "ok": True, "event": "result", **summary}, ensure_ascii=False))
     else:
@@ -727,14 +734,15 @@ def _models_move_unfinished(a: argparse.Namespace, old: Path) -> int:
         installs = []
     configs = [c for i in installs for c in mm.config_files(i)]
     if a.leave:
+        wait_s = max(0.0, float(getattr(a, "wait", 0.0) or 0.0))
         try:
-            result = mm.leave(Path(st["from"]), Path(st["to"]), configs=configs)
+            result = mm.leave(Path(st["from"]), Path(st["to"]), configs=configs, wait=wait_s)
         except mm.MoveError as e:
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": e.code, "message": str(e), "details": e.details}}, ensure_ascii=False))
             else:
                 print(f"strata: {e} {e.details}".rstrip(), file=sys.stderr)
-            return 5
+            return 7 if e.code == "busy" else 5
         if machine:
             print(json.dumps({"schema_version": 1, "ok": True, "event": "result", "left": True, **result}, ensure_ascii=False))
         else:
