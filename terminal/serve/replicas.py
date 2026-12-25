@@ -249,8 +249,73 @@ def _suffixed(path, i: int):
     return f"{root}.r{i}{ext}"
 
 
+def _rewrite_dir_flag(args: list[str], flag: str, tag: str) -> tuple[list[str], bool]:
+    """Append `tag` as a subdirectory to every non-empty `flag` occurrence in `args`."""
+    out = list(args)
+    found = False
+    prefix = flag + "="
+    i = 0
+    while i < len(out):
+        tok = out[i]
+        if tok == flag and i + 1 < len(out):
+            found = True
+            val = str(out[i + 1]).strip()
+            if val:
+                out[i + 1] = os.path.join(val, tag)
+            i += 2
+            continue
+        if isinstance(tok, str) and tok.startswith(prefix):
+            found = True
+            val = tok[len(prefix):].strip()
+            if val:
+                out[i] = prefix + os.path.join(val, tag)
+        i += 1
+    return out, found
+
+
+def _isolate_conv_disk_dir(c: dict, tag: str, *, entry_args: list[str] = (), entry_env: dict | None = None) -> None:
+    """Give each replica its own `.bcs` conversation disk subdirectory (`<dir>/r<i>`).
+
+    `strata-poly`'s `.bcs` disk store is single-writer with an in-memory index; concurrent writers in one directory
+    corrupt GC/eviction and fail-closed hashes. Each replica keeps its configured per-engine disk budget on its own
+    subdirectory unless a replica entry explicitly overrides `--conversation-cache-disk-dir` or
+    `STRATA_POLY_CONV_DISK_DIR`.
+    """
+    raw_cfg = c.get("conversation_cache_disk_dir")
+    has_cfg_dir = isinstance(raw_cfg, str) and bool(raw_cfg.strip())
+    if has_cfg_dir:
+        c["conversation_cache_disk_dir"] = os.path.join(raw_cfg.strip(), tag)
+    raw_legacy = c.get("conversation_cache_dir")
+    if isinstance(raw_legacy, str) and raw_legacy.strip():
+        c["conversation_cache_dir"] = os.path.join(raw_legacy.strip(), tag)
+
+    has_arg_dir = False
+    if "args" in c and isinstance(c["args"], list):
+        args = [str(a) for a in c["args"]]
+        args, has_arg_dir = _rewrite_dir_flag(args, "--conversation-cache-disk-dir", tag)
+        args, _ = _rewrite_dir_flag(args, "--conversation-cache-dir", tag)
+        c["args"] = args
+
+    cfg_env = c.get("env") if isinstance(c.get("env"), dict) else None
+    has_env_dir = bool(cfg_env and "STRATA_POLY_CONV_DISK_DIR" in cfg_env)
+    if has_env_dir:
+        val = str(cfg_env["STRATA_POLY_CONV_DISK_DIR"]).strip()
+        if val:
+            c["env"] = {**cfg_env, "STRATA_POLY_CONV_DISK_DIR": os.path.join(val, tag)}
+    else:
+        proc_dir = (os.environ.get("STRATA_POLY_CONV_DISK_DIR") or "").strip()
+        entry_sets_flag = any(
+            a == "--conversation-cache-disk-dir" or a.startswith("--conversation-cache-disk-dir=")
+            for a in entry_args
+        )
+        entry_sets_env = bool(entry_env and "STRATA_POLY_CONV_DISK_DIR" in entry_env)
+        if proc_dir and not has_cfg_dir and not has_arg_dir and not entry_sets_flag and not entry_sets_env:
+            c["env"] = {**(cfg_env or {}), "STRATA_POLY_CONV_DISK_DIR": os.path.join(proc_dir, tag)}
+
+
 def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
-    """The config of replica i: its own cards, log and learned-profile file; the entry's "env" and "args" added."""
+    """The config of replica i: its own cards, log, learned-profile file and disk-cache subdirectory; the entry's
+    "env" and "args" added."""
     c = copy.deepcopy(cfg)
     spec = cfg.get("replicas")
     entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
@@ -260,10 +325,13 @@ def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     c["log"] = _suffixed(cfg.get("log"), i)
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], i)
-    if entry.get("env"):
-        c["env"] = {**(c.get("env") or {}), **{str(k): str(v) for k, v in entry["env"].items()}}
-    if entry.get("args"):
-        c["args"] = list(c["args"]) + [str(x) for x in entry["args"]]
+    entry_args = [str(x) for x in (entry.get("args") or ())]
+    entry_env = {str(k): str(v) for k, v in (entry.get("env") or {}).items()} if entry.get("env") else None
+    _isolate_conv_disk_dir(c, f"r{i}", entry_args=entry_args, entry_env=entry_env)
+    if entry_env:
+        c["env"] = {**(c.get("env") or {}), **entry_env}
+    if entry_args:
+        c["args"] = list(c["args"]) + entry_args
     return c
 
 

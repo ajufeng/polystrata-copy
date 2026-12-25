@@ -45,6 +45,7 @@ FORBIDDEN_ARGS = {                   # engine arguments that cannot be used in a
 }
 HEAL_COOLDOWN_S = 60.0               # a prefill engine that died is started again at most this often
 HEARTBEAT_S = 5.0                    # a long file step sends a keep-alive this often
+WAIT_ABORT_DRAIN_S = 2.0             # how long _wait() waits on GeneratorExit before quarantining the engine
 
 
 class SplitConfigError(ValueError):
@@ -116,8 +117,71 @@ def _suffixed(path, tag: str):
     return f"{root}.{tag}{ext}"
 
 
+def _rewrite_dir_flag(args: list[str], flag: str, tag: str) -> tuple[list[str], bool]:
+    """Append `tag` as a subdirectory to every non-empty `flag` occurrence in `args`."""
+    out = list(args)
+    found = False
+    prefix = flag + "="
+    i = 0
+    while i < len(out):
+        tok = out[i]
+        if tok == flag and i + 1 < len(out):
+            found = True
+            val = str(out[i + 1]).strip()
+            if val:
+                out[i + 1] = os.path.join(val, tag)
+            i += 2
+            continue
+        if isinstance(tok, str) and tok.startswith(prefix):
+            found = True
+            val = tok[len(prefix):].strip()
+            if val:
+                out[i] = prefix + os.path.join(val, tag)
+        i += 1
+    return out, found
+
+
+def _isolate_conv_disk_dir(c: dict, tag: str, *, extra_args: list[str] = ()) -> None:
+    """Give each split role its own `.bcs` conversation disk subdirectory (`<dir>/prefill` or `<dir>/decode`).
+
+    `strata-poly`'s `.bcs` disk store is single-writer with an in-memory index; concurrent writers in one directory
+    corrupt GC/eviction and fail-closed hashes. Each role keeps its configured per-engine disk budget on its own
+    subdirectory (a role's `prefill_args`/`decode_args` can still pass `--conversation-cache-disk-dir ""` to opt out).
+    """
+    raw_cfg = c.get("conversation_cache_disk_dir")
+    has_cfg_dir = isinstance(raw_cfg, str) and bool(raw_cfg.strip())
+    if has_cfg_dir:
+        c["conversation_cache_disk_dir"] = os.path.join(raw_cfg.strip(), tag)
+    raw_legacy = c.get("conversation_cache_dir")
+    if isinstance(raw_legacy, str) and raw_legacy.strip():
+        c["conversation_cache_dir"] = os.path.join(raw_legacy.strip(), tag)
+
+    has_arg_dir = False
+    if "args" in c and isinstance(c["args"], list):
+        args = [str(a) for a in c["args"]]
+        args, has_arg_dir = _rewrite_dir_flag(args, "--conversation-cache-disk-dir", tag)
+        args, _ = _rewrite_dir_flag(args, "--conversation-cache-dir", tag)
+        c["args"] = args
+
+    cfg_env = c.get("env") if isinstance(c.get("env"), dict) else None
+    has_env_dir = bool(cfg_env and "STRATA_POLY_CONV_DISK_DIR" in cfg_env)
+    if has_env_dir:
+        val = str(cfg_env["STRATA_POLY_CONV_DISK_DIR"]).strip()
+        if val:
+            c["env"] = {**cfg_env, "STRATA_POLY_CONV_DISK_DIR": os.path.join(val, tag)}
+    else:
+        proc_dir = (os.environ.get("STRATA_POLY_CONV_DISK_DIR") or "").strip()
+        extra_sets_flag = any(
+            a == "--conversation-cache-disk-dir" or a.startswith("--conversation-cache-disk-dir=")
+            for a in extra_args
+        )
+        if proc_dir and not has_cfg_dir and not has_arg_dir and not extra_sets_flag:
+            c["env"] = {**(cfg_env or {}), "STRATA_POLY_CONV_DISK_DIR": os.path.join(proc_dir, tag)}
+
+
 def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
-    """The config of one engine of the split: its own card, log and learned-profile file; its role's extra arguments."""
+    """The config of one engine of the split: its own card, log, learned-profile file and disk-cache subdirectory;
+    its role's extra arguments."""
     import copy
     c = copy.deepcopy(cfg)
     c.pop("split_serve", None)
@@ -128,6 +192,7 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], role)
     extra = spec[f"{role}_args"]
+    _isolate_conv_disk_dir(c, role, extra_args=extra)
     if extra:
         c["args"] = list(c["args"]) + extra
     return c
@@ -372,8 +437,28 @@ class SplitEngine:
         need = (n - 1) - min(common_prefix(self.held, ids), n - 1)
         return need >= max(1, self.min_tokens) and self.prefill.alive(), need
 
-    def _wait(self, fn):
-        """Run a blocking engine call on a thread; yields None as a keep-alive while it runs.  -> its result."""
+    def _quarantine(self, eng) -> None:
+        """An engine whose pipe could not be drained after an aborted handover step: end its process so no
+        in-flight SAVE/RESTORE thread can keep consuming its output queue beside the next request."""
+        if eng is None:
+            return
+        try:
+            eng.ended = True
+        except AttributeError:
+            pass
+        proc = getattr(eng, "proc", None)
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+        except (OSError, AttributeError, ValueError):
+            pass
+        if eng is self.prefill:
+            self.heal()
+
+    def _wait(self, fn, eng=None):
+        """Run a blocking engine call on a thread; yields None as a keep-alive while it runs.  -> its result.
+        If the generator is closed while the worker thread is still running (client disconnect), drain it within
+        WAIT_ABORT_DRAIN_S or quarantine `eng` before returning so the worker cannot race on `eng.lines`."""
         box = {}
 
         def run():
@@ -383,10 +468,19 @@ class SplitEngine:
                 box["e"] = e
         th = threading.Thread(target=run, daemon=True)
         th.start()
-        while th.is_alive():
-            th.join(HEARTBEAT_S)
+        try:
+            while th.is_alive():
+                th.join(HEARTBEAT_S)
+                if th.is_alive():
+                    yield None
+        finally:
             if th.is_alive():
-                yield None
+                drain_s = float(getattr(self, "wait_abort_drain_s", WAIT_ABORT_DRAIN_S))
+                if drain_s > 0:
+                    th.join(drain_s)
+                if th.is_alive():
+                    self._quarantine(eng)
+                    th.join(1.0)
         if "e" in box:
             raise box["e"]
         return box.get("r")
@@ -403,22 +497,29 @@ class SplitEngine:
         t0 = time.monotonic()
         self.__dict__["cur"] = P
         try:
+            pgen = None
             try:
-                for _ in P.generate(ids, 0, {}, cancel, prefill_only=True):
+                pgen = P.generate(ids, 0, {}, cancel, prefill_only=True)
+                for _ in pgen:
                     yield None
             except (EngineDied, ValueError) as e:
                 self.say(f"[strata] split: the prefill engine failed ({e}); the decode engine reads the prompt itself")
                 self.heal()
                 return
+            finally:
+                if pgen is not None:
+                    pgen.close()
             if cancel.is_set():
                 return
             p_last = dict(P.last or {})
             rec["prefill_ms"] = (time.monotonic() - t0) * 1000.0
             rec["p_last"] = p_last
             try:
-                saved = yield from self._wait(lambda: P.session_file("save", path))
+                saved = yield from self._wait(lambda: P.session_file("save", path), P)
+                if cancel.is_set():
+                    return
                 self.__dict__["cur"] = D
-                restored = yield from self._wait(lambda: D.session_file("restore", path))
+                restored = yield from self._wait(lambda: D.session_file("restore", path), D)
             except SessionRefused as e:
                 self.say(f"[strata] split: the session file was refused ({e}); the decode engine reads the prompt itself")
                 return
@@ -470,6 +571,7 @@ class SplitEngine:
         self.__dict__["cur"] = D
         produced: list[int] = []
         ok = False
+        gen = None
         try:
             gen = D.generate(ids, max_new, sampling, cancel, embeddings=embeddings) if embeddings is not None \
                 else D.generate(ids, max_new, sampling, cancel)
@@ -479,6 +581,8 @@ class SplitEngine:
                 yield t
             ok = True
         finally:
+            if gen is not None:
+                gen.close()
             self.__dict__["held"] = (ids + produced) if ok else []
             if rec.get("ok") and ok:
                 self._account(ids, rec)

@@ -1000,9 +1000,12 @@ def engine_spill_budget(args: list[str], env: dict | None = None, cwd: str | Non
     resolved against the engine's cwd, which is where the engine resolves it."""
     def opt(flag: str, env_name: str) -> str | None:
         # Match engine CLI override semantics: the last occurrence of `flag` with a value wins.
-        for i in range(len(args) - 2, -1, -1):
-            if args[i] == flag:
+        prefix = flag + "="
+        for i in range(len(args) - 1, -1, -1):
+            if args[i] == flag and i + 1 < len(args):
                 return args[i + 1]
+            if isinstance(args[i], str) and args[i].startswith(prefix):
+                return args[i][len(prefix):]
         e = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
         v = e.get(env_name)
         return str(v) if v not in (None, "") else None
@@ -3853,16 +3856,21 @@ class StrataEngine:
 
     @contextlib.contextmanager
     def _exclusive_control(self, busy_exc=ValueError, cancel=None, deadline=None, wake_solo: bool = False):
-        """#4451 (same class): on a batch engine the control lines carry one exchange at a time, and every request takes
-        them (`ctl`) before it sends or reads anything there.  VRAM and SAVE / RESTORE read the same lines for their
-        answer; run beside an admission they took its PP / T / BADM lines, and the admission its answer.  They take the
-        lines like a request does.  One request at a time: nothing to take."""
+        """#4451 / WHI-1952: serialize every command that reads `self.lines` (`generate`, `vram`, `session_file`,
+        `compile_grammar`, `flush_cache`) behind `self.ctl` on both batch and non-batch engines so an in-flight
+        worker thread (such as a split-serve SAVE/RESTORE) can never consume `self.lines` concurrently with a
+        request.  Nested calls on the same thread re-enter via `_ctl_held`."""
         if cancel is not None:
             end_tok = getattr(self, "end_tokenizing", None)
             if end_tok is not None:
                 end_tok(cancel)
         ctl = self.__dict__.get("ctl")
-        if not self.batch or ctl is None or self._ctl_held:
+        cur_tid = threading.get_ident()
+        held_by_self = (
+            (bool(self.batch) and bool(self._ctl_held))
+            or self.__dict__.get("_ctl_owner_tid") == cur_tid
+        )
+        if ctl is None or held_by_self:
             yield
             return
         slot_cv = self.__dict__.get("slot_cv") if wake_solo else None
@@ -3871,6 +3879,8 @@ class StrataEngine:
                 self.ctl_waiters = getattr(self, "ctl_waiters", 0) + 1
                 slot_cv.notify_all()
         acquired = False
+        prev_owner = None
+        set_owner = False
         try:
             if cancel is None and deadline is None:
                 acquired = ctl.acquire(timeout=self.CONTROL_WAIT_S)
@@ -3894,8 +3904,16 @@ class StrataEngine:
                     raise GpuBusy(message, retry_after=5)
                 raise busy_exc(message)
             self._check_control_wait(cancel, deadline)
+            prev_owner = self.__dict__.get("_ctl_owner_tid")
+            self.__dict__["_ctl_owner_tid"] = cur_tid
+            set_owner = True
             yield
         finally:
+            if set_owner:
+                if prev_owner is None:
+                    self.__dict__.pop("_ctl_owner_tid", None)
+                else:
+                    self.__dict__["_ctl_owner_tid"] = prev_owner
             if acquired:
                 ctl.release()
             if slot_cv is not None:
@@ -7933,11 +7951,17 @@ class StrataEngine:
         end_tok = getattr(self, "end_tokenizing", None)
         if end_tok is not None:
             end_tok(cancel)
-        if prefill_only and getattr(self, "batch", 0) and hasattr(self, "_exclusive_control"):
-            with self._exclusive_control():
-                yield from self._generate_solo(ids, max_new, sampling, cancel,
-                                               embeddings=embeddings, prefill_only=prefill_only,
-                                               ephemeral=ephemeral, commit_end=commit_end)
+        if hasattr(self, "_exclusive_control"):
+            try:
+                with self._exclusive_control(
+                    cancel=cancel,
+                    deadline=getattr(cancel, "_strata_queue_deadline", None),
+                ):
+                    yield from self._generate_solo(ids, max_new, sampling, cancel,
+                                                   embeddings=embeddings, prefill_only=prefill_only,
+                                                   ephemeral=ephemeral, commit_end=commit_end)
+            except ClientGone:
+                return
             return
         yield from self._generate_solo(ids, max_new, sampling, cancel,
                                        embeddings=embeddings, prefill_only=prefill_only,
@@ -12013,10 +12037,16 @@ class Service:
                     raise SwitchFailed(f"{target['id']} did not start ({e}), and {old_name} did not start again "
                                        f"({again}): no model is loaded") from None
                 raise SwitchFailed(f"{target['id']} did not start ({e}); {old_name} is loaded again") from None
-            for old in (old_engine, old_vision):          # the processes have ended; this closes their logs
-                if old is not None and hasattr(old, "close"):
+            if old_engine is not None and hasattr(old_engine, "close"):
+                try:
+                    old_engine.close()
+                except (OSError, RuntimeError):
+                    pass
+            if old_vision is not None:
+                vclose = getattr(old_vision, "shutdown", None) or getattr(old_vision, "close", None)
+                if vclose is not None:
                     try:
-                        old.close()
+                        vclose()
                     except (OSError, RuntimeError):
                         pass
             self.engine, self.tok, self.template, self.vision = engine, tok, template, vision
@@ -21222,6 +21252,18 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     return engine
 
 
+def _resolved_conv_disk_dir(cfg: dict) -> str | None:
+    """Resolve the effective `.bcs` conversation disk directory for a per-engine config without spawning."""
+    env = dict(os.environ)
+    for k, v in (cfg.get("env") or {}).items():
+        env[str(k)] = str(v)
+    raw = cfg.get("conversation_cache_disk_dir")
+    if isinstance(raw, str) and raw.strip():
+        env["STRATA_POLY_CONV_DISK_DIR"] = raw.strip()
+    _, ddir = engine_spill_budget([str(a) for a in (cfg.get("args") or ())], env, cfg.get("cwd"))
+    return ddir
+
+
 def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
                    *, offline: bool = False):
     """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
@@ -21237,6 +21279,18 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
     arena, arena_note = rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
     if arena_note:
         print(f"[strata] {arena_note}", flush=True)
+    seen_disk_dirs: dict[str, int] = {}
+    for i in range(n):
+        ddir = _resolved_conv_disk_dir(rp.replica_cfg(cfg, i, groups[i]))
+        if ddir:
+            key = _conv_dir_key(ddir)
+            if key in seen_disk_dirs:
+                rp.remove_arena(arena)
+                raise SystemExit(
+                    f"[strata] config: replicas {seen_disk_dirs[key]} and {i} resolve to the same "
+                    f"conversation disk cache directory ({ddir}); each replica needs its own directory"
+                )
+            seen_disk_dirs[key] = i
 
     def one(i: int):
         rc = rp.replica_cfg(cfg, i, groups[i])
@@ -21299,6 +21353,13 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
     front hands a long prompt from the first to the second."""
     from serve import split as sp
     sp.check_cfg(cfg, spec)
+    p_dir = _resolved_conv_disk_dir(sp.role_cfg(cfg, spec, "prefill"))
+    d_dir = _resolved_conv_disk_dir(sp.role_cfg(cfg, spec, "decode"))
+    if p_dir and d_dir and _conv_dir_key(p_dir) == _conv_dir_key(d_dir):
+        raise SystemExit(
+            f"[strata] config: split_serve prefill and decode resolve to the same conversation disk cache "
+            f"directory ({p_dir}); each engine needs its own directory"
+        )
     arena, arena_note = sp.arena_path(cfg, spec)
     work = sp.session_dir(spec)
     print(f"[strata] split serving: the prompt is read on card {spec['prefill_gpu']}, the answer is made on card "
@@ -21800,17 +21861,30 @@ def start_model(cfg: dict, tok, lazy: bool = False):
 def shutdown(svc: Service, httpd, hub=None) -> None:
     """Ctrl+C / SIGTERM: stop serving, then end the engine and the vision encoder that run now - after a switch not the
     ones the server started with (#37) - and the MCP servers PolyStrata started."""
-    engine, vision = svc.engine, svc.vision
     svc.idle_stop.set()                                 # no idle unload of an engine that is being closed
     precommit_shutdown = svc._turn_precommit.shutdown if hasattr(svc, "_turn_precommit") else None
-    closers = [httpd.shutdown, precommit_shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-               hub.close if hub is not None else None]
+    for stop in filter(None, (httpd.shutdown, precommit_shutdown)):
+        try:
+            stop()
+        except KeyboardInterrupt:
+            pass
+    engine, vision = svc.engine, svc.vision
+    vision_close = (getattr(vision, "shutdown", None) or getattr(vision, "close", None)) if vision is not None else None
+    closers = [getattr(engine, "close", None), vision_close, hub.close if hub is not None else None]
     for close in filter(None, closers):
         try:
             close()
         except KeyboardInterrupt:                       # a second Ctrl+C: don't wait for the engine to free its memory
-            if getattr(engine, "proc", None):
-                engine.proc.kill()
+            for eng in (getattr(engine, "engines", None)
+                        or ([engine.prefill, engine.decode]
+                            if hasattr(engine, "prefill") and hasattr(engine, "decode")
+                            else [engine])):
+                proc = getattr(eng, "proc", None)
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
     try:
         from serve import cache_drop
         cache_drop.drop_after_exit(engine)               # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
@@ -22653,21 +22727,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        precommit_shutdown = svc._turn_precommit.shutdown if hasattr(svc, "_turn_precommit") else None
-        closers = [httpd.shutdown, precommit_shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
         try:
-            for close in filter(None, closers):
-                try:
-                    close()
-                except KeyboardInterrupt:               # a second Ctrl+C: don't wait for the engine to free its memory
-                    if getattr(engine, "proc", None):
-                        engine.proc.kill()
-                        try:
-                            from serve import cache_drop
-                            cache_drop.drop_after_exit(engine)       # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
-                        except Exception as e:  # noqa: BLE001 - never block the exit
-                            print(f"[strata] could not release the model files' cache: {e}", flush=True)
+            shutdown(svc, httpd, hub)
         finally:
             if ready_path is not None:
                 ready_file.remove_if_owned(ready_path, svc.instance_id)
