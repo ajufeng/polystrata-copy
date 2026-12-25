@@ -37,7 +37,7 @@ from serve import split as sp  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 
 
-# Minimal fake engine process that speaks Strata's line protocol and supports SAVE/RESTORE
+# Minimal fake engine process that speaks PolyStrata's line protocol and supports SAVE/RESTORE
 # with optional stall-on-command behavior for deterministic handover disconnect testing.
 _FAKE_SPLIT_ENGINE_SCRIPT = r"""
 import os, sys, time
