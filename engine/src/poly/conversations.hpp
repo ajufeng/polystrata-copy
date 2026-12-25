@@ -298,6 +298,8 @@ struct CacheOptions {
     int64_t disk_min_tokens = 1024;                    ///< minimum tokens before parking to disk
     int64_t prefault_mib = 0;                          ///< opt-in prefaulted host buffer pool in MiB (#1933; 0: off)
     uint64_t disk_identity = 0;                        ///< optional explicit model/KV fingerprint (0: auto-derived)
+    uint64_t cvec_fingerprint = 0;                     ///< loaded control-vector content/param fingerprint (0: none)
+    bool cvec_enabled = false;                         ///< whether the loaded control vector is currently active
     uint64_t disk_space_floor_bytes = 4ull << 30;      ///< free space floor kept on disk volume (default 4 GiB)
     bool read_disk_env = true;                         ///< read STRATA_POLY_CONV_DISK_* env vars when disk_dir empty
 };
@@ -323,7 +325,8 @@ public:
         bool kv_cow_hit = false;
     };
 
-    Conversations(E& engine, CacheOptions o) : e_(engine), o_(std::move(o)) {
+    Conversations(E& engine, CacheOptions o)
+        : e_(engine), o_(std::move(o)), cvec_fingerprint_(o_.cvec_fingerprint), cvec_enabled_(o_.cvec_enabled) {
         if constexpr (detail::HasMultiSeqApi<E>::value) {
             const int nseq = e_.sequences();
             max_gpu_seqs_ = nseq > 1 ? nseq : 1;
@@ -1346,10 +1349,20 @@ public:
     /// current one, so resume() cannot restore a state computed with the other setting.  The caller resets the engine.
     void drop_all() {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_pending_cow_releases_locked();
         drain_pending_kv_cow_releases_locked();
         for (auto& s : slots_) clear_slot(s);
         for (auto& p : pinned_) release_slot_kv_cow(p.slot);
         pinned_.clear();
+        for (auto& p : auto_prefixes_) {
+            cow_release(p.cow_id);
+            release_slot_kv_cow(p.slot);
+        }
+        auto_prefixes_.clear();
+        disk_convs_.clear();
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (disk_ && disk_->enabled()) disk_->discard_pending();
+#endif
         seq_owner_.assign((size_t) max_gpu_seqs_, slots_.size());
         cur_ = 0;
         active_seq_ = 0;
@@ -1363,6 +1376,38 @@ public:
         prefix_ = -1;
         reset_radix_request();
     }
+
+    /// Update the active control-vector state (loaded fingerprint and enabled toggle) and synchronize the `.bcs`
+    /// disk-tier identity in place while keeping its directory lock held. Any queued/in-flight async disk
+    /// snapshots from the prior setting are discarded, and disk entries saved under the other setting cannot
+    /// match `try_bcs_disk()`.
+    void set_cvec_state(uint64_t fingerprint, bool enabled) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const bool changed = (cvec_fingerprint_ != fingerprint) || (cvec_enabled_ != enabled);
+        cvec_fingerprint_ = fingerprint;
+        cvec_enabled_ = enabled;
+        o_.cvec_fingerprint = fingerprint;
+        o_.cvec_enabled = enabled;
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (disk_ && disk_->enabled()) {
+            const uint64_t new_id = effective_disk_identity();
+            if (changed || new_id != disk_->identity()) {
+                std::string err;
+                if (!disk_->switch_identity(new_id, err)) {
+                    if (o_.log) std::fprintf(o_.log, "strata-poly: %s; disk tier disabled\n", err.c_str());
+                    disk_->close();
+                    disk_.reset();
+                    prefault_.reset();
+                }
+            }
+        }
+#else
+        (void) changed;
+#endif
+    }
+
+    /// Toggle whether the loaded control vector is active (`cvec=0|1`) and re-bind the `.bcs` disk tier identity.
+    void set_cvec_enabled(bool enabled) { set_cvec_state(cvec_fingerprint_, enabled); }
 
 
     /// The engine's sequence is about to hold another conversation, read elsewhere (a batch slot's copy): the one
@@ -7814,7 +7859,7 @@ private:
 
         DiskStoreOptions dopts;
         dopts.dir = o_.disk_dir;
-        dopts.identity = o_.disk_identity != 0 ? o_.disk_identity : derive_disk_identity();
+        dopts.identity = effective_disk_identity();
         const int64_t eff_mib = o_.disk_mib > 0 ? o_.disk_mib : 16384;
         dopts.budget_bytes = (uint64_t) eff_mib << 20;
         dopts.space_floor_bytes = o_.disk_space_floor_bytes;
@@ -7901,7 +7946,7 @@ private:
     }
 
 #if STRATA_POLY_HAVE_DISK_STORE
-    uint64_t derive_disk_identity() const {
+    uint64_t derive_base_disk_identity() const {
         uint64_t h = 0x504F4C594449534Bull;
         const uint64_t rb = (uint64_t) e_.row_bytes();
         const uint64_t sb = (uint64_t) e_.state_bytes();
@@ -7933,6 +7978,30 @@ private:
             }
         }
         return h;
+    }
+
+    static uint64_t mix_cvec_into_disk_identity(uint64_t base_id, uint64_t cvec_fp, bool cvec_on) {
+        if (cvec_fp == 0 || !cvec_on) return base_id;
+        // Bind active control-vector state (enabled bit + vector/scale/mode/layer-range fingerprint) into
+        // the disk identity so entries saved under cvec=1 (or another cvec) never match cvec=0 or a
+        // different vector, while keeping the unsteered default path byte-identical to prior releases.
+        uint64_t h = 0x504F4C5943564543ull;  // "POLYCVEC"
+        h = disk_store_hash(&base_id, sizeof base_id, h);
+        const uint8_t en = 1;
+        h = disk_store_hash(&en, sizeof en, h);
+        h = disk_store_hash(&cvec_fp, sizeof cvec_fp, h);
+        if (h == base_id) h ^= 0x9E3779B97F4A7C15ull;
+        if (h == 0) h = 1;
+        return h;
+    }
+
+    uint64_t derive_disk_identity() const {
+        return mix_cvec_into_disk_identity(derive_base_disk_identity(), cvec_fingerprint_, cvec_enabled_);
+    }
+
+    uint64_t effective_disk_identity() const {
+        const uint64_t base = o_.disk_identity != 0 ? o_.disk_identity : derive_base_disk_identity();
+        return mix_cvec_into_disk_identity(base, cvec_fingerprint_, cvec_enabled_);
     }
 
     uint64_t disk_queue_cap() const {
@@ -8979,6 +9048,8 @@ private:
     bool reclaiming_gpu_kv_ = false;
     int protected_gpu_seq_ = -1;
     uint64_t next_lock_gen_ = 0;
+    uint64_t cvec_fingerprint_ = 0;
+    bool cvec_enabled_ = false;
 };
 
 }  // namespace strata::poly

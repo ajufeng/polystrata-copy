@@ -788,6 +788,130 @@ void test_fits_and_put_existing_block_reuse_vs_queue_cap() {
     remove_dir(dir2);
 }
 
+// 10. Single-writer exclusive directory lock (B19-03): a second store pointing at the same `.bcs` directory
+//     fails closed before indexing/GC/eviction, and succeeds cleanly once the first store closes or destructs.
+void test_single_writer_directory_lock() {
+    const std::string dir = make_temp_dir("dir_lock");
+    constexpr size_t kRow = 64;
+    constexpr size_t kState = 256;
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0x19530001ull;
+    opts.budget_bytes = 64ull << 20;
+    opts.space_floor_bytes = 0;
+
+    std::string err;
+    DiskConversationStore st1;
+    check(st1.open(opts, err), "dir_lock: first store opens cleanly");
+
+    const std::vector<int32_t> conv = make_tokens(9101, 5000);
+    check(st1.put(build_snapshot(conv, {2048, 4096}, kRow, kState), 32ull << 20),
+          "dir_lock: first store writes conversation");
+    st1.flush();
+    check(st1.holds_durable(conv), "dir_lock: first store persisted conversation");
+    const size_t bcs_before = count_files_with_suffix(dir, ".bcs");
+    check(bcs_before >= 3, "dir_lock: persisted manifest + block + state files exist");
+
+    // Second store pointing at the SAME directory (even with aggressive orphan_age_s=0 & tiny budget) MUST fail
+    // closed without touching any files owned by st1!
+    DiskStoreOptions contender_opts = opts;
+    contender_opts.identity = 0x19530002ull;
+    contender_opts.budget_bytes = 1024;
+    contender_opts.orphan_age_s = 0;
+    contender_opts.stale_tmp_age_s = 0;
+
+    DiskConversationStore st2;
+    std::string err2;
+    check(!st2.open(contender_opts, err2), "dir_lock: second simultaneous store fails closed");
+    check(!st2.enabled() && !err2.empty(), "dir_lock: second store reports disabled + non-empty error");
+    check(count_files_with_suffix(dir, ".bcs") == bcs_before,
+          "dir_lock: failed second open did not GC or evict first writer's files");
+
+    // Close first store -> third store acquires lock and restores persisted conversation bit-exact.
+    st1.close();
+    {
+        DiskConversationStore st3;
+        std::string err3;
+        check(st3.open(opts, err3), "dir_lock: third store opens after first closes");
+        const std::vector<int32_t> q = concat(conv, make_tokens(9102, 4));
+        check(st3.best(q.data(), q.size()).tokens == 5000,
+              "dir_lock: third store restores conversation saved by first");
+
+        DiskConversationStore st4;
+        std::string err4;
+        check(!st4.open(opts, err4), "dir_lock: fourth store fails while third is open");
+        // st3 exits scope without explicit close(): destructor must release the directory lock.
+    }
+
+    DiskConversationStore st5;
+    std::string err5;
+    check(st5.open(opts, err5), "dir_lock: fifth store opens after third destructs");
+    st5.close();
+    remove_dir(dir);
+}
+
+// 11. In-place identity switch & pending async snapshot discard (B19-04): switching identity cancels queued/in-flight
+//     writes from the prior identity, keeps the directory lock held continuously, and strictly isolates entries.
+void test_switch_identity_and_discard_pending() {
+    const std::string dir = make_temp_dir("switch_id");
+    constexpr size_t kRow = 64;
+    constexpr size_t kState = 256;
+    constexpr uint64_t kId1 = 0x1953AA01ull;
+    constexpr uint64_t kId2 = 0x1953BB02ull;
+
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = kId1;
+    opts.budget_bytes = 64ull << 20;
+    opts.space_floor_bytes = 0;
+
+    std::string err;
+    DiskConversationStore st;
+    check(st.open(opts, err), "switch_id: open with id1");
+
+    const std::vector<int32_t> conv_a = make_tokens(9201, 5000);
+    const std::vector<int32_t> conv_b = make_tokens(9202, 8500);
+    const std::vector<int32_t> conv_c = make_tokens(9203, 5000);
+    const std::vector<int32_t> qa = concat(conv_a, make_tokens(9211, 4));
+    const std::vector<int32_t> qb = concat(conv_b, make_tokens(9212, 4));
+    const std::vector<int32_t> qc = concat(conv_c, make_tokens(9213, 4));
+
+    // Persist conv_a durably under id1.
+    check(st.put(build_snapshot(conv_a, {2048, 4096}, kRow, kState), 32ull << 20), "switch_id: put conv_a");
+    st.flush();
+    check(st.best(qa.data(), qa.size()).tokens == 5000, "switch_id: conv_a matches under id1");
+
+    // Slow down writer and enqueue conv_b so it is pending/in-flight under id1 when identity switches to id2!
+    st.set_test_write_chunk_delay_ms(10);
+    check(st.put(build_snapshot(conv_b, {4096, 8192}, kRow, kState), 32ull << 20), "switch_id: enqueue conv_b");
+
+    check(st.switch_identity(kId2, err), "switch_id: switch id1 -> id2 succeeds");
+    st.set_test_write_chunk_delay_ms(0);
+    check(st.identity() == kId2, "switch_id: active identity updated to id2");
+    check(st.queued_bytes() == 0, "switch_id: pending async job dropped on identity switch");
+    check(st.best(qa.data(), qa.size()).tokens == 0, "switch_id: id1 durable conv_a does NOT match under id2");
+    check(st.best(qb.data(), qb.size()).tokens == 0, "switch_id: id1 queued conv_b does NOT match under id2");
+
+    // Directory lock must still be held after switch_identity()!
+    DiskConversationStore intruder;
+    std::string ierr;
+    check(!intruder.open(opts, ierr), "switch_id: directory lock remains held across switch_identity");
+
+    // Persist conv_c under id2.
+    check(st.put(build_snapshot(conv_c, {2048, 4096}, kRow, kState), 32ull << 20), "switch_id: put conv_c under id2");
+    st.flush();
+    check(st.best(qc.data(), qc.size()).tokens == 5000, "switch_id: conv_c matches under id2");
+
+    // Switch back to id1: conv_c must NOT match, cancelled conv_b must NOT exist, durable conv_a recovers!
+    check(st.switch_identity(kId1, err), "switch_id: switch id2 -> id1 succeeds");
+    check(st.best(qc.data(), qc.size()).tokens == 0, "switch_id: id2 conv_c does NOT match under id1");
+    check(st.best(qb.data(), qb.size()).tokens == 0, "switch_id: cancelled conv_b was never published under id1");
+    check(st.best(qa.data(), qa.size()).tokens == 5000, "switch_id: durable conv_a restored when switching back to id1");
+
+    st.close();
+    remove_dir(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -799,6 +923,8 @@ int main() {
     test_async_backpressure_and_zero_stall();
     test_prefault_pool();
     test_fits_and_put_existing_block_reuse_vs_queue_cap();
+    test_single_writer_directory_lock();
+    test_switch_identity_and_discard_pending();
     std::printf("conversation_disk_store_test: %d checks passed\n", g_checks);
     return 0;
 }

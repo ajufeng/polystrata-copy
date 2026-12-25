@@ -26,6 +26,7 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -568,7 +569,8 @@ bool hash_srcs(const Srcs& srcs, DiskAlignedBuf& stage, std::vector<uint64_t>& h
 
 bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<uint64_t>* known_hashes,
                      DiskAlignedBuf& stage, uint64_t& out_file_bytes, std::string& error,
-                     const std::function<void()>& progress, int chunk_delay_ms) {
+                     const std::function<void()>& progress, int chunk_delay_ms,
+                     const std::atomic<bool>* cancel = nullptr) {
     std::memcpy(h.magic, kMagic, sizeof kMagic);
     h.version = kDiskStoreFormat;
     h.header_bytes = (uint32_t) kDiskAlign;
@@ -607,8 +609,14 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
 
     bool ok = static_cast<bool>(stage) && hashes.size() == (size_t) h.hash_count;
     bool copied = true;
+    bool cancelled = false;
     for (const auto& s : srcs) {
         for (uint64_t from = 0; ok && from < s.s.bytes; from += kDiskWriteChunk) {
+            if (cancel && cancel->load(std::memory_order_acquire)) {
+                ok = false;
+                cancelled = true;
+                break;
+            }
             const uint64_t n = std::min(kDiskWriteChunk, s.s.bytes - from);
             const uint64_t len = align_up(n, kDiskAlign);
             if (!s.copy(from, stage.data(), n)) {
@@ -626,6 +634,11 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
             }
             if (chunk_delay_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(chunk_delay_ms));
+                if (cancel && cancel->load(std::memory_order_acquire)) {
+                    ok = false;
+                    cancelled = true;
+                    break;
+                }
             }
             ok = pwrite_all_native(file.fd, stage.data(), len, s.s.offset + from);
             if (progress) progress();
@@ -637,6 +650,11 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
     h.hashes_hash = disk_store_hash(hashes.data(), (size_t) (h.hash_count * 8), 13);
     h.header_hash = 0;
     h.header_hash = disk_store_hash(&h, sizeof h, 7);
+
+    if (ok && cancel && cancel->load(std::memory_order_acquire)) {
+        ok = false;
+        cancelled = true;
+    }
 
     if (ok) {
         DiskAlignedBuf meta((size_t) payload_at);
@@ -653,7 +671,8 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
     file.whole = ok && sync_native(file.fd);
     close_native(file.fd);
     if (!file.whole) {
-        error = copied ? ("cannot write " + tmp) : "cannot read snapshot payload";
+        if (cancelled) error = "write cancelled";
+        else error = copied ? ("cannot write " + tmp) : "cannot read snapshot payload";
     }
     return file.whole;
 }
@@ -1236,6 +1255,100 @@ struct DiskConversationStore::Entry {
     std::shared_ptr<Job> job;
 };
 
+// ------------------------------------------------------------------------------------------------ DirLock
+
+// Exclusive non-blocking single-writer lock for a `.bcs` store directory.
+// Uses flock(LOCK_EX | LOCK_NB) on POSIX and LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)
+// on Windows so a second strata-poly process (or second DiskConversationStore instance in the same process)
+// fails closed before touching, GCing, or evicting a sibling writer's files.
+struct DiskConversationStore::DirLock {
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
+
+    DirLock() = default;
+    ~DirLock() { release(); }
+    DirLock(const DirLock&) = delete;
+    DirLock& operator=(const DirLock&) = delete;
+
+    bool acquire(const std::string& dir, bool* already_locked, std::string* err) {
+        release();
+        if (already_locked) *already_locked = false;
+        if (err) err->clear();
+        const std::string lock_path = dir + "/.bcs-store.lock";
+#ifdef _WIN32
+        std::wstring wpath;
+        if (!to_wide(lock_path, wpath)) {
+            if (err) *err = "invalid UTF-8 lock path";
+            return false;
+        }
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD gle = GetLastError();
+            if (already_locked && (gle == ERROR_SHARING_VIOLATION || gle == ERROR_LOCK_VIOLATION)) {
+                *already_locked = true;
+            }
+            if (err) *err = "CreateFileW lock failed (" + std::to_string((unsigned long) gle) + ")";
+            return false;
+        }
+        OVERLAPPED ov{};
+        if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+            const DWORD gle = GetLastError();
+            CloseHandle(h);
+            if (already_locked && (gle == ERROR_LOCK_VIOLATION || gle == ERROR_SHARING_VIOLATION)) {
+                *already_locked = true;
+            }
+            if (err) *err = "LockFileEx failed (" + std::to_string((unsigned long) gle) + ")";
+            return false;
+        }
+        handle = h;
+        return true;
+#else
+        int flags = O_CREAT | O_RDWR | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+        const int f = ::open(lock_path.c_str(), flags, 0600);
+        if (f < 0) {
+            if (err) *err = std::strerror(errno);
+            return false;
+        }
+        (void) ::fchmod(f, 0600);
+        for (;;) {
+            if (::flock(f, LOCK_EX | LOCK_NB) == 0) break;
+            if (errno == EINTR) continue;
+            const int e = errno;
+            ::close(f);
+            if (already_locked && (e == EWOULDBLOCK || e == EAGAIN)) *already_locked = true;
+            if (err) *err = std::strerror(e);
+            return false;
+        }
+        fd = f;
+        return true;
+#endif
+    }
+
+    void release() noexcept {
+#ifdef _WIN32
+        if (handle != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            (void) UnlockFileEx(handle, 0, 1, 0, &ov);
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+#endif
+    }
+};
+
 // ------------------------------------------------------------------------------------------------ open / close
 
 DiskConversationStore::DiskConversationStore() = default;
@@ -1243,7 +1356,7 @@ DiskConversationStore::DiskConversationStore() = default;
 DiskConversationStore::~DiskConversationStore() { close(); }
 
 void DiskConversationStore::close() {
-    if (!open_.load(std::memory_order_acquire) && !thread_.joinable()) return;
+    if (!open_.load(std::memory_order_acquire) && !thread_.joinable() && !dir_lock_) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
@@ -1251,6 +1364,7 @@ void DiskConversationStore::close() {
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
     open_.store(false, std::memory_order_release);
+    dir_lock_.reset();
 }
 
 void DiskConversationStore::log_warn(const char* fmt, ...) const {
@@ -1263,38 +1377,7 @@ void DiskConversationStore::log_warn(const char* fmt, ...) const {
     std::fprintf(opts_.log, "\n");
 }
 
-bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& error) {
-    if (open_.load(std::memory_order_acquire)) {
-        error = "conversation disk store: already open";
-        return false;
-    }
-#if !defined(_WIN32)
-    {
-        // macOS launchd shells start with a 256 soft FD limit; a long-running
-        // daemon that parks/restores conversations (plus the host process's
-        // own files) exhausts it and manifest publishes fail with EMFILE,
-        // silently dropping disk parks. Raise the soft limit toward the
-        // hard limit once, here, where the store first needs many files.
-        struct rlimit rl {};
-        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-            const rlim_t want = rl.rlim_max == RLIM_INFINITY
-                                    ? (rlim_t) 65536
-                                    : std::min<rlim_t>(rl.rlim_max, (rlim_t) 65536);
-            if (rl.rlim_cur < want) {
-                struct rlimit raised = rl;
-                raised.rlim_cur = want;
-                (void) ::setrlimit(RLIMIT_NOFILE, &raised);
-            }
-        }
-    }
-#endif
-    if (opts.dir.empty() || !make_dirs_native(opts.dir)) {
-        error = "conversation disk store: cannot create directory " + opts.dir;
-        return false;
-    }
-    opts_ = opts;
-    if (opts_.budget_bytes == 0) opts_.budget_bytes = 16ull << 30;  // 16 GiB default when dir is set
-
+bool DiskConversationStore::index_directory_locked(std::string& error) {
     std::vector<DirEntry> files;
     if (!list_files_native(opts_.dir, files)) {
         error = "conversation disk store: cannot list " + opts_.dir;
@@ -1413,8 +1496,78 @@ bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& erro
         for (const std::string& r : e.refs) ++parts_[r].refs;
         ++i;
     }
+    return true;
+}
+
+bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& error) {
+    if (open_.load(std::memory_order_acquire)) {
+        error = "conversation disk store: already open";
+        return false;
+    }
+#if !defined(_WIN32)
+    {
+        // macOS launchd shells start with a 256 soft FD limit; a long-running
+        // daemon that parks/restores conversations (plus the host process's
+        // own files) exhausts it and manifest publishes fail with EMFILE,
+        // silently dropping disk parks. Raise the soft limit toward the
+        // hard limit once, here, where the store first needs many files.
+        struct rlimit rl {};
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            const rlim_t want = rl.rlim_max == RLIM_INFINITY
+                                    ? (rlim_t) 65536
+                                    : std::min<rlim_t>(rl.rlim_max, (rlim_t) 65536);
+            if (rl.rlim_cur < want) {
+                struct rlimit raised = rl;
+                raised.rlim_cur = want;
+                (void) ::setrlimit(RLIMIT_NOFILE, &raised);
+            }
+        }
+    }
+#endif
+    if (opts.dir.empty() || !make_dirs_native(opts.dir)) {
+        error = "conversation disk store: cannot create directory " + opts.dir;
+        return false;
+    }
+
+    // Acquire exclusive non-blocking single-writer lock BEFORE touching, indexing, GCing, or evicting
+    // anything in `opts.dir`. Released automatically on error return or in `close()`.
+    auto lock = std::make_unique<DirLock>();
+    bool already_locked = false;
+    std::string lock_err;
+    if (!lock->acquire(opts.dir, &already_locked, &lock_err)) {
+        if (already_locked) {
+            error = "conversation disk store: directory already locked by another writer (" + opts.dir + ")";
+        } else {
+            error = "conversation disk store: cannot lock " + opts.dir +
+                    (lock_err.empty() ? "" : (" (" + lock_err + ")"));
+        }
+        return false;
+    }
+
+    opts_ = opts;
+    if (opts_.budget_bytes == 0) opts_.budget_bytes = 16ull << 30;  // 16 GiB default when dir is set
+
+    entries_.clear();
+    parts_.clear();
+    reading_.clear();
+    unlinked_.clear();
+    queue_.clear();
+    queue_bytes_ = 0;
+    writing_bytes_ = 0;
+    busy_ = false;
+    direct_waiting_ = 0;
+    stats_ = DiskStoreStats{};
+
+    if (!index_directory_locked(error)) {
+        entries_.clear();
+        parts_.clear();
+        return false;
+    }
 
     stop_ = false;
+    cancel_write_.store(false, std::memory_order_release);
+    identity_.store(opts_.identity, std::memory_order_release);
+    dir_lock_ = std::move(lock);
     open_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1423,6 +1576,96 @@ bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& erro
     }
     thread_ = std::thread([this] { writer_loop(); });
     return true;
+}
+
+void DiskConversationStore::discard_pending() {
+    if (!open_.load(std::memory_order_acquire)) return;
+    cancel_write_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++direct_waiting_;
+        for (size_t i = 0; i < entries_.size();) {
+            if (entries_[i]->job) {
+                drop_locked(i, /*keep_file=*/true);
+            } else {
+                ++i;
+            }
+        }
+        while (!queue_.empty()) {
+            auto& j = queue_.front();
+            queue_bytes_ -= j->ram_bytes;
+            release_locked(j->pre_held);
+            j->pre_held.clear();
+            queue_.pop_front();
+        }
+    }
+    {
+        std::unique_lock<std::timed_mutex> wl(write_mu_);
+        std::lock_guard<std::mutex> lk(mu_);
+        --direct_waiting_;
+        cancel_write_.store(false, std::memory_order_release);
+        if (queue_.empty()) gc_locked(0);
+        unlink_unread_locked();
+    }
+    cv_.notify_all();
+    idle_.notify_all();
+}
+
+bool DiskConversationStore::switch_identity(uint64_t new_identity, std::string& error) {
+    error.clear();
+    if (!open_.load(std::memory_order_acquire)) {
+        error = "conversation disk store: not open";
+        return false;
+    }
+    cancel_write_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++direct_waiting_;
+        for (size_t i = 0; i < entries_.size();) {
+            if (entries_[i]->job) {
+                drop_locked(i, /*keep_file=*/true);
+            } else {
+                ++i;
+            }
+        }
+        while (!queue_.empty()) {
+            auto& j = queue_.front();
+            queue_bytes_ -= j->ram_bytes;
+            release_locked(j->pre_held);
+            j->pre_held.clear();
+            queue_.pop_front();
+        }
+    }
+    bool ok = true;
+    {
+        std::unique_lock<std::timed_mutex> wl(write_mu_);
+        std::unique_lock<std::shared_mutex> pub_lk(publish_mu_);
+        std::lock_guard<std::mutex> lk(mu_);
+        --direct_waiting_;
+        cancel_write_.store(false, std::memory_order_release);
+        if (new_identity == opts_.identity) {
+            if (queue_.empty()) gc_locked(0);
+            unlink_unread_locked();
+        } else {
+            opts_.identity = new_identity;
+            identity_.store(new_identity, std::memory_order_release);
+            ++revision_;
+            entries_.clear();
+            parts_.clear();
+            unlinked_.clear();
+            ok = index_directory_locked(error);
+            if (ok) {
+                gc_locked(opts_.orphan_age_s);
+                evict_locked();
+            } else {
+                entries_.clear();
+                parts_.clear();
+            }
+        }
+    }
+    cv_.notify_all();
+    idle_.notify_all();
+    return ok;
 }
 
 // ------------------------------------------------------------------------------------------------ matching
@@ -2325,9 +2568,13 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
 
         bool placed = false;
         try {
-            placed = write_container(tmp, h, srcs, &hashes, stage, file_bytes, error, progress, delay_ms) &&
+            placed = write_container(tmp, h, srcs, &hashes, stage, file_bytes, error, progress, delay_ms,
+                                     &cancel_write_) &&
+                     !cancel_write_.load(std::memory_order_acquire) &&
                      rename_replace_native(tmp, path);
-            if (!placed && error.empty()) error = "cannot rename " + tmp;
+            if (!placed && error.empty()) {
+                error = cancel_write_.load(std::memory_order_acquire) ? "write cancelled" : ("cannot rename " + tmp);
+            }
         } catch (const std::bad_alloc&) {
             rollback_part();
             throw;
@@ -2354,6 +2601,10 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     job.block_keys.clear();
     job.block_keys.reserve(snap.blocks.size());
     for (const auto& blk : snap.blocks) {
+        if (cancel_write_.load(std::memory_order_acquire)) {
+            error = "write cancelled";
+            return false;
+        }
         if (blk.existing_key != 0) {
             const std::string bname = part_name(opts_.identity, 'b', blk.existing_key);
             std::lock_guard<std::mutex> lk(mu_);
@@ -2387,6 +2638,10 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     job.check_keys.clear();
     job.check_keys.reserve(kept_cps.size());
     for (size_t idx : kept_cps) {
+        if (cancel_write_.load(std::memory_order_acquire)) {
+            error = "write cancelled";
+            return false;
+        }
         const auto& cp = snap.checkpoints[idx];
         Srcs srcs;
         add_sec(srcs, kSecState, 0, cp.state.size, cp.state, 0);
@@ -2443,7 +2698,9 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     uint64_t conv_bytes = 0;
     const std::string path = opts_.dir + "/" + job.name;
     const std::string tmp = make_temp_path(path);
-    if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error, progress, delay_ms)) return false;
+    if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error, progress, delay_ms, &cancel_write_)) {
+        return false;
+    }
 
     if (staged) {
         *staged = tmp;

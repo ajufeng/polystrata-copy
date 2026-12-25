@@ -8956,9 +8956,11 @@ int serve(Session& ss) {
                 continue;
             }
             // A cvec switch makes every held KV/GDN state stale, not just the current conversation: parked,
-            // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all and
-            // reset every GPU sequence before changing the device flag, so no steered residual is ever restored.
+            // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all,
+            // re-bind the .bcs disk-tier identity, and reset every GPU sequence before changing the device
+            // flag, so no steered residual is ever restored.
             ss.kept.drop_all();
+            ss.kept.set_cvec_enabled(want_cvec);
             for (auto& bslot : slots) bslot = Slot{};
             for (int b = 0; b < engine.sequences(); ++b) {
                 engine.bind(b);
@@ -11190,9 +11192,14 @@ void on_terminate() {
     std::abort();
 }
 
+// Fingerprint of the uploaded control vector (mode, layer range, dimensions, per-layer directions & scales).
+// Zero when no control vector is loaded; non-zero when a control vector is active in the kernels.
+static uint64_t g_loaded_cvec_fingerprint = 0;
+
 // Load llama.cpp-compatible control vectors (--control-vector*) and upload them to the kernel tables.
 // Called after the model is opened, before any CUDA graph is captured.
 static bool poly_load_control_vectors(const Options& o, std::string& err) {
+    g_loaded_cvec_fingerprint = 0;
     if (o.cvec_files.empty()) return true;
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     err = "--control-vector is supported on CUDA and HIP builds only";
@@ -11272,6 +11279,20 @@ static bool poly_load_control_vectors(const Options& o, std::string& err) {
     if (!steered) { err = "no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
     if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, hc, err)) return false;
     if (!strata::kernels::cvec_replicate(err)) return false;
+    {
+        strata::core::SessionIdentityBuilder b(0x504f4c5943564543ull);  // "POLYCVEC"
+        b.i64("mode", o.cvec_mode);
+        b.i64("first", first);
+        b.i64("last", last);
+        b.i64("L", L);
+        b.i64("N", N);
+        b.i64("hc", hc);
+        b.bytes("dir", dir.data(), dir.size() * sizeof(float));
+        b.bytes("s", s.data(), s.size() * sizeof(float));
+        uint64_t fp = b.digest();
+        if (fp == 0) fp = 1;
+        g_loaded_cvec_fingerprint = fp;
+    }
     std::fprintf(stderr, "strata-poly: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
                  o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer",
                  first, last, steered);
@@ -12173,6 +12194,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: control vector: %s\n", cvec_err.c_str());
             return 2;
         }
+        cache.o.cvec_fingerprint = g_loaded_cvec_fingerprint;
+        cache.o.cvec_enabled = (g_loaded_cvec_fingerprint != 0);
 
         o.host_min_free_bytes =
             strata::core::HostRamPressurePolicy(Session::min_free_mib_to_bytes(cache.min_free_mib)).soft_floor_bytes();

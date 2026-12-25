@@ -1449,6 +1449,179 @@ void disk_shutdown_active_flush_guards() {
     }
 }
 
+// B19-03 & B19-04: .bcs directory single-writer lock + control vector fingerprint & runtime flip isolation.
+void disk_cvec_identity_and_flip_isolation() {
+    std::error_code ec;
+    constexpr uint64_t kCvecFpA = 0x1111222233334444ull;
+    constexpr uint64_t kCvecFpB = 0x9999888877776666ull;
+
+    // Part A: Cross-restart isolation by cvec enabled bit and cvec fingerprint + single-writer dir lock.
+    {
+        const std::string dir = disk_test_dir("cvec_restart");
+        const std::vector<int32_t> conv_a = text(9501, 3000);
+        const std::vector<int32_t> conv_b = text(9502, 3000);
+        const std::vector<int32_t> follow_a = conv_a + text(9503, 16);
+
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 256;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            o.cvec_fingerprint = kCvecFpA;
+            o.cvec_enabled = true;
+
+            Chat c1(o);
+            check(c1.kept.disk_enabled(), "cvec_restart: first store enabled");
+
+            // B19-03: a second Conversations instance pointing at the same disk_dir fails closed cleanly.
+            Chat contender(o);
+            check(!contender.kept.disk_enabled(),
+                  "cvec_restart: second simultaneous Conversations fails closed on locked disk_dir");
+
+            std::vector<int32_t> a = conv_a;
+            std::vector<int32_t> b = conv_b;
+            check(c1.ask(a, 3) == 0, "cvec_restart: run conv_a under cvec=1 fpA");
+            check(c1.ask(b, 3) == 0, "cvec_restart: switch to conv_b so conv_a parks to disk");
+            c1.kept.flush_disk();
+            check(c1.kept.disk_stats().files >= 1, "cvec_restart: conv_a persisted on disk");
+        }
+
+        // Reopen with same fingerprint but cvec=0: MUST NOT restore steered entry!
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 256;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            o.cvec_fingerprint = kCvecFpA;
+            o.cvec_enabled = false;
+            Chat c2(o);
+            check(c2.kept.disk_enabled(), "cvec_restart: reopen with cvec=0 succeeds");
+            check(c2.kept.resume(follow_a) == 0, "cvec_restart: cvec=0 does NOT restore cvec=1 disk entry");
+        }
+
+        // Reopen with no control vector loaded (fp=0, enabled=false): MUST NOT restore steered entry!
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 256;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Chat c3(o);
+            check(c3.kept.resume(follow_a) == 0, "cvec_restart: no-cvec does NOT restore cvec=1 disk entry");
+        }
+
+        // Reopen with a different cvec fingerprint (different file/scale/mode/layer range): MUST NOT restore!
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 256;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            o.cvec_fingerprint = kCvecFpB;
+            o.cvec_enabled = true;
+            Chat c4(o);
+            check(c4.kept.resume(follow_a) == 0,
+                  "cvec_restart: different cvec fingerprint does NOT restore fpA entry");
+        }
+
+        // Reopen with matching cvec=1 + fpA: MUST restore bit-exact from disk!
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 256;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            o.cvec_fingerprint = kCvecFpA;
+            o.cvec_enabled = true;
+            Chat c5(o);
+            std::vector<int32_t> f = follow_a;
+            check(c5.ask(f, 3) == (int64_t) conv_a.size() - 1,
+                  "cvec_restart: matching cvec=1 fpA restores bit-exact from disk");
+        }
+
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // Part B: Runtime cvec=1 -> cvec=0 -> cvec=1 flip with both durable and queued async .bcs snapshots.
+    {
+        const std::string dir = disk_test_dir("cvec_runtime_flip");
+        CacheOptions o = options(0, 0);
+        o.disk_dir = dir;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 256;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+        o.cvec_fingerprint = kCvecFpA;
+        o.cvec_enabled = true;
+
+        Chat c(o);
+        check(c.kept.disk_enabled(), "cvec_flip: disk tier enabled");
+
+        // 1. Run conv_a under cvec=1, park to disk, and flush so it is durable on disk.
+        const std::vector<int32_t> conv_a = text(9601, 3000);
+        const std::vector<int32_t> conv_b = text(9602, 3000);
+        std::vector<int32_t> a = conv_a;
+        std::vector<int32_t> b = conv_b;
+        check(c.ask(a, 3) == 0, "cvec_flip: run conv_a under cvec=1");
+        check(c.ask(b, 3) == 0, "cvec_flip: park conv_a to disk");
+        c.kept.flush_disk();
+
+        // 2. Delay async writes, run conv_c under cvec=1, and switch to conv_d so conv_c is queued/in-flight!
+        const std::vector<int32_t> conv_c = text(9603, 5000);
+        const std::vector<int32_t> conv_d = text(9604, 1500);
+        c.kept.disk_store_for_test()->set_test_write_chunk_delay_ms(10);
+        std::vector<int32_t> cc = conv_c;
+        std::vector<int32_t> dd = conv_d;
+        check(c.ask(cc, 3) == 0, "cvec_flip: run conv_c under cvec=1");
+        check(c.ask(dd, 3) == 0, "cvec_flip: enqueue conv_c async snapshot under cvec=1");
+
+        // 3. Simulate runtime cvec=1 -> cvec=0 flip (same sequence as main.cpp).
+        c.kept.drop_all();
+        c.kept.set_cvec_enabled(false);
+        c.e.reset();
+        c.kept.disk_store_for_test()->set_test_write_chunk_delay_ms(0);
+
+        check(c.kept.disk_store_for_test()->queued_bytes() == 0,
+              "cvec_flip: pending async snapshot dropped on cvec=1 -> cvec=0 flip");
+
+        // Neither durable conv_a nor queued conv_c may restore under cvec=0!
+        std::vector<int32_t> fa = conv_a + text(9611, 16);
+        std::vector<int32_t> fc = conv_c + text(9612, 16);
+        check(c.kept.resume(fa) == 0, "cvec_flip: durable cvec=1 conv_a does NOT restore under cvec=0");
+        check(c.kept.resume(fc) == 0, "cvec_flip: queued cvec=1 conv_c does NOT restore under cvec=0");
+
+        // 4. Run conv_e under cvec=0, park to disk, and flush.
+        const std::vector<int32_t> conv_e = text(9605, 3000);
+        const std::vector<int32_t> conv_f = text(9606, 1500);
+        std::vector<int32_t> ee = conv_e;
+        std::vector<int32_t> ff = conv_f;
+        check(c.ask(ee, 3) == 0, "cvec_flip: run conv_e under cvec=0");
+        check(c.ask(ff, 3) == 0, "cvec_flip: park conv_e under cvec=0");
+        c.kept.flush_disk();
+
+        // 5. Flip back cvec=0 -> cvec=1: conv_e (cvec=0) and dropped conv_c MUST NOT restore; durable conv_a restores!
+        c.kept.drop_all();
+        c.kept.set_cvec_enabled(true);
+        c.e.reset();
+
+        std::vector<int32_t> fe = conv_e + text(9613, 16);
+        check(c.kept.resume(fe) == 0, "cvec_flip: cvec=0 conv_e does NOT restore under cvec=1");
+        check(c.kept.resume(fc) == 0, "cvec_flip: dropped cvec=1 conv_c was never published");
+        std::vector<int32_t> fa2 = conv_a + text(9614, 16);
+        check(c.ask(fa2, 3) == (int64_t) conv_a.size() - 1,
+              "cvec_flip: durable cvec=1 conv_a restores bit-exact after flipping back to cvec=1");
+
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+}
+
 }  // namespace
 #endif
 
@@ -4793,8 +4966,10 @@ static void flush_to_disk_store_and_bound_batch_slot_cases() {
         check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
               "disk_store flush_to_disk persists both VRAM cur_ and RAM parked slot");
         check(kept.parked() == 1, "disk_store flush_to_disk is read-only and preserves live RAM parked count");
-
-        // Flush an idle completed --batch sequence bound on a separate engine sequence.
+    }
+    {
+        // Flush an idle completed --batch sequence bound on a separate engine sequence (after the prior
+        // single-writer store closes its directory lock).
         Fake batch_e;
         batch_e.eval(conv_batch.data(), (int64_t) conv_batch.size());
         Conversations<Fake> batch_kept(batch_e, make_opts());
@@ -21736,6 +21911,7 @@ int main() {
     disk_shutdown_active_flush_guards();
     flush_to_disk_store_and_bound_batch_slot_cases();
     flush_to_disk_store_review_regressions();
+    disk_cvec_identity_and_flip_isolation();
 #endif
     park_skipped_when_rows_cannot_be_saved();
     auto_prefix_skipped_when_rows_cannot_be_saved();

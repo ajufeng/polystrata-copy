@@ -251,8 +251,16 @@ public:
     void close();
     bool enabled() const { return open_.load(std::memory_order_acquire); }
     uint64_t budget_bytes() const { return opts_.budget_bytes; }
-    uint64_t identity() const { return opts_.identity; }
+    uint64_t identity() const { return identity_.load(std::memory_order_acquire); }
     const std::string& dir() const { return opts_.dir; }
+
+    /// Drop all queued and cancel any in-flight async snapshot writes so entries from a invalidated state
+    /// (such as a control-vector flip) cannot be published or restored.
+    void discard_pending();
+
+    /// Switch the active store identity in place while continuously holding the directory lock. Drops all
+    /// queued/in-flight async writes from the prior identity and re-indexes `dir()` for `new_identity`.
+    bool switch_identity(uint64_t new_identity, std::string& error);
 
     /// Longest stored prefix of `prompt[0..n)` up to `n - 1` (live end or stored checkpoint).
     DiskMatch best(const int32_t* prompt, size_t n) const;
@@ -309,6 +317,7 @@ public:
     void set_test_write_chunk_delay_ms(int ms);
 
 private:
+    struct DirLock;
     struct Entry;
     struct Job;
     struct PartFile {
@@ -318,6 +327,7 @@ private:
         bool is_block = false;
     };
 
+    bool index_directory_locked(std::string& error);
     void writer_loop();
     bool write_job(Job& job, const DiskConversationSnapshot& snap, uint64_t& wrote, uint64_t& whole,
                    std::string& error, std::string* staged, const std::function<void()>& progress);
@@ -341,7 +351,10 @@ private:
     void log_warn(const char* fmt, ...) const;
 
     DiskStoreOptions opts_;
+    std::unique_ptr<DirLock> dir_lock_;
     std::atomic<bool> open_{false};
+    std::atomic<uint64_t> identity_{0};
+    std::atomic<bool> cancel_write_{false};
     mutable std::atomic<bool> full_said_{false};
     mutable std::atomic<bool> over_said_{false};
     mutable std::atomic<bool> queue_said_{false};
