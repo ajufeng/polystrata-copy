@@ -29,8 +29,8 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parent.parent
 
 ENTRY_DOCS = ("AGENTS.md", "CLAUDE.md")
-MAX_ENTRY_LINES = 100
-MAX_ENTRY_BYTES = 8192
+MAX_ENTRY_LINES = 70
+MAX_ENTRY_BYTES = 5500
 
 PROTECTED_UPSTREAM_PREFIXES = (
     "engine/src/",
