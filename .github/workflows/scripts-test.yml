@@ -6,6 +6,9 @@ on:
       - '.github/scripts/**'
       - '.github/workflows/intake.yml'
       - '.github/workflows/reopen.yml'
+      - '.github/workflows/scripts-test.yml'
+      - '.github/workflows/check.yml'
+      - '.github/workflows/backends.yml'
 
 permissions:
   contents: read
@@ -15,7 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: node --test .github/scripts/item-check.test.js
+      - name: CI path classifier tests
+        run: python3 .github/scripts/test_ci_changes.py -v

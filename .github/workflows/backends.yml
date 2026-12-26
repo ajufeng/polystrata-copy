@@ -9,14 +9,15 @@ name: Backend compile checks
 #   Metal                macOS runner                  target strata                      (engine/metal/)
 # ggml comes from the vendored engine/third_party/strata-ggml (frozen at llama.cpp's pin), the same tree the release builds use: nothing is downloaded.
 # Architectures are fewer than the release package's (compile time); the flags that decide which sources and defines are built are the release's.
-# On a pull request the jobs run only when it is not a draft and carries the label run-backends: the organisation's free plan shares
-# 20 runners (5 of them macOS) between all its repositories, and a batch of engine PRs held them for hours.  A push to main runs them all.
+# On a pull request the jobs run only when it is not a draft and carries the label run-backends, scoped to affected backends via the fail-closed
+# `changes` job so backend-specific PRs do not block shared macOS/Linux runners.  A push to main or workflow_dispatch always runs all 6 backends.
 
 on:
   push:
     branches: [main]
     paths:
       - .github/workflows/backends.yml
+      - .github/scripts/ci_changes.py
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
       - engine/cmake/**
@@ -34,6 +35,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - .github/workflows/backends.yml
+      - .github/scripts/ci_changes.py
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
       - engine/cmake/**
@@ -60,17 +62,52 @@ concurrency:
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 2G
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_NOHASHDIR: '1'
+  CCACHE_COMPRESS: '1'
+  CCACHE_COMPRESSLEVEL: '1'
+  CCACHE_SLOPPINESS: pch_defines,time_macros,locale
 
 jobs:
-  cuda:
-    name: CUDA ${{ matrix.cuda }}
+  changes:
+    name: Classify backend changes
     if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      backend_cuda: ${{ steps.classify.outputs.backend_cuda }}
+      backend_hip: ${{ steps.classify.outputs.backend_hip }}
+      backend_sycl: ${{ steps.classify.outputs.backend_sycl }}
+      backend_metal_strata: ${{ steps.classify.outputs.backend_metal_strata }}
+      backend_metal_poly: ${{ steps.classify.outputs.backend_metal_poly }}
+      summary: ${{ steps.classify.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          fetch-depth: 2
+          filter: blob:none
+      - name: Classify changed paths (fail-closed)
+        id: classify
+        run: |
+          python3 .github/scripts/ci_changes.py \
+            --event "${{ github.event_name }}" \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+  cuda:
+    needs: [changes]
+    name: CUDA ${{ matrix.cuda }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'pull_request' || needs.changes.outputs.backend_cuda != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container: nvidia/cuda:${{ matrix.image }}
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         include:
           # the cuda12 package is the one for Pascal and Volta: sm_60 needs STRATA_EXPERIMENTAL_SM60 (tools/packaging/build_cuda_linux.sh)
@@ -92,6 +129,7 @@ jobs:
           restore-keys: ccache-cuda${{ matrix.cuda }}-
       - name: Configure (preset cuda-compile)
         run: |
+          ccache -z
           nvcc --version | tail -2
           cmake -S engine --preset cuda-compile -B build \
             "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" -DSTRATA_EXPERIMENTAL_SM60=${{ matrix.sm60 }} \
@@ -99,11 +137,13 @@ jobs:
       - name: Build strata
         run: cmake --build build --target strata -j "$(nproc)"
       - name: Cache statistics
+        if: ${{ always() }}
         run: ccache -s | head -8
 
   hip:
+    needs: [changes]
     name: HIP ROCm 7.2
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'pull_request' || needs.changes.outputs.backend_hip != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container: rocm/dev-ubuntu-24.04:7.2.4-complete
@@ -123,6 +163,7 @@ jobs:
           restore-keys: ccache-hip72-
       - name: Configure (preset hip-compile)
         run: |
+          ccache -z
           /opt/rocm/llvm/bin/clang++ --version | head -1
           cmake -S engine --preset hip-compile -B build \
             -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
@@ -130,26 +171,38 @@ jobs:
       - name: Build strata
         run: cmake --build build --target strata -j "$(nproc)"
       - name: Cache statistics
+        if: ${{ always() }}
         run: ccache -s | head -8
 
   sycl:
+    needs: [changes]
     # The engine needs oneAPI 2026.1 or newer (engine/sycl/include/dpct/util.hpp uses the entangle and chunked_partition extensions, which the
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
     # 2025.3.2 compiler does not have: it stops at "no member named 'entangle'"; the intel/oneapi-basekit images end at 2025.3), so the
     # compiler comes from Intel's apt repository at a pinned version.
     name: SYCL oneAPI 2026.1
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'pull_request' || needs.changes.outputs.backend_sycl != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container: ubuntu:24.04
     steps:
+      - name: Cache oneAPI apt archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/oneapi-apt
+          key: oneapi-debs-2026.1.1-325-2026.1.0-236
       - name: Tools and oneAPI 2026.1
         run: |
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          mkdir -p "${{ runner.temp }}/oneapi-apt/partial"
+          chmod -R 1777 "${{ runner.temp }}/oneapi-apt"
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache wget gpg
           wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Dir::Cache::Archives="${{ runner.temp }}/oneapi-apt" \
+            -o APT::Keep-Downloaded-Packages="true" \
             intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
       - uses: actions/checkout@v4
         with:
@@ -157,11 +210,12 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-sycl-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/sycl/**') }}
+          key: ccache-sycl-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/sycl/**') }}
           restore-keys: ccache-sycl-
       - name: Configure and build (the commands of tools/packaging/build_sycl_linux.sh)
         shell: bash
         run: |
+          ccache -z
           . /opt/intel/oneapi/setvars.sh --force >/dev/null
           icpx --version | head -1
           cmake -S engine/sycl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
@@ -176,11 +230,13 @@ jobs:
             -DSTRATA_SYCL_POLY=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-poly -j "$(nproc)"
       - name: Cache statistics
+        if: ${{ always() }}
         run: ccache -s | head -8
 
   metal:
+    needs: [changes]
     name: Metal strata
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'pull_request' || needs.changes.outputs.backend_metal_strata != 'false') }}
     # the macOS 26 SDK: engine/metal/src/mtl_rt.mm names MTLGPUFamilyMetal4 behind @available (a run-time check); the names must be in the SDK
     runs-on: macos-26
     timeout-minutes: 60
@@ -188,13 +244,23 @@ jobs:
       # engine/metal/setup_mac.py's metal-cpp pin
       METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
       METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Tools
         run: brew install ninja ccache
+      - name: Cache metal-cpp
+        id: mcpp-cache
+        uses: actions/cache@v4
+        with:
+          path: _mcpp
+          key: metal-cpp-${{ env.METAL_CPP_SHA256 }}
       - name: metal-cpp
+        if: steps.mcpp-cache.outputs.cache-hit != 'true'
         run: |
           curl -fsSL "$METAL_CPP_URL" -o metal-cpp.zip
           echo "$METAL_CPP_SHA256  metal-cpp.zip" | shasum -a 256 -c -
@@ -202,19 +268,24 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/metal/**') }}
+          key: ccache-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/metal/**') }}
           restore-keys: ccache-metal-
       - name: Configure
         run: |
+          ccache -z
           cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build and link strata
         run: cmake --build build-metal --target strata
+      - name: Cache statistics
+        if: ${{ always() }}
+        run: ccache -s | head -8
 
   metal-poly-macos15:
+    needs: [changes]
     name: Metal strata-poly + strata-vision (macOS 15 SDK)
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'pull_request' || needs.changes.outputs.backend_metal_poly != 'false') }}
     # Builds strata-poly (plus poly_hw_topo_test) and strata-vision (plus strata-vision-own-metal-test) against the macOS 15 SDK,
     # intentionally skipping upstream strata / mtl_rt whose upstream mtl_rt.mm requires the macOS 26 SDK.
     runs-on: macos-15
@@ -223,13 +294,23 @@ jobs:
       # engine/metal/setup_mac.py's metal-cpp pin
       METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
       METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Tools
         run: brew install ninja ccache
+      - name: Cache metal-cpp
+        id: mcpp-cache
+        uses: actions/cache@v4
+        with:
+          path: _mcpp
+          key: metal-cpp-${{ env.METAL_CPP_SHA256 }}
       - name: metal-cpp
+        if: steps.mcpp-cache.outputs.cache-hit != 'true'
         run: |
           curl -fsSL "$METAL_CPP_URL" -o metal-cpp.zip
           echo "$METAL_CPP_SHA256  metal-cpp.zip" | shasum -a 256 -c -
@@ -237,10 +318,11 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-metal-poly-macos15-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**') }}
+          key: ccache-metal-poly-macos15-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**') }}
           restore-keys: ccache-metal-poly-macos15-
       - name: Configure strata-poly (macOS 15 SDK)
         run: |
+          ccache -z
           sw_vers
           xcrun --show-sdk-version
           cmake -S engine/metal -B build-metal-poly -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -255,4 +337,5 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-vision --target strata-vision strata-vision-own-metal-test
       - name: Cache statistics
+        if: ${{ always() }}
         run: ccache -s | head -8
