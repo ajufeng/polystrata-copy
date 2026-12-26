@@ -270,10 +270,15 @@ fi
 # ---- start; `docker stop` during the download or the load ends it cleanly, after serving it drains and stops the model
 stopping=""
 launch_pid=""
+sleep_pid=""
 on_term() {
   stopping=1
   phase stopping
   say "Stop requested: shutting down."
+  if [ -n "$sleep_pid" ]; then
+    kill "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  fi
   if [ -n "$launch_pid" ] && kill -0 "$launch_pid" 2>/dev/null; then
     kill -INT "$launch_pid" 2>/dev/null     # the launch is still downloading or loading: it stops what it started
     i=0; while kill -0 "$launch_pid" 2>/dev/null && [ "$i" -lt 30 ]; do sleep 1; i=$((i+1)); done
@@ -322,7 +327,9 @@ say "Serving on port $PORT. Watch it: docker exec -it <container> strata monitor
 bad=0
 while [ -z "$stopping" ]; do
   sleep 10 &
-  wait $!
+  sleep_pid=$!
+  wait "$sleep_pid"
+  sleep_pid=""
   [ -n "$stopping" ] && break
   if "$STRATA" launch --status --output json 2>/dev/null | grep -q '"state": *"ready"'; then bad=0; else bad=$((bad+1)); fi
   if [ "$bad" -ge 3 ]; then

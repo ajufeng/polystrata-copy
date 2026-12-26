@@ -428,8 +428,6 @@ class TestNativeThinkBudgetUnit(unittest.TestCase):
         svc.answer_room = True
         httpd = serve(svc, port=0)
         port = httpd.server_address[1]
-        th = threading.Thread(target=httpd.serve_forever, daemon=True)
-        th.start()
         try:
             with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET": "1"}, clear=False):
                 req = urllib.request.Request(

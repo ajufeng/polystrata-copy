@@ -223,8 +223,9 @@ class Loop(unittest.TestCase):
 class RealSignals(unittest.TestCase):
     def test_a_real_process_is_stopped_and_continued(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-        self.addCleanup(child.kill)
+        # addCleanup runs LIFO: register wait() before kill() so kill() terminates child before wait() reaps it.
         self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
 
         def state():
             return Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[0]

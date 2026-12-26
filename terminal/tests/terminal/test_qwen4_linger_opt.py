@@ -13,7 +13,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.request
 from pathlib import Path
@@ -729,8 +728,6 @@ class TestReasoningBudgetSafetyGuard(unittest.TestCase):
         self.svc.reasoning_budget_tokens = 32
         self.httpd = serve(self.svc, port=0)
         self.port = self.httpd.server_address[1]
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self.thread.start()
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -1106,18 +1103,32 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             extras = ((), ("--batch", "1"), ("--lossless",), ("--force-fast",), ("--basinkv",), ("--no-basinkv",),
                       ("--trace",), ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4"),
                       ("--draft-vocab",))
-            for ram_gb in (16, 24, 32, 48, 96):
-                for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless"):
-                    for extra in extras:
-                        env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb),
-                               "POLYSTRATA_TEST_CHIP": "Apple M4",
-                               "POLYSTRATA_BIN": str(Path(td) / "no-engine")}
-                        out = subprocess.run(
-                            ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir",
-                             str(Path(td) / "cache"), "--dry-run", "--mode", mode, *extra],
-                            capture_output=True, text=True, check=True, env=env).stdout
-                        cfg = json.loads(out[out.index("\n", out.index("Config JSON (")) + 1:])
-                        seen.update(a for a in cfg["args"] if a.startswith("--"))
+            cases = [
+                (ram_gb, mode, extra)
+                for ram_gb in (16, 24, 32, 48, 96)
+                for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless")
+                for extra in extras
+            ]
+            cache_dir = str(Path(td) / "cache")
+            no_engine = str(Path(td) / "no-engine")
+
+            def _run_case(case):
+                ram_gb, mode, extra = case
+                env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb),
+                       "POLYSTRATA_TEST_CHIP": "Apple M4",
+                       "POLYSTRATA_BIN": no_engine}
+                out = subprocess.run(
+                    ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir",
+                     cache_dir, "--dry-run", "--mode", mode, *extra],
+                    capture_output=True, text=True, check=True, env=env).stdout
+                cfg = json.loads(out[out.index("\n", out.index("Config JSON (")) + 1:])
+                return {a for a in cfg["args"] if a.startswith("--")}
+
+            from concurrent.futures import ThreadPoolExecutor
+            workers = min(4, os.cpu_count() or 1)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for flags in pool.map(_run_case, cases):
+                    seen.update(flags)
         self.assertIn("--ple-mmap", seen)
         self.assertEqual(sorted(seen - parsed - {"--basinkv-pool-mib"}), [])
 
@@ -2033,8 +2044,6 @@ class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
         svc.effort_end = True
         httpd = serve(svc, port=0)
         port = httpd.server_address[1]
-        t = threading.Thread(target=httpd.serve_forever, daemon=True)
-        t.start()
         return svc, httpd, port
 
     def _post_raw(self, port: int, path: str, body: dict) -> tuple[int, str]:

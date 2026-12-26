@@ -92,8 +92,11 @@ class Entrypoint(unittest.TestCase):
             self.assertIn(want, line)
         self.assertNotIn("a-long-enough-key", line)                      # the key is passed by environment, never on a command line
         self.assertIn("key-env=a-long-enough-key-123456", log)
+        t0 = time.monotonic()
         code, out, err = self.stop(p)
+        elapsed = time.monotonic() - t0
         self.assertEqual(code, 0, err)
+        self.assertLess(elapsed, 5.0, f"SIGTERM stop took {elapsed:.2f}s (orphaned sleep child still holding pipes?)")
         self.assertIn("launch --stop --preset office", self.log.read_text())
         self.assertIn("stopped", self.log.read_text())
 
