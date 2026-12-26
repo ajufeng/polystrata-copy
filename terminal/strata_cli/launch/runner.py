@@ -1471,8 +1471,11 @@ class Runner:
         longer to read (about 8 more seconds per GB above 40 GB, at most 30 minutes). Automatic: nobody sets a variable for it."""
         gb = 0.0
         try:
-            row = next((r for r in self.catalog.rows() if r.family == self.s.family and r.model == self.s.model), None)
-            gb = float(getattr(row, "download_gb", 0) or 0)
+            if hasattr(self.catalog, "download_gb_for"):
+                gb = float(self.catalog.download_gb_for(self.s.family, self.s.model) or 0)
+            else:
+                row = next((r for r in self.catalog.rows() if r.family == self.s.family and r.model == self.s.model), None)
+                gb = float(getattr(row, "download_gb", 0) or 0)
         except Exception:                                    # noqa: BLE001
             gb = 0.0
         return int(min(runtime_max_wait(), max(600, 600 + (gb - 40.0) * 8.0)))
@@ -1514,8 +1517,13 @@ class Runner:
         s, cat = self.s, self.catalog
         data = Path(s.data_dir) if s.data_dir else (self.existing_data_dir() or cat.data_dir())
         models_dir = data / "models"
+        total_gb = (
+            float(cat.download_gb_for(s.family, s.model) or 0)
+            if hasattr(cat, "download_gb_for")
+            else float(next((r.download_gb for r in cat.rows() if r.family == s.family and r.model == s.model), 0) or 0)
+        )
         job = {"folder": str(cat.model_folder(data, s.family, s.model)),
-               "total_gb": float(next((r.download_gb for r in cat.rows() if r.family == s.family and r.model == s.model), 0) or 0)}
+               "total_gb": total_gb}
         try:
             setup_module = cat.strata.setup_module()
             if setup_module is not None and not s.model_path:

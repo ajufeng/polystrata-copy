@@ -54,6 +54,24 @@ DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 CONTROL = os.environ.get("STRATA_CONTROL_INSTALL") == "1"
 DEFAULT_PORT = 8080
 STATE_DIR = ".strata-mcp"                             # in the PolyStrata folder (git-ignored)
+_SETUP_MODULE_LOCK = threading.Lock()
+_SETUP_MODULE_CACHE: dict[tuple[str, int, int], object] = {}
+
+
+def _setup_module_cache_key(setup_path: Path) -> tuple[str, int, int] | None:
+    """Cache key for setup.py when no offline feed-models.json overlay is active (fail-closed)."""
+    try:
+        st = setup_path.stat()
+    except OSError:
+        return None
+    if os.environ.get("STRATA_FEED_MODELS", "").strip() != "0":
+        try:
+            from strata_control import feed_models
+            if feed_models.cache_file().is_file():
+                return None
+        except Exception:                               # noqa: BLE001
+            return None
+    return (os.path.normcase(str(setup_path.resolve())), st.st_mtime_ns, st.st_size)
 
 # What setup.py offers, used only when setup.py cannot be imported (the numbers are setup's MODELS / FAMILIES /
 # CONTEXTS; tools/test_strata_mcp.py checks they still match).
@@ -774,10 +792,18 @@ class Strata:
         by one without console windows; nothing of its install path runs."""
         if not self._setup_tried:
             self._setup_tried = True
+            setup_path = self.src / "setup.py"
+            cache_key = _setup_module_cache_key(setup_path)
+            if cache_key is not None:
+                with _SETUP_MODULE_LOCK:
+                    cached = _SETUP_MODULE_CACHE.get(cache_key)
+                if cached is not None:
+                    self._setup = cached
+                    return self._setup
             try:
                 if str(self.src) not in sys.path:
                     sys.path.insert(0, str(self.src))   # setup.py imports strata_control
-                spec = importlib.util.spec_from_file_location("strata_setup_for_mcp", self.src / "setup.py")
+                spec = importlib.util.spec_from_file_location("strata_setup_for_mcp", setup_path)
                 mod = importlib.util.module_from_spec(spec)
                 real = sys.stdout
                 sys.stdout = sys.stderr                 # nothing it prints may reach the protocol stream
@@ -793,6 +819,9 @@ class Strata:
                             mod.feed_models_setup(fetch=False)
                         except Exception as e:          # noqa: BLE001
                             log(f"the feed's model list was not added: {e}")
+                    if cache_key is not None:
+                        with _SETUP_MODULE_LOCK:
+                            _SETUP_MODULE_CACHE[cache_key] = mod
             except (Exception, SystemExit) as e:        # noqa: BLE001 - any failure: the built-in tables
                 log(f"setup.py could not be imported ({e}); using the built-in model table")
         return self._setup
@@ -899,16 +928,19 @@ class Strata:
         return sorted((m for m in models if family in models[m].get("families", ("qwen", "swift"))),
                       key=lambda m: bool(models[m].get("experimental")))
 
-    def sizes(self, family) -> dict:
-        """A family's sizes, each with what the tables say of it: its own ("models"), else the ones that name it."""
-        models, families, _ctx, _src = self.tables()
+    def _sizes_from_tables(self, models: dict, families: dict, family: str, S=None) -> dict:
         own = families[family].get("models")
         if own is None:   # an own-path family (Hy4-Flash's .strata builds): its sizes are setup's table's, not MODELS
-            s = self.setup_module()
+            s = S if S is not None else self.setup_module()
             fam = (getattr(s, "OWN_PATH_FAMILIES", None) or {}).get(family) or (getattr(s, "HY4_FAMILIES", None) or {}).get(family)
             if fam and any(m not in models for m in fam["models"]):
                 return dict(fam["models"])
         return own if own is not None else {m: models[m] for m in self.sizes_of(models, family)}
+
+    def sizes(self, family) -> dict:
+        """A family's sizes, each with what the tables say of it: its own ("models"), else the ones that name it."""
+        models, families, _ctx, _src = self.tables()
+        return self._sizes_from_tables(models, families, family)
 
     # ---- paths
     def settings_path(self) -> Path:
@@ -1627,9 +1659,10 @@ class Strata:
         card_room = fit_label.card_room_gb(usable)
         have = {c.stem[len("strata-"):] for c in self.configs()}
         out = []
+        img_reader = self.images_reader(vram)
         for f, fd in sorted(families.items(), key=lambda kv: bool(kv[1].get("feed"))):      # the signed feed's models after the built-in ones (False sorts first, the order is kept)
             sizes = []
-            for m, d in self.sizes(f).items():
+            for m, d in self._sizes_from_tables(models, families, f, S).items():
                 own = self.own_size(f, m)
                 d = own or d
                 tag = (fd.get("tag", "") + m).lower()
@@ -1651,7 +1684,7 @@ class Strata:
                               "images": d.get("vision", fd.get("vision", True)) is not False,
                               # which picture reader "pictures on" gets on this PC (strata_control/vision_reader.py, the one rule: the CPU reader
                               # under 24 GB of graphics memory, the GPU reader from 24 GB; the person can switch it per model)
-                              "images_reader": self.images_reader(vram),
+                              "images_reader": img_reader,
                               "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"),
                               # RAM + VRAM the weights need together, WITHOUT the n-gram table (that stays on the SSD): Gyro states it
                               # (mem_total), for the rest the experts plus ~1 GB for the dense part (Swift IQ2_XS: 35.5 + 1 = 36.5)

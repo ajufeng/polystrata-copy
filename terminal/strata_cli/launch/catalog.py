@@ -462,12 +462,62 @@ class Catalog:
     def recommendation(self, hw: dict | None = None) -> dict:
         return self.strata.recommend(hw or self.hardware())
 
+    def _installed_config_map(self) -> dict[str, Path]:
+        """Single-pass scan of install folders for strata-*.json configs, preserving installed_config() precedence."""
+        found: dict[str, Path] = {}
+        folders = [self.root, *[p.path for p in self.places if p.path != self.root]]
+        for folder in folders:
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        name = entry.name
+                        if not (name.startswith("strata-") and name.endswith(".json")):
+                            continue
+                        try:
+                            if not entry.is_file():
+                                continue
+                        except OSError:
+                            continue
+                        tag = name[len("strata-"):-len(".json")]
+                        if tag == tag.lower() and tag not in found:
+                            found[tag] = Path(entry.path)
+            except OSError:
+                continue
+        return found
+
+    def download_gb_for(self, family: str | None, model: str | None) -> float:
+        """Download size in GB for one (family, model) without scanning every catalog row or disk folder."""
+        if not (family and model):
+            return 0.0
+        if type(self).rows is not _CATALOG_ROWS or "rows" in self.__dict__:
+            row = next((r for r in self.rows() if r.family == family and r.model == model), None)
+            return float(getattr(row, "download_gb", 0) or 0)
+        try:
+            own = self.strata.own_size(family, model)
+            if own and own.get("download_gb") is not None:
+                return float(own["download_gb"])
+            models, families, _c, _s = self.tables()
+            fam_models = (families.get(family) or {}).get("models")
+            d = (fam_models.get(model) if isinstance(fam_models, dict) else None) or models.get(model)
+            if isinstance(d, dict) and d.get("download_gb") is not None:
+                return float(d["download_gb"])
+        except Exception:                                  # noqa: BLE001
+            pass
+        return 0.0
+
     def rows(self, hw: dict | None = None, own: tuple[str, str] | None = None) -> list[ModelRow]:
         """The model list for this computer. `own`: (family, model) of the files in the person's own folder (apply_disk: no download for it)."""
         hw = hw or self.hardware()
         comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
         vram = comp.main_vram_gb
         rec = self.recommendation(hw)
+        fast_installed = (
+            type(self).installed_with_files is _CATALOG_INSTALLED_WITH_FILES
+            and "installed_with_files" not in self.__dict__
+            and type(self).installed_config is _CATALOG_INSTALLED_CONFIG
+            and "installed_config" not in self.__dict__
+        )
+        cfg_map = self._installed_config_map() if fast_installed else None
         out: list[ModelRow] = []
         # #5869: every family of the shared table, Qwen3.6-35B-A3B (an engine path of its own) included, as the app lists them: its rows
         # are a group of their own (family_title), the Flash-Next rows are as before
@@ -475,12 +525,18 @@ class Catalog:
             for size in fam["sizes"]:
                 f = fit_on(size, hw.get("ram_gb"), vram)
                 cat, words = verdict(size.get("on_this_pc"))
+                tag = str(size["id"])
+                if cfg_map is not None:
+                    cfg_path = cfg_map.get(tag.lower())
+                    installed = self._installed_with_files_path(cfg_path) if cfg_path is not None else False
+                else:
+                    installed = self.installed_with_files(tag)
                 out.append(ModelRow(
-                    family=fam["family"], family_title=fam["title"], model=size["model"], id=size["id"],
+                    family=fam["family"], family_title=fam["title"], model=size["model"], id=tag,
                     about=size["about"], download_gb=float(size["download_gb"]), need_vram_gb=f["vramUseGb"],
                     need_ram_gb=f["ramUseGb"], spill_gb=f["spillGb"], verdict=cat, words=words,
                     experimental=bool(size.get("experimental") or fam.get("experimental")), images=bool(size.get("images")),
-                    installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
+                    installed=installed, mem_total=bool(size.get("mem_total")),
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"])))
         self.apply_disk(out, hw, own)
@@ -506,20 +562,67 @@ class Catalog:
             base = Path(self.data_dir())
         except Exception:                                  # noqa: BLE001
             base = None
+        fast_folder = (
+            base is not None
+            and type(self).model_folder is _CATALOG_MODEL_FOLDER
+            and "model_folder" not in self.__dict__
+            and type(self).model_folder_trace is _CATALOG_MODEL_FOLDER_TRACE
+            and "model_folder_trace" not in self.__dict__
+        )
+        exact_dirs: dict[str, Path] = {}
+        lower_dirs: dict[str, Path] = {}
+        all_families: dict | None = None
+        if fast_folder:
+            models_dir = Path(base) / "models"
+            try:
+                with os.scandir(models_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir():
+                                p = Path(entry.path)
+                                exact_dirs[entry.name] = p
+                                lower_dirs.setdefault(entry.name.lower(), p)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            if exact_dirs:
+                _m, families, _c, _s = self.tables()
+                all_families = _merge_families(self, families)
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
                 continue
             got = 0.0
             if base is not None:
                 try:
-                    folder = self.model_folder(base, r.family, r.model)
-                    if r.family == "hy4-flash":
-                        from strata_control import hy4_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in hy4_family.FILES) / 1e9
+                    folder: Path | None
+                    if fast_folder:
+                        if not exact_dirs:
+                            folder = None
+                        elif all_families is not None and all_families.get(r.family, {}).get("hy4"):
+                            folder = exact_dirs.get(r.family)
+                        elif all_families is not None and r.family in all_families:
+                            own_name = all_families[r.family].get("tag", "") + r.model
+                            low_name = own_name.lower()
+                            folder = exact_dirs.get(own_name) or exact_dirs.get(low_name) or lower_dirs.get(low_name)
+                        else:
+                            folder = self.model_folder(base, r.family, r.model)
                     else:
-                        got = sum(f.stat().st_size for f in folder.glob("*.gguf")
-                                  if not f.name.lower().startswith("mmproj")) / 1e9
+                        folder = self.model_folder(base, r.family, r.model)
+                    if folder is not None:
+                        if r.family == "hy4-flash":
+                            from strata_control import hy4_family
+                            with os.scandir(folder) as it:
+                                got = sum(
+                                    e.stat().st_size for e in it
+                                    if e.name.endswith(".strata") and e.name in hy4_family.FILES
+                                ) / 1e9
+                        else:
+                            with os.scandir(folder) as it:
+                                got = sum(
+                                    e.stat().st_size for e in it
+                                    if e.name.endswith(".gguf") and not e.name.lower().startswith("mmproj")
+                                ) / 1e9
                 except OSError:
                     got = 0.0
             need = max(r.download_gb - got, 0.0) + DISK_ROOM_GB
@@ -591,8 +694,9 @@ class Catalog:
         if all_families.get(family, {}).get("hy4"):
             hy4_dir = models / family
             return {"folder": hy4_dir, "rule": "exact" if hy4_dir.is_dir() else "fallback", "tried": [{"path": hy4_dir, "rule": "exact", "exists": hy4_dir.is_dir()}]}
-        own = models / (all_families[family].get("tag", "") + model)
-        lower = models / self.tag_of(family, model)
+        own_name = all_families[family].get("tag", "") + model
+        own = models / own_name
+        lower = models / own_name.lower()
         tried = []
         for candidate, rule in ((own, "exact"), (lower, "lower")):
             if any(t["path"] == candidate for t in tried):
@@ -722,13 +826,8 @@ class Catalog:
                 return p
         return None
 
-    def installed_with_files(self, tag: str) -> bool:
-        """Is this model on this computer, as the list's "(installed)" tag means it (#6240)?  A run config that survived its files (deleted, or the
-        data folder moved) is not: its weights or its prepared pack are named and not there.  A config that names no weights (nothing to check), or
-        that cannot be read, still counts, as before; a missing draft layer or picture reader does not matter (they are fetched on their own)."""
-        path = self.installed_config(tag)
-        if path is None:
-            return False
+    @staticmethod
+    def _installed_with_files_path(path: Path) -> bool:
         try:
             from strata_control import discovery
             cfg = json.loads(path.read_text(encoding="utf-8"))
@@ -736,6 +835,15 @@ class Catalog:
         except (OSError, ValueError, AttributeError, TypeError):
             return True
         return not (gone & {"weights", "pack"})
+
+    def installed_with_files(self, tag: str) -> bool:
+        """Is this model on this computer, as the list's "(installed)" tag means it (#6240)?  A run config that survived its files (deleted, or the
+        data folder moved) is not: its weights or its prepared pack are named and not there.  A config that names no weights (nothing to check), or
+        that cannot be read, still counts, as before; a missing draft layer or picture reader does not matter (they are fetched on their own)."""
+        path = self.installed_config(tag)
+        if path is None:
+            return False
+        return self._installed_with_files_path(path)
 
     def data_dir_choice(self) -> tuple[Path, str]:
         """(the data folder, where it came from): the person's own setting, the desktop app's folder, a Documents/Strata that holds models,
@@ -762,3 +870,10 @@ class Catalog:
 
     def disk_free(self, path: str | os.PathLike) -> float | None:
         return self.strata.disk_free(Path(path))
+
+
+_CATALOG_ROWS = Catalog.rows
+_CATALOG_INSTALLED_WITH_FILES = Catalog.installed_with_files
+_CATALOG_INSTALLED_CONFIG = Catalog.installed_config
+_CATALOG_MODEL_FOLDER = Catalog.model_folder
+_CATALOG_MODEL_FOLDER_TRACE = Catalog.model_folder_trace
