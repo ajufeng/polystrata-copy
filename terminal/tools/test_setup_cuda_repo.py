@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import builtins
 import contextlib
+import hashlib
 import io
 import sys
 import types
@@ -16,6 +18,23 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import setup  # noqa: E402
+
+_REAL_OPEN = builtins.open
+_FAKE_KEYRING = b"fake-cuda-keyring-deb-payload"
+_FAKE_KEYRING_SHA256 = hashlib.sha256(_FAKE_KEYRING).hexdigest()
+_FAKE_KEYRING_PINS = {k: _FAKE_KEYRING_SHA256 for k in setup.CUDA_KEYRING_SHA256}
+
+
+def _open_os_release(content: str):
+    def _open(file, *args, **kwargs):
+        if str(file) == "/etc/os-release":
+            return io.StringIO(content)
+        return _REAL_OPEN(file, *args, **kwargs)
+    return _open
+
+
+def _write_fake_keyring(url, dst, *args, **kwargs):
+    Path(dst).write_bytes(_FAKE_KEYRING)
 
 
 class AptRepo(unittest.TestCase):
@@ -55,8 +74,9 @@ class AptRepo(unittest.TestCase):
                 mock.patch.object(setup, "is_arm64", return_value=False), \
                 mock.patch.object(setup, "find_nvcc", side_effect=[(None, (0, 0)), ("/usr/local/cuda-13.0/bin/nvcc", (13, 0))]), \
                 mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n), \
-                mock.patch("builtins.open", mock.mock_open(read_data=mint)), \
-                mock.patch.object(setup, "download") as download, \
+                mock.patch("builtins.open", side_effect=_open_os_release(mint)), \
+                mock.patch.dict(setup.CUDA_KEYRING_SHA256, _FAKE_KEYRING_PINS), \
+                mock.patch.object(setup, "download", side_effect=_write_fake_keyring) as download, \
                 mock.patch.object(setup, "run", side_effect=fake_run), \
                 contextlib.redirect_stdout(io.StringIO()):
             setup.install_build_tools({"arch": "86", "archs": [86]}, True)
@@ -72,10 +92,12 @@ class AptRepo(unittest.TestCase):
             return types.SimpleNamespace(returncode=100 if cmd[-1] == "cuda-toolkit-13-0" else 0)
 
         with mock.patch.object(setup, "WIN", False), \
+                mock.patch.object(setup, "is_arm64", return_value=False), \
                 mock.patch.object(setup, "find_nvcc", side_effect=[(None, (0, 0)), ("/usr/local/cuda-13.1/bin/nvcc", (13, 1))]), \
                 mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n), \
-                mock.patch("builtins.open", mock.mock_open(read_data='ID=debian\nVERSION_ID="13"\n')), \
-                mock.patch.object(setup, "download") as download, \
+                mock.patch("builtins.open", side_effect=_open_os_release('ID=debian\nVERSION_ID="13"\n')), \
+                mock.patch.dict(setup.CUDA_KEYRING_SHA256, _FAKE_KEYRING_PINS), \
+                mock.patch.object(setup, "download", side_effect=_write_fake_keyring) as download, \
                 mock.patch.object(setup, "run", side_effect=fake_run), \
                 contextlib.redirect_stdout(io.StringIO()):
             nvcc, _ = setup.install_build_tools({"arch": "86", "archs": [86]}, True)
@@ -94,8 +116,9 @@ class AptRepo(unittest.TestCase):
         with mock.patch.object(setup, "WIN", False), \
                 mock.patch.object(setup, "find_nvcc", side_effect=[(None, (0, 0)), ("/usr/local/cuda-13.0/bin/nvcc", (13, 0))]), \
                 mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n), \
-                mock.patch("builtins.open", mock.mock_open(read_data='ID=ubuntu\nVERSION_ID="24.04"\n')), \
-                mock.patch.object(setup, "download"), \
+                mock.patch("builtins.open", side_effect=_open_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')), \
+                mock.patch.dict(setup.CUDA_KEYRING_SHA256, _FAKE_KEYRING_PINS), \
+                mock.patch.object(setup, "download", side_effect=_write_fake_keyring), \
                 mock.patch.object(setup, "run", side_effect=fake_run), \
                 contextlib.redirect_stdout(io.StringIO()):
             setup.install_build_tools({"arch": "86", "archs": [86]}, True)
@@ -106,8 +129,9 @@ class AptRepo(unittest.TestCase):
         with mock.patch.object(setup, "WIN", False), \
                 mock.patch.object(setup, "find_nvcc", return_value=(None, (0, 0))), \
                 mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n), \
-                mock.patch("builtins.open", mock.mock_open(read_data='ID=debian\nVERSION_ID="12"\n')), \
-                mock.patch.object(setup, "download"), \
+                mock.patch("builtins.open", side_effect=_open_os_release('ID=debian\nVERSION_ID="12"\n')), \
+                mock.patch.dict(setup.CUDA_KEYRING_SHA256, _FAKE_KEYRING_PINS), \
+                mock.patch.object(setup, "download", side_effect=_write_fake_keyring), \
                 mock.patch.object(setup, "run", return_value=types.SimpleNamespace(returncode=100)), \
                 contextlib.redirect_stdout(out):
             with self.assertRaises(SystemExit):
@@ -124,8 +148,9 @@ class AptRepo(unittest.TestCase):
         with mock.patch.object(setup, "WIN", False), \
                 mock.patch.object(setup, "find_nvcc", return_value=(None, (0, 0))), \
                 mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n), \
-                mock.patch("builtins.open", mock.mock_open(read_data='ID=ubuntu\nVERSION_ID="22.04"\n')), \
-                mock.patch.object(setup, "download"), \
+                mock.patch("builtins.open", side_effect=_open_os_release('ID=ubuntu\nVERSION_ID="22.04"\n')), \
+                mock.patch.dict(setup.CUDA_KEYRING_SHA256, _FAKE_KEYRING_PINS), \
+                mock.patch.object(setup, "download", side_effect=_write_fake_keyring), \
                 mock.patch.object(setup, "run", side_effect=fake_run), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit):
@@ -136,7 +161,7 @@ class AptRepo(unittest.TestCase):
         with mock.patch.object(setup, "WIN", False), \
                 mock.patch.object(setup, "find_nvcc", return_value=(None, (0, 0))), \
                 mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n), \
-                mock.patch("builtins.open", mock.mock_open(read_data='ID=fedora\nVERSION_ID="42"\n')), \
+                mock.patch("builtins.open", side_effect=_open_os_release('ID=fedora\nVERSION_ID="42"\n')), \
                 mock.patch.object(setup, "download", side_effect=AssertionError("download started")), \
                 contextlib.redirect_stdout(out):
             with self.assertRaises(SystemExit):

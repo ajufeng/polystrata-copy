@@ -56,6 +56,7 @@ import calendar
 import ctypes
 import glob
 import hashlib
+import hmac
 import http.client
 import json
 import math
@@ -63,9 +64,11 @@ import os
 import platform
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -8183,6 +8186,72 @@ CUDA_APT_REPOS = ("ubuntu2204", "ubuntu2404", "debian12", "debian13")
 # a derivative's os-release names the release it is built on: Linux Mint 22 says UBUNTU_CODENAME=noble
 CUDA_APT_BASES = {"UBUNTU_CODENAME": {"jammy": "ubuntu2204", "noble": "ubuntu2404"},
                   "DEBIAN_CODENAME": {"bookworm": "debian12", "trixie": "debian13"}}
+# Official NVIDIA cuda-keyring_1.1-1_all.deb SHA-256 digests per (repo, arch).
+# Each package embeds its own /etc/apt/sources.list.d/cuda-<repo>-<arch>.list.
+CUDA_KEYRING_SHA256 = {
+    ("ubuntu2204", "x86_64"): "d93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df",
+    ("ubuntu2204", "sbsa"):   "36d1aed84dfcf93ee9a0212d149f1c4187db92e03ab96a759ec0689aa438fd9e",
+    ("ubuntu2404", "x86_64"): "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba",
+    ("ubuntu2404", "sbsa"):   "6ea7d2737648936820e85677177957a0f6521b840d98eb0bbae0a4f003fa7249",
+    ("debian12", "x86_64"):   "e7f219eab6fe4819cdb5c15b98233dc3420302d9c00883219cd3d896857cf48d",
+    ("debian12", "sbsa"):     "bf2f53b1a19259501119f732bdef2699f8c80c69a18e6a78dad78d67d96766dc",
+    ("debian13", "x86_64"):   "d0d4ef986a44400f9db33c600ef33a985175e7cc63d805a10e1839c7a1e78f5f",
+    ("debian13", "sbsa"):     "022a3ec17a9f77a06882614c64b724384d5942644d30355404f74600766e8311",
+}
+
+
+def _sha256_regular_file(path: Path) -> str:
+    """Compute the lowercase SHA-256 hex digest of a regular file without following symlinks."""
+    lst = os.lstat(path)
+    if not stat.S_ISREG(lst.st_mode):
+        fail(f"{path.name} is not a regular file",
+             "refusing to install an unverified package")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            fail(f"{path.name} is not a regular file",
+                 "refusing to install an unverified package")
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest().lower()
+    finally:
+        os.close(fd)
+
+
+def install_cuda_keyring(repo: str, arch: str) -> None:
+    """Download NVIDIA's cuda-keyring .deb into an owner-only 0700 temporary directory,
+    verify its pinned SHA-256 digest before invoking sudo dpkg -i, and clean up the directory."""
+    expected_sha = CUDA_KEYRING_SHA256.get((repo, arch))
+    if expected_sha is None:
+        fail(f"no pinned SHA-256 for CUDA repository key ({repo}/{arch})",
+             "install the CUDA Toolkit from https://developer.nvidia.com/cuda-downloads and run it again")
+    url = f"https://developer.download.nvidia.com/compute/cuda/repos/{repo}/{arch}/cuda-keyring_1.1-1_all.deb"
+    with tempfile.TemporaryDirectory(prefix="strata-cuda-") as tmpdir:
+        tmpdir_path = Path(tmpdir)
+        if os.name == "posix":
+            st = os.lstat(tmpdir_path)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.getuid():
+                fail(f"temporary directory {tmpdir_path} does not have private 0700 permissions",
+                     "check TMPDIR permissions and run setup again")
+        deb = tmpdir_path / "cuda-keyring_1.1-1_all.deb"
+        if deb.exists() or deb.is_symlink():
+            fail(f"unexpected existing file at {deb}", "check TMPDIR and run setup again")
+        download(url, deb, "CUDA repository key")
+        try:
+            actual_sha = _sha256_regular_file(deb)
+        except OSError as e:
+            fail(f"could not verify downloaded CUDA repository key ({e})",
+                 "refusing to install an unverified package")
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            fail(f"CUDA repository key ({repo}/{arch}) SHA-256 mismatch "
+                 f"(got {actual_sha}, expected {expected_sha})",
+                 "refusing to install an unverified package; update PolyStrata or install the CUDA Toolkit "
+                 "from https://developer.nvidia.com/cuda-downloads")
+        run(["sudo", "dpkg", "-i", str(deb)])
 
 
 def cuda_apt_repo(osr):
@@ -8267,11 +8336,8 @@ def install_build_tools(gpu, yes):
                 fail("the CUDA Toolkit can be installed automatically on Ubuntu 22.04 / 24.04 and Debian 12 / 13 "
                      "(or a distribution built on them) only",
                      "install it from https://developer.nvidia.com/cuda-downloads and run it again")
-            deb = Path("/tmp/cuda-keyring.deb")
             # NVIDIA's arm64 server repository is "sbsa" (a DGX Spark; DGX OS normally has the toolkit already)
-            download(f"https://developer.download.nvidia.com/compute/cuda/repos/{repo}/"
-                     f"{'sbsa' if is_arm64() else 'x86_64'}/cuda-keyring_1.1-1_all.deb", deb, "CUDA repository key")
-            run(["sudo", "dpkg", "-i", str(deb)])
+            install_cuda_keyring(repo, "sbsa" if is_arm64() else "x86_64")
             run(["sudo", "apt-get", "update"])
             if repo.startswith("ubuntu"):                  # as before: 13.0, and a failed install stops setup here
                 run(["sudo", "apt-get", "install", "-y", "cuda-toolkit-13-0"])
