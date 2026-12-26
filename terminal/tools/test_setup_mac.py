@@ -18,6 +18,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parent / "engine" / "metal"))
+sys.path.insert(0, str(ROOT.parent / "engine" / "metal" / "tools"))
 import setup  # noqa: E402
 import setup_mac as M  # noqa: E402
 
