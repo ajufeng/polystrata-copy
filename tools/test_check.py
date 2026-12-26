@@ -48,13 +48,22 @@ class WorkerDefaults(unittest.TestCase):
         self.assertEqual(CHK.pytest_workers(ctx, env={"CI": "true"}, cpus=16), 8)
         self.assertEqual(CHK.default_build_jobs(env={"CI": "true"}, cpus=4), 4)
 
-    def test_local_default_leaves_headroom_and_caps_at_eight(self):
+    def test_local_default_leaves_headroom_and_scales_safely(self):
         ctx = CHK.Ctx(None, 1.0, jobs=None)
         self.assertEqual(CHK.pytest_workers(ctx, env={}, cpus=4), 2)
         self.assertEqual(CHK.pytest_workers(ctx, env={"CI": "false"}, cpus=8), 4)
-        self.assertEqual(CHK.pytest_workers(ctx, env={"CI": "0"}, cpus=24), 8)
+        self.assertEqual(CHK.pytest_workers(ctx, env={"CI": "0"}, cpus=24), 12)
+        self.assertEqual(CHK.pytest_workers(ctx, env={}, cpus=128), 32)
         self.assertEqual(CHK.pytest_workers(ctx, env={}, cpus=1), 1)
         self.assertEqual(CHK.default_build_jobs(env={}, cpus=24), 12)
+        self.assertEqual(CHK.default_build_jobs(env={}, cpus=128), 32)
+
+    def test_local_parallel_steps_divides_worker_budget(self):
+        ctx = CHK.Ctx(None, 1.0, jobs=None, parallel_steps=3)
+        self.assertEqual(CHK.pytest_workers(ctx, env={}, cpus=152), 24)
+        self.assertEqual(CHK.pytest_workers(ctx, env={}, cpus=24), 4)
+        self.assertEqual(CHK.pytest_workers(ctx, env={}, cpus=16), 2)
+        self.assertEqual(CHK.pytest_workers(ctx, env={}, cpus=1), 1)
 
     def test_explicit_jobs_overrides_ci_and_local_defaults(self):
         self.assertEqual(CHK.pytest_workers(CHK.Ctx(None, 1.0, jobs=1), env={"CI": "true"}, cpus=4), 1)
@@ -1095,6 +1104,217 @@ class CmakeDefineAndShard(unittest.TestCase):
             self.assertEqual([(e["only"], e.get("shard")) for e in inc[:2]], [("py-tests", "1/2"), ("py-tests", "2/2")])
             self.assertEqual(inc[2]["only"], "cmake-cpu")
             self.assertEqual({e["only"] for e in inc}, {"py-tests", "py-serve", "py-tools", "cmake-cpu"})
+
+
+class CachedVenvParallelChangedAndCppUnit(unittest.TestCase):
+    def test_local_dist_uses_worksteal_for_serve_tools_snapshot_and_loadfile_in_ci(self):
+        ctx = CHK.Ctx(None, 1.0)
+        self.assertEqual(CHK.pytest_dist_mode("py-serve", "loadfile", ctx, env={}), "worksteal")
+        self.assertEqual(CHK.pytest_dist_mode("py-tools", "loadfile", ctx, env={}), "worksteal")
+        self.assertEqual(CHK.pytest_dist_mode("snapshot", "worksteal", ctx, env={}), "worksteal")
+        self.assertEqual(CHK.pytest_dist_mode("py-tests", "loadfile", ctx, env={}), "loadfile")
+        self.assertEqual(CHK.pytest_dist_mode("py-serve", "loadfile", ctx, env={"CI": "true"}), "loadfile")
+        self.assertEqual(CHK.pytest_dist_mode("py-tools", "loadfile", ctx, env={"CI": "true"}), "loadfile")
+        ctx_override = CHK.Ctx(None, 1.0, dist="loadfile")
+        self.assertEqual(CHK.pytest_dist_mode("py-serve", "loadfile", ctx_override, env={}), "loadfile")
+
+    def test_check_venv_fingerprint_and_warm_cache_hit(self):
+        cv = CHK.check_venv
+        self.assertEqual(cv.parse_cmake_version("cmake version 4.4.3\n"), (4, 4, 3))
+        self.assertEqual(cv.parse_cmake_version("cmake version 3.22.1"), (3, 22, 1))
+        self.assertIsNone(cv.parse_cmake_version("no version here"))
+
+        fp_no_build = cv.requirements_fingerprint(str(ROOT), include_build=False, python_tag="3.12")
+        fp_with_build = cv.requirements_fingerprint(str(ROOT), include_build=True, python_tag="3.12")
+        self.assertEqual(len(fp_no_build), 16)
+        self.assertNotEqual(fp_no_build, fp_with_build)
+        self.assertEqual(fp_no_build, cv.requirements_fingerprint(str(ROOT), include_build=False, python_tag="3.12"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "cached-venv"
+            bdir = Path(cv.venv_bin_dir(str(vdir)))
+            bdir.mkdir(parents=True, exist_ok=True)
+            py = Path(cv.venv_python_path(str(vdir)))
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+            fp = cv.requirements_fingerprint(str(ROOT), include_build=False)
+            (vdir / cv.STAMP_NAME).write_text(json.dumps({"fingerprint": fp}), encoding="utf-8")
+            with mock.patch.object(cv.subprocess, "run", side_effect=AssertionError("must not invoke uv on warm hit")):
+                got_py, got_bin, status = cv.ensure_check_venv(str(ROOT), include_build=False, venv_dir=str(vdir))
+            self.assertEqual(status, "cached")
+            self.assertEqual(got_py, str(py))
+            self.assertEqual(got_bin, str(bdir))
+
+    def test_check_venv_cold_create_and_missing_uv(self):
+        cv = CHK.check_venv
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "new-venv"
+            with mock.patch.object(cv.shutil, "which", return_value=None):
+                py, bdir, status = cv.ensure_check_venv(str(ROOT), venv_dir=str(vdir))
+            self.assertIsNone(py)
+            self.assertIsNone(bdir)
+            self.assertIn("uv", status)
+
+            calls = []
+
+            def fake_run(cmd, capture_output=False, text=False):
+                calls.append(list(cmd))
+                if cmd[1] == "venv":
+                    Path(cv.venv_bin_dir(str(vdir))).mkdir(parents=True, exist_ok=True)
+                    Path(cv.venv_python_path(str(vdir))).write_text("#!/bin/sh\n", encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(cv.shutil, "which", return_value="/usr/bin/uv"), \
+                    mock.patch.object(cv.subprocess, "run", side_effect=fake_run):
+                py1, _, status1 = cv.ensure_check_venv(str(ROOT), venv_dir=str(vdir))
+                py2, _, status2 = cv.ensure_check_venv(str(ROOT), venv_dir=str(vdir))
+            self.assertEqual(status1, "created")
+            self.assertEqual(status2, "cached")
+            self.assertEqual(py1, py2)
+            # Second call hit the JSON stamp and made zero additional subprocess calls.
+            self.assertEqual(sum(1 for c in calls if len(c) > 1 and c[1] == "venv"), 1)
+            self.assertEqual(sum(1 for c in calls if len(c) > 1 and c[1] == "pip"), 1)
+
+    def test_parallel_steps_run_concurrently_and_preserve_order(self):
+        import threading
+
+        barrier = threading.Barrier(2, timeout=5.0)
+        seen_tmp = {}
+
+        def make_step(name):
+            def _step(ctx):
+                barrier.wait()
+                seen_tmp[name] = CHK._ctx_env(ctx, name)["TMPDIR"]
+                r = CHK.Result(name)
+                r.status = "passed"
+                r.passed = 1
+                r.seconds = 0.2
+                return r
+            return _step
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "CI"}
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "out.json"
+            with mock.patch.dict(os.environ, clean_env, clear=True), \
+                    mock.patch.dict(CHK.STEP_FUNCS, {"py-serve": make_step("py-serve"), "py-tools": make_step("py-tools")}), \
+                    contextlib.redirect_stdout(buf):
+                rc = CHK.main(["--only", "py-serve,py-tools", "--no-venv", "--json", str(jpath)])
+            rows = json.loads(jpath.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual([row["step"] for row in rows], ["py-serve", "py-tools"])
+        self.assertNotEqual(seen_tmp["py-serve"], seen_tmp["py-tools"])
+        self.assertTrue(seen_tmp["py-serve"].endswith("py-serve"))
+        self.assertTrue(seen_tmp["py-tools"].endswith("py-tools"))
+
+    def test_select_changed_plan_maps_and_narrows_safely(self):
+        all_steps = list(CHK.STEPS)
+        # Empty changes -> nothing to run
+        sel, targets, cpp_tgts, _ = CHK.select_changed_plan([], all_steps, str(ROOT))
+        self.assertEqual((sel, targets, cpp_tgts), ([], {}, None))
+
+        # Test-only edit under tools/ narrows py-tools to that exact test file
+        sel, targets, _, _ = CHK.select_changed_plan(["tools/test_check.py"], all_steps, str(ROOT))
+        self.assertEqual(sel, ["py-tools"])
+        self.assertEqual(targets, {"py-tools": ["tools/test_check.py"]})
+
+        # Serve production edit selects full py-serve (no narrowing)
+        sel, targets, _, _ = CHK.select_changed_plan(["terminal/serve/responses.py"], all_steps, str(ROOT))
+        self.assertEqual(sel, ["py-serve"])
+        self.assertEqual(targets, {})
+
+        # Serve test-only edit narrows py-serve
+        sel, targets, _, _ = CHK.select_changed_plan(["terminal/serve/test_responses.py"], all_steps, str(ROOT))
+        self.assertEqual(sel, ["py-serve"])
+        self.assertEqual(targets, {"py-serve": ["terminal/serve/test_responses.py"]})
+
+        # Docs-only edit selects only docs
+        sel, targets, _, _ = CHK.select_changed_plan(["AGENTS.md", "docs/AI_REFERENCE.md"], all_steps, str(ROOT))
+        self.assertEqual(sel, ["docs"])
+        self.assertEqual(targets, {})
+
+        # C++ unit test edit selects cpp-unit with focused target when cpp-unit requested
+        sel, _, cpp_tgts, _ = CHK.select_changed_plan(
+            ["engine/src/poly/cold_lut_cache_test.cpp"], ["cpp-unit", "py-serve"], str(ROOT),
+        )
+        self.assertEqual(sel, ["cpp-unit"])
+        self.assertEqual(cpp_tgts, ("poly_cold_lut_cache_test",))
+
+        # Requirements edit fans out across all Python suites
+        sel, targets, _, _ = CHK.select_changed_plan(["terminal/requirements.txt"], all_steps, str(ROOT))
+        self.assertEqual(sel, ["py-tests", "py-serve", "py-tools", "snapshot"])
+        self.assertEqual(targets, {})
+
+        # Unknown top-level file fails closed
+        sel, targets, _, _ = CHK.select_changed_plan(["mystery_file.xyz"], all_steps, str(ROOT))
+        self.assertEqual(sel, ["py-tests", "py-serve", "py-tools", "snapshot", "docs"])
+        self.assertEqual(targets, {})
+
+    def test_cpp_unit_helpers_and_skip_reconfigure(self):
+        cu = CHK.cpp_unit
+        # Compiler launcher detection
+        with mock.patch.object(cu.shutil, "which", side_effect=lambda name, path=None: "/usr/bin/ccache" if name == "ccache" else None):
+            self.assertEqual(cu.detect_compiler_launcher(), "/usr/bin/ccache")
+            self.assertIsNone(cu.detect_compiler_launcher(disabled=True))
+            self.assertIsNone(cu.detect_compiler_launcher(cmake_defines=("CMAKE_CXX_COMPILER_LAUNCHER=sccache",)))
+
+        # Configure command includes Ninja, Debug, -Og -g0, and launcher
+        cmd = cu.build_configure_cmd("/usr/bin/cmake", "/repo/engine", "/repo/engine/build/cpp-unit-debug",
+                                     opt="Og", debug_info=False, launcher="/usr/bin/ccache", win=False)
+        self.assertIn("-G", cmd)
+        self.assertIn("Ninja", cmd)
+        self.assertIn("-DCMAKE_BUILD_TYPE=Debug", cmd)
+        self.assertIn("-DCMAKE_CXX_FLAGS_DEBUG=-Og -g0", cmd)
+        self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=/usr/bin/ccache", cmd)
+
+        # Target discovery and changed mapping on real repo
+        tgts, tests = cu.discover_cmake_test_targets(str(ROOT / "engine"))
+        self.assertIn("poly_cold_lut_cache_test", tgts)
+        self.assertIn("poly_grammar_test", tgts)
+        self.assertIn("poly_cold_lut_cache_test", tests["poly_cold_lut_cache_test"])
+
+        mapped, _ = cu.targets_for_changed_cpp_files(["engine/src/poly/cold_lut_cache_test.cpp"], str(ROOT / "engine"))
+        self.assertEqual(mapped, ["poly_cold_lut_cache_test"])
+        mapped_cmake, _ = cu.targets_for_changed_cpp_files(["engine/CMakeLists.txt"], str(ROOT / "engine"))
+        self.assertIsNone(mapped_cmake)
+        mapped_docs, _ = cu.targets_for_changed_cpp_files(["docs/AI_REFERENCE.md"], str(ROOT / "engine"))
+        self.assertEqual(mapped_docs, [])
+
+        # Warm build directory skips configure step inside step_cpp_unit
+        calls = []
+        ok_xml = _junit_xml([("poly_cold_lut_cache_test", "poly_cold_lut_cache_test", "pass")])
+
+        def fake_which(name, path=None):
+            if name in ("cmake", "ninja", "ctest", "g++", "ccache"):
+                return "/usr/bin/" + name
+            return None
+
+        def fake_run(cmd_arg, cwd, env, timeout, logfile, shell=False):
+            calls.append(list(cmd_arg))
+            if "--output-junit" in cmd_arg:
+                Path(cmd_arg[cmd_arg.index("--output-junit") + 1]).write_text(ok_xml, encoding="utf-8")
+            return 0, 0.1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "cpp-unit-debug"
+            scratch = CHK.Scratch(os.path.join(tmp, "scratch"), keep=True)
+            ctx = CHK.Ctx(scratch, 1.0, jobs=4, cpp_targets=("poly_cold_lut_cache_test",), build_dir=str(bdir))
+            with mock.patch.object(CHK.shutil, "which", fake_which), \
+                    mock.patch.object(CHK.check_venv, "cmake_version", return_value=(4, 4, 3)), \
+                    mock.patch.object(cu.shutil, "which", fake_which), \
+                    mock.patch.object(CHK, "run_cmd", fake_run):
+                # First run configures + builds + runs ctest (3 calls)
+                res1 = CHK.step_cpp_unit(ctx)
+                self.assertEqual(res1.status, "passed")
+                self.assertEqual(len(calls), 3)
+                # Simulate Ninja having generated build.ninja
+                (bdir / "build.ninja").write_text("# ninja\n", encoding="utf-8")
+                # Second run skips configure -> only build + ctest (2 more calls)
+                res2 = CHK.step_cpp_unit(ctx)
+                self.assertEqual(res2.status, "passed")
+                self.assertEqual(len(calls), 5)
+                self.assertIn("--target", calls[3])
+                self.assertIn("poly_cold_lut_cache_test", calls[3])
+                self.assertIn("-R", calls[4])
 
 
 if __name__ == "__main__":

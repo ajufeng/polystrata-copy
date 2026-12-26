@@ -4,6 +4,7 @@
 Runs, each in its own step with its own timeout, in a scratch folder (build trees, temp files, logs):
 
   cmake-cpu       CMake preset `cpu-check` (engine/CMakePresets.json): configure, build, CTest. No GPU, no model, no network.
+  cpp-unit        Incremental Ninja Debug C++ CPU unit runner (reuses engine/build/cpp-unit-debug + ccache; opt-in via --only cpp-unit or tools/cpp-unit)
   py-tests        pytest tests/   (without terminal/tests/snapshot, which has its own step)
   py-serve        pytest terminal/serve/
   py-tools        pytest terminal/tools/test_*.py
@@ -17,13 +18,16 @@ A step that cannot run because a tool is missing (cmake, a compiler, pytest, tor
 it is never reported as a pass.  The exit code is 1 when anything failed or timed out, and 0 otherwise; --strict makes a
 "not run" step exit 2 too.  Nothing here needs a GPU, a model or the real Strata install.
 
-    python tools/check                      everything above
+    python tools/check                      everything above (excluding opt-in cpp-unit)
     python tools/check --only cmake-cpu,py-tools
+    python tools/check --only cpp-unit --cpp-target poly_cold_lut_cache_test
+    python tools/check --changed            only steps/tests affected by git changes
     python tools/check --skip cmake-cpu --json result.json
     python tools/check --list
 Backend, model and browser tests are separate commands (see the CI workflows in .github/workflows); they are not part of this one.
 """
 import argparse
+import concurrent.futures
 import glob
 import html
 import json
@@ -38,15 +42,25 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TOOLS_DIR)
 WIN = os.name == "nt"
 TERMINAL = os.path.join(ROOT, "terminal")
 ENGINE = os.path.join(ROOT, "engine")
 
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+import check_venv  # noqa: E402
+import cpp_unit  # noqa: E402
+
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
 TIMEOUTS = {"cmake-cpu": 1800, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
-            "snapshot": 900, "docs": 300}
-STEPS = list(TIMEOUTS)
+            "snapshot": 900, "docs": 300, "cpp-unit": 1800}
+STEPS = ["cmake-cpu", "py-tests", "py-serve", "py-tools", "py-optional", "snapshot", "docs"]
+OPTIONAL_STEPS = ("cpp-unit",)
+ALL_STEPS = list(STEPS) + list(OPTIONAL_STEPS)
+PARALLEL_SAFE_STEPS = frozenset({"py-tests", "py-serve", "py-tools", "py-optional", "snapshot", "docs"})
+PYTEST_STEPS = frozenset({"py-tests", "py-serve", "py-tools", "py-optional", "snapshot"})
 
 
 class Result:
@@ -76,9 +90,10 @@ class Scratch:
     def path(self, *p):
         return os.path.join(self.dir, *p)
 
-    def env(self, extra=None):
+    def env(self, extra=None, subdir=None):
         env = dict(os.environ)
-        tmp = self.path("tmp")
+        tmp = self.path("tmp", subdir) if subdir else self.path("tmp")
+        os.makedirs(tmp, exist_ok=True)
         env.update({"TMP": tmp, "TEMP": tmp, "TMPDIR": tmp, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1",
                     "PYTHONUNBUFFERED": "1"})      # CI is left as the caller has it: some code asks whether a person can answer (terminal/strata_cli/launch/cmd.py)
         env.update(extra or {})
@@ -135,10 +150,29 @@ def tail(logfile, n=25):
 
 # ---------------------------------------------------------------------------------------------------------- tools
 
-def have_module(name):
-    r = subprocess.run([sys.executable, "-c", "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec(%r) else 1)" % name],
+def _have_module_in(python_exe, name):
+    r = subprocess.run([python_exe, "-c", "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec(%r) else 1)" % name],
                        capture_output=True)
     return r.returncode == 0
+
+
+def have_module(name):
+    return _have_module_in(sys.executable, name)
+
+
+def _ctx_have_module(ctx, name):
+    if ctx.python is None or ctx.python == sys.executable:
+        return have_module(name)
+    return _have_module_in(ctx.python, name)
+
+
+def _ctx_env(ctx, step_name=None, extra=None):
+    merged = dict(extra or {})
+    if ctx.extra_path:
+        cur = merged.get("PATH", os.environ.get("PATH", ""))
+        merged["PATH"] = ctx.extra_path + (os.pathsep + cur if cur else "")
+    subdir = step_name if (step_name and ctx.parallel_steps > 1) else None
+    return ctx.scratch.env(merged, subdir=subdir)
 
 
 def is_ci(env=None):
@@ -161,7 +195,7 @@ def default_build_jobs(env=None, cpus=None):
     n = available_cpus() if cpus is None else cpus
     if is_ci(env):
         return max(1, min(8, n))
-    return max(2, min(16, n // 2)) if n >= 2 else 1
+    return max(2, min(32, n // 2)) if n >= 2 else 1
 
 
 def pytest_workers(ctx, env=None, cpus=None):
@@ -170,7 +204,24 @@ def pytest_workers(ctx, env=None, cpus=None):
     n = available_cpus() if cpus is None else cpus
     if is_ci(env):
         return max(1, min(8, n))
-    return min(8, max(2, n // 2)) if n >= 2 else 1
+    if n < 2:
+        return 1
+    psteps = max(1, getattr(ctx, "parallel_steps", 1))
+    if psteps > 1:
+        budget = min(72, max(4, n // 2))
+        return max(2, min(32, budget // psteps))
+    return min(32, max(2, n // 2))
+
+
+def pytest_dist_mode(name, default_dist, ctx, env=None):
+    override = getattr(ctx, "dist", "auto") or "auto"
+    if override != "auto":
+        return override
+    if is_ci(env) or ctx.shard:
+        return default_dist
+    if name in ("py-serve", "py-tools", "snapshot"):
+        return "worksteal"
+    return default_dist
 
 
 _vc_env = {}
@@ -335,20 +386,22 @@ def finish(res, rc, timed_out, log):
 
 def step_cmake(ctx):
     r = Result("cmake-cpu")
-    cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
+    env = _ctx_env(ctx, "cmake-cpu")
+    path_env = env.get("PATH")
+    cmake = shutil.which("cmake", path=path_env) if ctx.extra_path else shutil.which("cmake")
+    ninja = shutil.which("ninja", path=path_env) if ctx.extra_path else shutil.which("ninja")
     if not cmake:
         r.reason = "cmake is not installed"
         return r
     if not ninja:
         r.reason = "ninja is not installed (the cpu-check preset uses the Ninja generator)"
         return r
-    env = ctx.scratch.env()
     if WIN:
         env, why = msvc_env(env)
         if why:
             r.reason = why
             return r
-    elif not any(shutil.which(c) for c in ("c++", "g++", "clang++")):
+    elif not any((shutil.which(c, path=path_env) if ctx.extra_path else shutil.which(c)) for c in ("c++", "g++", "clang++")):
         r.reason = "no C++ compiler (c++, g++ or clang++) on PATH"
         return r
     build = ctx.scratch.path("build-cpu-check")
@@ -365,7 +418,7 @@ def step_cmake(ctx):
             r.failures.append("cmake " + label + (" (timed out)" if rc is None else ""))
             r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
             return finish(r, rc if rc is not None else 1, rc is None, log)
-    ctest = shutil.which("ctest")
+    ctest = shutil.which("ctest", path=path_env) if ctx.extra_path else shutil.which("ctest")
     junit = ctx.scratch.path("ctest.xml")
     for stale in (junit, os.path.join(build, "Testing", "Temporary", "LastTestsFailed.log")):
         try:
@@ -395,6 +448,99 @@ def step_cmake(ctx):
                 if "strata tests:" in line:
                     r.reason = line.split("-- ", 1)[-1].strip()
                     break
+    return finish(r, rc, False, log)
+
+
+def step_cpp_unit(ctx):
+    """Incremental Ninja Debug (-Og/-O0) C++ CPU unit-test runner reusing engine/build/cpp-unit-debug + ccache."""
+    r = Result("cpp-unit")
+    env = _ctx_env(ctx, "cpp-unit")
+    path_env = env.get("PATH")
+    cmake = shutil.which("cmake", path=path_env)
+    ninja = shutil.which("ninja", path=path_env)
+    ctest = shutil.which("ctest", path=path_env)
+    if not cmake:
+        r.reason = "cmake (>= 3.24) is not installed"
+        return r
+    ver = check_venv.cmake_version(cmake)
+    if ver is None or ver[:2] < check_venv.MIN_CMAKE_VERSION:
+        r.reason = "cmake >= 3.24 required (found %s)" % (".".join(map(str, ver)) if ver else "unknown")
+        return r
+    if not ninja:
+        r.reason = "ninja is not installed"
+        return r
+    if not ctest:
+        r.reason = "ctest is not installed"
+        return r
+    if WIN:
+        env, why = msvc_env(env)
+        if why:
+            r.reason = why
+            return r
+    elif not any(shutil.which(c, path=path_env) for c in ("c++", "g++", "clang++")):
+        r.reason = "no C++ compiler (c++, g++ or clang++) on PATH"
+        return r
+
+    bdir = os.path.abspath(ctx.build_dir or os.environ.get("STRATA_CPP_UNIT_BUILD_DIR") or cpp_unit.DEFAULT_BUILD_DIR)
+    log = ctx.scratch.path("cpp-unit.log")
+    junit = ctx.scratch.path("cpp-unit.xml")
+    jobs = max(1, ctx.jobs) if ctx.jobs is not None else default_build_jobs(env)
+    launcher = cpp_unit.detect_compiler_launcher(env, disabled=ctx.no_ccache, cmake_defines=ctx.cmake_defines)
+    cfg_cmd = cpp_unit.build_configure_cmd(
+        cmake, ENGINE, bdir, opt=ctx.cpp_opt, launcher=launcher, cmake_defines=ctx.cmake_defines, win=WIN,
+    )
+    fp = cpp_unit.config_fingerprint(cfg_cmd)
+    t = ctx.timeout("cpp-unit")
+    t0 = time.time()
+
+    if cpp_unit.needs_configure(bdir, fp):
+        rc, _ = run_cmd(cfg_cmd, ENGINE, env, max(30, t - (time.time() - t0)), log)
+        if rc is None or rc != 0:
+            r.seconds = time.time() - t0
+            r.failures.append("cmake configure" + (" (timed out)" if rc is None else ""))
+            r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
+            return finish(r, rc if rc is not None else 1, rc is None, log)
+        cpp_unit._write_cfg_stamp(bdir, fp, cfg_cmd)
+
+    sel_targets = list(ctx.cpp_targets) if ctx.cpp_targets else None
+    build_cmd = [cmake, "--build", bdir, "--parallel", str(jobs)]
+    if sel_targets:
+        build_cmd.extend(["--target", *sel_targets])
+    rc, _ = run_cmd(build_cmd, ROOT, env, max(30, t - (time.time() - t0)), log)
+    if rc is None or rc != 0:
+        r.seconds = time.time() - t0
+        r.failures.append("cmake build" + (" (timed out)" if rc is None else ""))
+        r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
+        return finish(r, rc if rc is not None else 1, rc is None, log)
+
+    for stale in (junit, os.path.join(bdir, "Testing", "Temporary", "LastTestsFailed.log")):
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
+    ctest_cmd = [ctest, "--test-dir", bdir, "--output-on-failure", "--parallel", str(min(jobs, 16)),
+                 "--timeout", "120", "--no-tests=error", "--output-junit", junit]
+    if sel_targets:
+        _, cpu_tests = cpp_unit.discover_cmake_test_targets(ENGINE)
+        test_names = []
+        for tgt in sel_targets:
+            test_names.extend(cpu_tests.get(tgt, [tgt]))
+        ctest_cmd.extend(["-R", "^(" + "|".join(re.escape(n) for n in sorted(set(test_names))) + ")$"])
+    rc, _ = run_cmd(ctest_cmd, ROOT, env, max(30, t - (time.time() - t0)), log)
+    r.seconds = time.time() - t0
+    if rc is None:
+        return finish(r, 1, True, log)
+    if not parse_junit(junit, r):
+        r.failures.append("ctest wrote no result file")
+        return finish(r, 1, False, log)
+    rc, timed_out = _retry_flaky(
+        ctx, r, rc, True, log, t0, t,
+        lambda rj: [ctest, "--test-dir", bdir, "--rerun-failed", "--output-on-failure", "--parallel", "1",
+                    "--timeout", "120", "--no-tests=error", "--output-junit", rj],
+        ROOT, env, "cpp-unit", retryable_rc=8,
+    )
+    if timed_out:
+        return finish(r, 1, True, log)
     return finish(r, rc, False, log)
 
 
@@ -476,15 +622,18 @@ def balance_test_files(files, weights):
 def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
     def run(ctx):
         r = Result(name)
-        if not have_module("pytest"):
-            r.reason = "pytest is not installed for %s" % sys.executable
+        py_exe = ctx.python or sys.executable
+        if not _ctx_have_module(ctx, "pytest"):
+            r.reason = "pytest is not installed for %s" % py_exe
             return r
+        eff_targets = (ctx.step_targets or {}).get(name) or targets
         paths = []
-        for t in targets:
-            hit = sorted(glob.glob(os.path.join(ROOT, t))) if any(c in t for c in "*?[") else ([os.path.join(ROOT, t)] if os.path.exists(os.path.join(ROOT, t)) else [])
+        for t in eff_targets:
+            full = t if os.path.isabs(t) else os.path.join(ROOT, t)
+            hit = sorted(glob.glob(full)) if any(c in t for c in "*?[") else ([full] if os.path.exists(full) else [])
             paths.extend(hit)
         if not paths:
-            r.reason = "no test files found for " + " ".join(targets)
+            r.reason = "no test files found for " + " ".join(eff_targets)
             return r
         balanced = name == "py-tests" and ctx.shard and ctx.shard[1] == 2
         if ctx.shard:
@@ -509,13 +658,14 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
                 return r
         junit = ctx.scratch.path(name + ".xml")
         log = ctx.scratch.path(name + ".log")
-        env = ctx.scratch.env()
+        env = _ctx_env(ctx, name)
         workers = pytest_workers(ctx, env)
+        eff_dist = pytest_dist_mode(name, dist, ctx, env)
         if name == "snapshot" and env.get("STRATA_SNAPSHOT_UPDATE") == "1":
             workers = 1
-        if dist == "loadfile" and all(os.path.isfile(p) for p in paths):
+        if eff_dist == "loadfile" and all(os.path.isfile(p) for p in paths):
             workers = min(workers, len(paths))
-        xdist = ["-n", str(workers), "--dist", dist] if workers > 1 and have_module("xdist") else []
+        xdist = ["-n", str(workers), "--dist", eff_dist] if workers > 1 and _ctx_have_module(ctx, "xdist") else []
         if balanced and xdist and is_ci(env):
             # CI pins xdist 3.8. Keep the cost order instead of sorting by test count.
             xdist.append("--no-loadscope-reorder")
@@ -531,7 +681,7 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
         # xunit1 retains the file attribute. Only the parent writes the Actions summary.
         summary = env.pop("GITHUB_STEP_SUMMARY", None)
         family = "xunit1" if summary else "xunit2"
-        cmd = [sys.executable, "-m", "pytest", "-q", *cache_args, "-o", "junit_family=" + family,
+        cmd = [py_exe, "-m", "pytest", "-q", *cache_args, "-o", "junit_family=" + family,
                "--junitxml=" + junit, "--maxfail=1000000", *xdist, *extra, *paths]
         try:
             os.remove(junit)
@@ -556,7 +706,7 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
         if allow_retry and not timed_out and not _has_xdist_worker_crash(init_errors):
             rc, timed_out = _retry_flaky(
                 ctx, r, rc, ok, log, t0, t,
-                lambda rj: [sys.executable, "-m", "pytest", "-q", "-o", "cache_dir=" + cache_dir_opt,
+                lambda rj: [py_exe, "-m", "pytest", "-q", "-o", "cache_dir=" + cache_dir_opt,
                             "-o", "junit_family=xunit2", "--lf", "--lfnf=none",
                             "--junitxml=" + rj, "--maxfail=1000000", *extra, *paths],
                 cwd or ROOT, env, name, retryable_rc=1,
@@ -572,9 +722,10 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
 
 def step_optional(ctx):
     r = Result("py-optional")
+    py_exe = ctx.python or sys.executable
     for mod, what in (("torch", "torch"),):
-        if not have_module(mod):
-            r.reason = "%s is not installed for %s (terminal/tools/dflash2 tests need torch)" % (what, sys.executable)
+        if not _ctx_have_module(ctx, mod):
+            r.reason = "%s is not installed for %s (terminal/tools/dflash2 tests need torch)" % (what, py_exe)
             return r
     return step_pytest("py-optional", ["terminal/tools/dflash2", "terminal/tools/trellis"], cwd=TERMINAL)(ctx)
 
@@ -584,6 +735,8 @@ def step_docs(ctx):
     r = Result("docs")
     log = ctx.scratch.path("docs.log")
     r.log = log
+    py_exe = ctx.python or sys.executable
+    env = _ctx_env(ctx, "docs")
     for label, script, args in (("links", "check_links.py", ()), ("release manifest", "release_manifest.py", ("--check",)),
                                 ("capability table", "capability_table.py", ("--check",)), ("bench results index", "bench_results_index.py", ("--check",)), ("settings register", "settings_register.py", ("--check",)),
                                 ("vendored ggml and gguf-py (engine/third_party/strata-ggml, strata-gguf-py)", "check_vendored.py", ())):
@@ -592,7 +745,7 @@ def step_docs(ctx):
             r.skipped += 1
             r.skips["%s: terminal/tools/%s is not in this checkout" % (label, script)] = 1
             continue
-        rc, secs = run_cmd([sys.executable, path, *args], ROOT, ctx.scratch.env(), ctx.timeout("docs"), log)
+        rc, secs = run_cmd([py_exe, path, *args], ROOT, env, ctx.timeout("docs"), log)
         r.seconds += secs
         if rc == 0:
             r.passed += 1
@@ -609,6 +762,7 @@ def step_docs(ctx):
 
 STEP_FUNCS = {
     "cmake-cpu": step_cmake,
+    "cpp-unit": step_cpp_unit,
     "py-tests": step_pytest("py-tests", ["terminal/tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
     "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], cwd=TERMINAL),
@@ -616,15 +770,143 @@ STEP_FUNCS = {
     "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], cwd=TERMINAL, dist="worksteal"),
     "docs": step_docs,
 }
+_DEFAULT_STEP_FUNCS = dict(STEP_FUNCS)
+
+
+_DOCS_SCRIPTS = frozenset({
+    "tools/check_links.py",
+    "tools/doc_pages.py",
+    "tools/release_manifest.py",
+    "tools/capability_table.py",
+    "tools/bench_results_index.py",
+    "tools/settings_register.py",
+    "tools/check_vendored.py",
+})
+
+
+def _is_test_py(relpath):
+    base = os.path.basename(relpath)
+    return base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py"))
+
+
+def select_changed_plan(changed_files, requested_steps, root=ROOT):
+    """Map changed repo-relative POSIX paths to (selected_steps, step_targets, cpp_targets, notes).
+
+    Fail-closed: unrecognized files trigger all requested Python/docs steps without narrowing, and
+    non-test edits within a suite run the entire suite rather than guessing test subsets.
+    """
+    if not changed_files:
+        return [], {}, None, ["no changed files"]
+
+    affected = set()
+    narrow_candidates = {"py-serve": [], "py-tools": [], "py-tests": [], "snapshot": []}
+    force_full = set()
+    notes = []
+
+    for raw in changed_files:
+        p = raw.strip().replace("\\", "/").lstrip("./")
+        if not p:
+            continue
+        if p in (".gitignore", "LICENSE") or p.startswith(".github/"):
+            continue
+        if p.startswith("docs/") or (p.endswith(".md") and "/" not in p) or p in _DOCS_SCRIPTS:
+            affected.add("docs")
+            if p.startswith("tools/"):
+                affected.add("py-tools")
+                force_full.add("py-tools")
+            continue
+        if p.startswith("terminal/serve/"):
+            affected.add("py-serve")
+            if _is_test_py(p) and os.path.isfile(os.path.join(root, p)):
+                narrow_candidates["py-serve"].append(p)
+            else:
+                force_full.add("py-serve")
+            continue
+        if p.startswith("terminal/tests/snapshot/"):
+            affected.add("snapshot")
+            if _is_test_py(p) and os.path.isfile(os.path.join(root, p)):
+                narrow_candidates["snapshot"].append(p)
+            else:
+                force_full.add("snapshot")
+            continue
+        if p.startswith("terminal/tests/"):
+            affected.add("py-tests")
+            if _is_test_py(p) and os.path.isfile(os.path.join(root, p)):
+                narrow_candidates["py-tests"].append(p)
+            else:
+                force_full.add("py-tests")
+            continue
+        if p.startswith(("terminal/tools/dflash2/", "terminal/tools/trellis/")):
+            affected.update({"py-optional", "py-tools"})
+            force_full.update({"py-optional", "py-tools"})
+            continue
+        if p.startswith("terminal/tools/") or p.startswith("tools/"):
+            affected.add("py-tools")
+            is_top_test = (
+                (p.startswith("terminal/tools/test_") and p.count("/") == 2)
+                or (p.startswith("tools/test_") and p.count("/") == 1)
+            )
+            if is_top_test and os.path.isfile(os.path.join(root, p)):
+                narrow_candidates["py-tools"].append(p)
+            else:
+                force_full.add("py-tools")
+            continue
+        if p in ("terminal/conftest.py",) or p.startswith("terminal/requirements"):
+            affected.update({"py-tests", "py-serve", "py-tools", "snapshot"})
+            force_full.update({"py-tests", "py-serve", "py-tools", "snapshot"})
+            continue
+        if p in ("terminal/setup.py", "terminal/strata.py", "terminal/polystrata.py") or p.startswith(("terminal/strata_cli/", "terminal/strata_control/")):
+            affected.update({"py-tests", "py-tools", "snapshot"})
+            force_full.update({"py-tests", "py-tools", "snapshot"})
+            continue
+        if p.startswith("engine/"):
+            if p == "engine/metal/setup_mac.py":
+                affected.add("py-tools")
+                force_full.add("py-tools")
+            if not p.startswith("engine/build/"):
+                affected.update({"cmake-cpu", "cpp-unit"})
+            continue
+        # Unknown path: fail closed across Python/docs steps.
+        affected.update({"py-tests", "py-serve", "py-tools", "snapshot", "docs"})
+        force_full.update({"py-tests", "py-serve", "py-tools", "snapshot"})
+        notes.append("unmapped path %s (fail-closed)" % p)
+
+    selected = [s for s in requested_steps if s in affected]
+    step_targets = {}
+    for step, files in narrow_candidates.items():
+        if step in selected and files and step not in force_full:
+            step_targets[step] = sorted(set(files))
+            notes.append("%s narrowed to %d test file(s)" % (step, len(step_targets[step])))
+
+    cpp_targets = None
+    if "cpp-unit" in selected:
+        ct, why = cpp_unit.targets_for_changed_cpp_files(changed_files, os.path.join(root, "engine"))
+        if ct == []:
+            selected = [s for s in selected if s != "cpp-unit"]
+        elif ct:
+            cpp_targets = tuple(ct)
+        notes.append("cpp-unit: " + why)
+
+    return selected, step_targets, cpp_targets, notes
 
 
 class Ctx:
     def __init__(self, scratch, scale, jobs=None, shard=None, retry_flakes=0, retry_flakes_max_failed=3,
-                 cmake_defines=()):
+                 cmake_defines=(), python=None, extra_path=None, dist="auto", parallel_steps=1,
+                 step_targets=None, cpp_targets=(), cpp_opt="Og", no_ccache=False, build_dir=None):
         self.scratch, self.scale, self.jobs, self.shard = scratch, scale, jobs, shard
         self.retry_flakes = retry_flakes
         self.retry_flakes_max_failed = retry_flakes_max_failed
         self.cmake_defines = tuple(cmake_defines or ())
+        self.python = python
+        self.extra_path = extra_path
+        self.dist = dist
+        self.parallel_steps = parallel_steps
+        self.step_targets = dict(step_targets) if step_targets else None
+        self.cpp_targets = tuple(cpp_targets or ())
+        self.cpp_opt = cpp_opt
+        self.no_ccache = no_ccache
+        self.build_dir = build_dir
 
     def timeout(self, name):
         return int(TIMEOUTS[name] * self.scale)
@@ -649,6 +931,28 @@ def table(results):
     return "\n".join(out)
 
 
+def _needs_cached_venv(want):
+    real_want = [s for s in want if STEP_FUNCS.get(s) is _DEFAULT_STEP_FUNCS.get(s)]
+    if not real_want:
+        return False, False
+    want_py = any(s in PYTEST_STEPS for s in real_want)
+    want_build = any(s in ("cmake-cpu", "cpp-unit") for s in real_want)
+    missing_py = want_py and (not have_module("pytest") or not have_module("xdist"))
+    missing_build = check_venv.needs_build_tools()
+    need_venv = missing_py or (want_build and missing_build)
+    return need_venv, missing_build
+
+
+def _run_one_step(step_name, ctx):
+    try:
+        return STEP_FUNCS[step_name](ctx)
+    except Exception as e:  # noqa: BLE001  a bug in this script is a failure, never a pass
+        r = Result(step_name)
+        r.status, r.reason = "failed", "tools/check itself failed: %r" % (e,)
+        r.failures.append(r.reason)
+        return r
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Strata fast checks (see the top of this file)")
     ap.add_argument("--only", help="comma list of steps")
@@ -661,6 +965,28 @@ def main(argv=None):
     ap.add_argument("--timeout-scale", type=float, default=1.0, help="multiply every step's timeout")
     ap.add_argument("--shard", help="I/N: split Python steps by file (two-way py-tests balances slow files, otherwise every N-th file)")
     ap.add_argument("--jobs", type=int, default=None, help="build/test parallelism (1 runs pytest in a single process)")
+    ap.add_argument("--dist", choices=("auto", "loadfile", "worksteal"), default="auto",
+                    help="pytest-xdist distribution mode (default: auto = worksteal locally for py-serve/py-tools/snapshot, loadfile in CI)")
+    par_grp = ap.add_mutually_exclusive_group()
+    par_grp.add_argument("--parallel-steps", dest="parallel_steps", action="store_true", default=None,
+                         help="run independent Python/docs steps concurrently (default: on locally, off in CI)")
+    par_grp.add_argument("--no-parallel-steps", dest="parallel_steps", action="store_false",
+                         help="run all selected steps sequentially")
+    venv_grp = ap.add_mutually_exclusive_group()
+    venv_grp.add_argument("--venv", dest="use_venv", action="store_true", default=None,
+                          help="force using the persistent cached check venv")
+    venv_grp.add_argument("--no-venv", dest="use_venv", action="store_false",
+                          help="never bootstrap a cached check venv; use the current Python only")
+    ap.add_argument("--venv-dir", help="override the cached check venv directory")
+    ap.add_argument("--changed", action="store_true",
+                    help="run only steps/tests affected by git changes against --changed-base (default: full suite)")
+    ap.add_argument("--changed-base", help="git base ref for --changed (default: origin/main -> main -> HEAD)")
+    ap.add_argument("--cpp-target", action="append", default=[], metavar="TARGET",
+                    help="specific C++ unit target(s) for --only cpp-unit (repeatable)")
+    ap.add_argument("--cpp-opt", choices=("O0", "Og", "O2"), default="Og",
+                    help="optimization level for --only cpp-unit (default: Og)")
+    ap.add_argument("--no-ccache", action="store_true", help="disable automatic ccache/sccache detection in cpp-unit")
+    ap.add_argument("--build-dir", help="persistent build directory for --only cpp-unit")
     ap.add_argument("--retry-flakes", type=int, default=0,
                     help="serially retry up to N times when at most --retry-flakes-max-failed tests fail (default: 0)")
     ap.add_argument("--retry-flakes-max-failed", type=int, default=3,
@@ -677,14 +1003,52 @@ def main(argv=None):
         if not sep or not key or key.startswith("-") or any(c.isspace() for c in key):
             ap.error("--cmake-define wants KEY=VALUE (got %r)" % (d,))
     if a.list:
-        for s in STEPS:
-            print("%-15s timeout %ds" % (s, TIMEOUTS[s]))
+        for s in ALL_STEPS:
+            tag = " (opt-in)" if s in OPTIONAL_STEPS else ""
+            print("%-15s timeout %ds%s" % (s, TIMEOUTS[s], tag))
         return 0
     want = [s.strip() for s in a.only.split(",")] if a.only else list(STEPS)
     for s in want + [x.strip() for x in (a.skip or "").split(",") if x.strip()]:
-        if s not in STEPS:
+        if s not in ALL_STEPS:
             ap.error("unknown step %r (try --list)" % s)
     want = [s for s in want if s not in [x.strip() for x in (a.skip or "").split(",")]]
+
+    step_targets = None
+    cpp_targets = tuple(a.cpp_target)
+    if a.changed:
+        cfiles, base_label = cpp_unit.git_changed_files(ROOT, a.changed_base)
+        if cfiles is None:
+            print("tools/check --changed: %s; falling back to all requested steps" % base_label, flush=True)
+        else:
+            sel, st_targets, ct_targets, notes = select_changed_plan(cfiles, want, ROOT)
+            note_str = ("; " + ", ".join(notes)) if notes else ""
+            print("tools/check --changed (base %s, %d file(s)): %s%s" % (
+                base_label, len(cfiles), ", ".join(sel) if sel else "none", note_str), flush=True)
+            want = sel
+            step_targets = st_targets or None
+            if not cpp_targets and ct_targets:
+                cpp_targets = ct_targets
+            if not want:
+                if a.json:
+                    with open(a.json, "w", encoding="utf-8") as f:
+                        json.dump([], f, indent=1)
+                return 0
+
+    python_exe = None
+    extra_path = None
+    venv_note = ""
+    if a.use_venv is not False:
+        need_auto, missing_build = _needs_cached_venv(want)
+        if a.use_venv is True or (not is_ci() and need_auto):
+            include_build = missing_build or any(s in ("cmake-cpu", "cpp-unit") for s in want)
+            vpy, vbin, vstatus = check_venv.ensure_check_venv(
+                ROOT, include_build=include_build, venv_dir=a.venv_dir, log_stream=sys.stdout,
+            )
+            if vpy:
+                python_exe = vpy
+                extra_path = vbin
+                venv_note = ", venv %s (%s)" % (os.path.dirname(vbin), vstatus)
+
     scratch = Scratch(a.scratch, a.keep)
     shard = None
     if a.shard:
@@ -692,21 +1056,42 @@ def main(argv=None):
         if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
             ap.error("--shard wants I/N with 1 <= I <= N, for example 2/4")
         shard = (int(m.group(1)), int(m.group(2)))
-    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, a.retry_flakes, a.retry_flakes_max_failed,
-              cmake_defines=a.cmake_define)
-    results = []
-    print("tools/check: %s, python %s, scratch %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), sys.version.split()[0], scratch.dir), flush=True)
+
+    parallel_candidates = [s for s in want if s in PARALLEL_SAFE_STEPS]
+    use_parallel = (
+        len(parallel_candidates) > 1
+        and a.jobs != 1
+        and (a.parallel_steps if a.parallel_steps is not None else not is_ci())
+    )
+    pcount = len(parallel_candidates) if use_parallel else 1
+
+    ctx = Ctx(
+        scratch, a.timeout_scale, a.jobs, shard, a.retry_flakes, a.retry_flakes_max_failed,
+        cmake_defines=a.cmake_define, python=python_exe, extra_path=extra_path,
+        dist=a.dist, parallel_steps=pcount, step_targets=step_targets,
+        cpp_targets=cpp_targets, cpp_opt=a.cpp_opt, no_ccache=a.no_ccache, build_dir=a.build_dir,
+    )
+    results_by_name = {}
+    t_wall0 = time.time()
+    print("tools/check: %s, python %s, scratch %s%s" % (
+        time.strftime("%Y-%m-%d %H:%M:%S"), sys.version.split()[0], scratch.dir, venv_note), flush=True)
     try:
-        for s in want:
+        serial_steps = [s for s in want if s not in PARALLEL_SAFE_STEPS] if use_parallel else list(want)
+        if use_parallel:
+            print("... parallel steps: %s" % ", ".join(parallel_candidates), flush=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(parallel_candidates)) as ex:
+                fut_map = {ex.submit(_run_one_step, s, ctx): s for s in parallel_candidates}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    s = fut_map[fut]
+                    r = fut.result()
+                    results_by_name[s] = r
+                    print("    %s %s (%dm%02ds)" % (s, r.status, *divmod(int(r.seconds), 60)), flush=True)
+        for s in serial_steps:
             print("... %s" % s, flush=True)
-            try:
-                r = STEP_FUNCS[s](ctx)
-            except Exception as e:  # noqa: BLE001  a bug in this script is a failure, never a pass
-                r = Result(s)
-                r.status, r.reason = "failed", "tools/check itself failed: %r" % (e,)
-                r.failures.append(r.reason)
+            r = _run_one_step(s, ctx)
             print("    %s %s" % (s, r.status), flush=True)
-            results.append(r)
+            results_by_name[s] = r
+        results = [results_by_name[s] for s in want]
         print()
         print(table(results))
         for r in results:
@@ -734,8 +1119,10 @@ def main(argv=None):
                 print("  %-14s %5d  %s" % (name, n, reason))
         nrun = [r for r in results if r.status == "not run"]
         failed = [r for r in results if r.status == "failed"]
-        print("\ncheck: %d passed, %d failed, %d not run (of %d steps)" % (
-            len([r for r in results if r.status == "passed"]), len(failed), len(nrun), len(results)))
+        wall_s = time.time() - t_wall0
+        print("\ncheck: %d passed, %d failed, %d not run (of %d steps) in %dm%02ds" % (
+            len([r for r in results if r.status == "passed"]), len(failed), len(nrun), len(results),
+            *divmod(int(wall_s), 60)))
         if a.json:
             with open(a.json, "w", encoding="utf-8") as f:
                 json.dump([r.row() for r in results], f, indent=1)
