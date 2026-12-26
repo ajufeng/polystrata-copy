@@ -54,11 +54,26 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+      - name: Cache runtime Python packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/py-pkg-cache
+          key: py-pkgs-${{ runner.os }}-py311-runtime-${{ hashFiles('terminal/requirements.txt') }}
+          restore-keys: |
+            py-pkgs-${{ runner.os }}-py311-runtime-
       - name: Install only pinned runtime requirements
         shell: bash
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/py-pkg-cache/uv
+          PIP_CACHE_DIR: ${{ runner.temp }}/py-pkg-cache/pip
         run: |
           python -m venv "$RUNNER_TEMP/strata-runtime-venv"
-          "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m pip install -r terminal/requirements.txt
+          venv_py="$RUNNER_TEMP/strata-runtime-venv/bin/python"
+          if command -v uv >/dev/null 2>&1; then
+            uv pip install --python "$venv_py" -r terminal/requirements.txt || "$venv_py" -m pip install -r terminal/requirements.txt
+          else
+            "$venv_py" -m pip install -r terminal/requirements.txt
+          fi
       - name: Check fake-engine serving without terminal packages
         shell: bash
         run: |

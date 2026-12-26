@@ -4,15 +4,16 @@ name: Checks
 # No GPU, no model and no download of weights.  The config snapshot has its own workflow (snapshot.yml)
 # and the backend compile checks theirs (backends.yml).  Run the same thing by hand:  python tools/check --only <step>
 # Three-tier trigger cadence so a burst of merges does not start a full Linux + Windows matrix for every commit:
-#   - pull_request: full Linux + Windows matrix
+#   - pull_request: path-scoped Linux + Windows matrix via fail-closed `changes` job
 #   - push to main: fast Linux smoke (cmake-cpu + py-tools) immediately after merge
-#   - schedule (nightly) / workflow_dispatch: full Linux + Windows matrix on main
+#   - schedule (nightly) / workflow_dispatch: full unconditional Linux + Windows matrix on main
 
 on:
   push:
     branches: [main]
     paths:
       - .github/workflows/check.yml
+      - .github/scripts/ci_changes.py
       - tools/check
       - tools/test_*.py
       - terminal/requirements*.txt
@@ -40,6 +41,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - .github/workflows/check.yml
+      - .github/scripts/ci_changes.py
       - tools/check
       - tools/test_*.py
       - terminal/requirements*.txt
@@ -76,6 +78,40 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
+      (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci')))
+    name: Classify PR changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cmake_cpu: ${{ steps.classify.outputs.cmake_cpu }}
+      py_tests: ${{ steps.classify.outputs.py_tests }}
+      py_serve: ${{ steps.classify.outputs.py_serve }}
+      py_tools: ${{ steps.classify.outputs.py_tools }}
+      ci_build: ${{ steps.classify.outputs.ci_build }}
+      summary: ${{ steps.classify.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          fetch-depth: 2
+          filter: blob:none
+      - name: Classify changed paths (fail-closed)
+        id: classify
+        run: |
+          python3 .github/scripts/ci_changes.py \
+            --event "${{ github.event_name }}" \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
   main-smoke:
     if: github.event_name == 'push'
     name: Main Smoke / Linux / ${{ matrix.name }}
@@ -89,19 +125,59 @@ jobs:
           - { name: cpu CMake preset, only: cmake-cpu }
           - { name: Python terminal/tools/, only: py-tools }
     steps:
-      - uses: actions/checkout@v4
+      - name: Check path filter
+        id: gate
+        shell: bash
+        run: |
+          run_step=true
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            case "${{ matrix.only }}" in
+              cmake-cpu) [ "${CI_RUN_CMAKE_CPU:-}" = "false" ] && run_step=false ;;
+              py-tests)  [ "${CI_RUN_PY_TESTS:-}" = "false" ] && run_step=false ;;
+              py-serve)  [ "${CI_RUN_PY_SERVE:-}" = "false" ] && run_step=false ;;
+              py-tools)  [ "${CI_RUN_PY_TOOLS:-}" = "false" ] && run_step=false ;;
+            esac
+          fi
+          echo "run=$run_step" >> "$GITHUB_OUTPUT"
+          if [ "$run_step" = "false" ]; then
+            echo "Skipped ${{ matrix.only }} for this PR (${CI_FILTER_SUMMARY:-path filter})."
+          fi
+      - if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: terminal/requirements*.txt
+      - name: Cache Python packages
+        if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/py-pkg-cache
+          key: py-pkgs-${{ runner.os }}-py312-${{ matrix.only == 'cmake-cpu' && 'build' || 'full' }}-${{ hashFiles('terminal/requirements*.txt') }}
+          restore-keys: |
+            py-pkgs-${{ runner.os }}-py312-${{ matrix.only == 'cmake-cpu' && 'build' || 'full' }}-
+            py-pkgs-${{ runner.os }}-py312-
       - name: Python packages
-        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+        if: ${{ steps.gate.outputs.run != 'false' }}
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/py-pkg-cache/uv
+          PIP_CACHE_DIR: ${{ runner.temp }}/py-pkg-cache/pip
+        run: |
+          if [ "${{ matrix.only }}" = "cmake-cpu" ]; then
+            req_args=(-r terminal/requirements-build.txt)
+          else
+            req_args=(-r terminal/requirements.txt -r terminal/requirements-dev.txt)
+          fi
+          if command -v uv >/dev/null 2>&1; then
+            uv pip install --system --python "$(command -v python)" "${req_args[@]}" || python -m pip install "${req_args[@]}"
+          else
+            python -m pip install "${req_args[@]}"
+          fi
       - name: Install ccache
         id: ccache
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         run: |
           sudo apt-get update
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends ccache
@@ -113,7 +189,7 @@ jobs:
           print("env_id=" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12])
           PY
       - name: Restore ccache
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         uses: actions/cache@v4
         with:
           path: .ccache
@@ -122,19 +198,26 @@ jobs:
             ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-
             ccache-cpu-linux-v1-
       - name: Reset ccache stats
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 1G
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_NOHASHDIR: '1'
+          CCACHE_COMPRESS: '1'
+          CCACHE_COMPRESSLEVEL: '1'
+          CCACHE_SLOPPINESS: pch_defines,time_macros,locale
         run: ccache -z
       - name: tools/check
+        if: ${{ steps.gate.outputs.run != 'false' }}
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 1G
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_NOHASHDIR: '1'
+          CCACHE_COMPRESS: '1'
+          CCACHE_COMPRESSLEVEL: '1'
+          CCACHE_SLOPPINESS: pch_defines,time_macros,locale
         run: |
           args=(--only "${{ matrix.only }}" --retry-flakes 1 --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json")
           if [ "${{ matrix.only }}" = "cmake-cpu" ]; then
@@ -142,14 +225,14 @@ jobs:
           fi
           python tools/check "${args[@]}"
       - name: ccache statistics
-        if: ${{ always() && matrix.only == 'cmake-cpu' }}
+        if: ${{ always() && steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         continue-on-error: true
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 1G
         run: command -v ccache >/dev/null && ccache -s || true
       - name: Logs
-        if: ${{ failure() }}
+        if: ${{ failure() && steps.gate.outputs.run != 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: check-main-smoke-${{ strategy.job-index }}
@@ -159,6 +242,7 @@ jobs:
           retention-days: 7
 
   linux:
+    needs: [changes]
     if: >-
       github.event_name != 'push' &&
       (github.event_name != 'pull_request' ||
@@ -168,6 +252,12 @@ jobs:
     name: Linux / ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      CI_RUN_CMAKE_CPU: ${{ needs.changes.outputs.cmake_cpu }}
+      CI_RUN_PY_TESTS: ${{ needs.changes.outputs.py_tests }}
+      CI_RUN_PY_SERVE: ${{ needs.changes.outputs.py_serve }}
+      CI_RUN_PY_TOOLS: ${{ needs.changes.outputs.py_tools }}
+      CI_FILTER_SUMMARY: ${{ needs.changes.outputs.summary }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -178,19 +268,59 @@ jobs:
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }
     steps:
-      - uses: actions/checkout@v4
+      - name: Check path filter
+        id: gate
+        shell: bash
+        run: |
+          run_step=true
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            case "${{ matrix.only }}" in
+              cmake-cpu) [ "${CI_RUN_CMAKE_CPU:-}" = "false" ] && run_step=false ;;
+              py-tests)  [ "${CI_RUN_PY_TESTS:-}" = "false" ] && run_step=false ;;
+              py-serve)  [ "${CI_RUN_PY_SERVE:-}" = "false" ] && run_step=false ;;
+              py-tools)  [ "${CI_RUN_PY_TOOLS:-}" = "false" ] && run_step=false ;;
+            esac
+          fi
+          echo "run=$run_step" >> "$GITHUB_OUTPUT"
+          if [ "$run_step" = "false" ]; then
+            echo "Skipped ${{ matrix.only }} for this PR (${CI_FILTER_SUMMARY:-path filter})."
+          fi
+      - if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: terminal/requirements*.txt
+      - name: Cache Python packages
+        if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/py-pkg-cache
+          key: py-pkgs-${{ runner.os }}-py312-${{ matrix.only == 'cmake-cpu' && 'build' || 'full' }}-${{ hashFiles('terminal/requirements*.txt') }}
+          restore-keys: |
+            py-pkgs-${{ runner.os }}-py312-${{ matrix.only == 'cmake-cpu' && 'build' || 'full' }}-
+            py-pkgs-${{ runner.os }}-py312-
       - name: Python packages
-        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+        if: ${{ steps.gate.outputs.run != 'false' }}
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/py-pkg-cache/uv
+          PIP_CACHE_DIR: ${{ runner.temp }}/py-pkg-cache/pip
+        run: |
+          if [ "${{ matrix.only }}" = "cmake-cpu" ]; then
+            req_args=(-r terminal/requirements-build.txt)
+          else
+            req_args=(-r terminal/requirements.txt -r terminal/requirements-dev.txt)
+          fi
+          if command -v uv >/dev/null 2>&1; then
+            uv pip install --system --python "$(command -v python)" "${req_args[@]}" || python -m pip install "${req_args[@]}"
+          else
+            python -m pip install "${req_args[@]}"
+          fi
       - name: Install ccache
         id: ccache
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         run: |
           sudo apt-get update
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends ccache
@@ -202,7 +332,7 @@ jobs:
           print("env_id=" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12])
           PY
       - name: Restore ccache
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         uses: actions/cache@v4
         with:
           path: .ccache
@@ -211,19 +341,26 @@ jobs:
             ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-
             ccache-cpu-linux-v1-
       - name: Reset ccache stats
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 1G
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_NOHASHDIR: '1'
+          CCACHE_COMPRESS: '1'
+          CCACHE_COMPRESSLEVEL: '1'
+          CCACHE_SLOPPINESS: pch_defines,time_macros,locale
         run: ccache -z
       - name: tools/check
+        if: ${{ steps.gate.outputs.run != 'false' }}
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 1G
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_NOHASHDIR: '1'
+          CCACHE_COMPRESS: '1'
+          CCACHE_COMPRESSLEVEL: '1'
+          CCACHE_SLOPPINESS: pch_defines,time_macros,locale
         run: |
           args=(--only "${{ matrix.only }}" --retry-flakes 1 --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json")
           if [ "${{ matrix.only }}" = "cmake-cpu" ]; then
@@ -231,14 +368,14 @@ jobs:
           fi
           python tools/check "${args[@]}"
       - name: ccache statistics
-        if: ${{ always() && matrix.only == 'cmake-cpu' }}
+        if: ${{ always() && steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         continue-on-error: true
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 1G
         run: command -v ccache >/dev/null && ccache -s || true
       - name: Logs
-        if: ${{ failure() }}
+        if: ${{ failure() && steps.gate.outputs.run != 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: check-linux-${{ strategy.job-index }}
@@ -248,6 +385,7 @@ jobs:
           retention-days: 7
 
   windows:
+    needs: [changes]
     if: >-
       github.event_name != 'push' &&
       (github.event_name != 'pull_request' ||
@@ -257,6 +395,12 @@ jobs:
     name: Windows / ${{ matrix.name }}
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      CI_RUN_CMAKE_CPU: ${{ needs.changes.outputs.cmake_cpu }}
+      CI_RUN_PY_TESTS: ${{ needs.changes.outputs.py_tests }}
+      CI_RUN_PY_SERVE: ${{ needs.changes.outputs.py_serve }}
+      CI_RUN_PY_TOOLS: ${{ needs.changes.outputs.py_tools }}
+      CI_FILTER_SUMMARY: ${{ needs.changes.outputs.summary }}
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -269,30 +413,91 @@ jobs:
           - { name: 'Python terminal/serve/', only: py-serve }
           - { name: 'Python terminal/tools/', only: py-tools }
     steps:
-      - uses: actions/checkout@v4
+      - name: Check path filter
+        id: gate
+        shell: bash
+        run: |
+          run_step=true
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            case "${{ matrix.only }}" in
+              cmake-cpu) [ "${CI_RUN_CMAKE_CPU:-}" = "false" ] && run_step=false ;;
+              py-tests)  [ "${CI_RUN_PY_TESTS:-}" = "false" ] && run_step=false ;;
+              py-serve)  [ "${CI_RUN_PY_SERVE:-}" = "false" ] && run_step=false ;;
+              py-tools)  [ "${CI_RUN_PY_TOOLS:-}" = "false" ] && run_step=false ;;
+            esac
+          fi
+          echo "run=$run_step" >> "$GITHUB_OUTPUT"
+          if [ "$run_step" = "false" ]; then
+            echo "Skipped ${{ matrix.only }} for this PR (${CI_FILTER_SUMMARY:-path filter})."
+          fi
+      - if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: terminal/requirements*.txt
+      - name: Cache Python packages
+        if: ${{ steps.gate.outputs.run != 'false' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\py-pkg-cache
+          key: py-pkgs-${{ runner.os }}-py312-${{ matrix.only == 'cmake-cpu' && 'build' || 'full' }}-${{ hashFiles('terminal/requirements*.txt') }}
+          restore-keys: |
+            py-pkgs-${{ runner.os }}-py312-${{ matrix.only == 'cmake-cpu' && 'build' || 'full' }}-
+            py-pkgs-${{ runner.os }}-py312-
       - name: Python packages
-        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+        if: ${{ steps.gate.outputs.run != 'false' }}
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}\py-pkg-cache\uv
+          PIP_CACHE_DIR: ${{ runner.temp }}\py-pkg-cache\pip
+        run: |
+          if ('${{ matrix.only }}' -eq 'cmake-cpu') {
+            $reqArgs = @('-r', 'terminal/requirements-build.txt')
+          } else {
+            $reqArgs = @('-r', 'terminal/requirements.txt', '-r', 'terminal/requirements-dev.txt')
+          }
+          $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+          if ($uvCmd) {
+            & $uvCmd.Source pip install --system --python (Get-Command python).Source @reqArgs
+            if ($LASTEXITCODE -ne 0) {
+              python -m pip install @reqArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            python -m pip install @reqArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Cache ccache binary
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ccache-bin
+          key: win-ccache-bin-v1-${{ runner.arch }}
       - name: Install ccache
         id: ccache
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         run: |
-          choco install ccache -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Prefer the real ccache.exe over Chocolatey's .NET shim to avoid per-TU shim overhead and rsp quoting issues.
-          $chocoRoot = if ($env:ChocolateyInstall) { $env:ChocolateyInstall } else { 'C:\ProgramData\chocolatey' }
-          $real = Get-ChildItem (Join-Path $chocoRoot 'lib\ccache*') -Recurse -Filter ccache.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($real) {
-            Add-Content -Path $env:GITHUB_PATH -Value $real.DirectoryName
-            $ver = & $real.FullName --version
+          $binDir = Join-Path $env:RUNNER_TEMP 'ccache-bin'
+          $cached = Join-Path $binDir 'ccache.exe'
+          if (Test-Path $cached) {
+            Add-Content -Path $env:GITHUB_PATH -Value $binDir
+            $ver = & $cached --version
           } else {
-            $ver = & ccache --version
+            choco install ccache -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # Prefer the real ccache.exe over Chocolatey's .NET shim to avoid per-TU shim overhead and rsp quoting issues.
+            $chocoRoot = if ($env:ChocolateyInstall) { $env:ChocolateyInstall } else { 'C:\ProgramData\chocolatey' }
+            $real = Get-ChildItem (Join-Path $chocoRoot 'lib\ccache*') -Recurse -Filter ccache.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($real) {
+              New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+              Copy-Item -Force $real.FullName $cached
+              Add-Content -Path $env:GITHUB_PATH -Value $binDir
+              $ver = & $cached --version
+            } else {
+              $ver = & ccache --version
+            }
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $ver | Select-Object -First 1
@@ -319,7 +524,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_OUTPUT -Value $envId
       - name: Restore ccache
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         uses: actions/cache@v4
         with:
           path: .ccache
@@ -328,23 +533,30 @@ jobs:
             ccache-cpu-win-v1-${{ steps.ccache.outputs.env_id }}-
             ccache-cpu-win-v1-
       - name: Reset ccache stats
-        if: ${{ matrix.only == 'cmake-cpu' }}
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         env:
           CCACHE_DIR: ${{ github.workspace }}\.ccache
           CCACHE_MAXSIZE: 1G
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_NOHASHDIR: '1'
+          CCACHE_COMPRESS: '1'
+          CCACHE_COMPRESSLEVEL: '1'
+          CCACHE_SLOPPINESS: pch_defines,time_macros,locale
         run: |
           (Get-Command ccache).Source
           ccache -z
       # tools/check finds Visual Studio's compiler itself (vcvars64.bat)
       # --timeout-scale 1.5: tests/ took 59m28s of its 60 minutes here on 2026-11-23 and timed out on the next run
       - name: tools/check
+        if: ${{ steps.gate.outputs.run != 'false' }}
         env:
           CCACHE_DIR: ${{ github.workspace }}\.ccache
           CCACHE_MAXSIZE: 1G
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_NOHASHDIR: '1'
+          CCACHE_COMPRESS: '1'
+          CCACHE_COMPRESSLEVEL: '1'
+          CCACHE_SLOPPINESS: pch_defines,time_macros,locale
         run: |
           $checkArgs = @(
             'tools/check',
@@ -368,14 +580,14 @@ jobs:
           }
           python @checkArgs
       - name: ccache statistics
-        if: ${{ always() && matrix.only == 'cmake-cpu' }}
+        if: ${{ always() && steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         continue-on-error: true
         env:
           CCACHE_DIR: ${{ github.workspace }}\.ccache
           CCACHE_MAXSIZE: 1G
         run: if (Get-Command ccache -ErrorAction SilentlyContinue) { ccache -s }
       - name: Logs
-        if: ${{ failure() }}
+        if: ${{ failure() && steps.gate.outputs.run != 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: check-windows-${{ strategy.job-index }}
