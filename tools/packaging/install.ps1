@@ -215,9 +215,7 @@ function Assert-SafeFeedUrl([string]$url) {
         return
     }
     if ($scheme -eq 'http') {
-        $h = $uri.Host.ToLowerInvariant()
-        $loopback = ($h -eq '127.0.0.1' -or $h -eq 'localhost' -or $h -eq '::1' -or $h -eq '[::1]')
-        if (-not $loopback -or $url -notmatch '(?i)^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$') {
+        if (-not $uri.IsLoopback -or $url -notmatch '(?i)^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$') {
             Die "refusing unsafe STRATA_FEED URL ($url): plaintext http:// is allowed only for loopback hosts (127.0.0.1, localhost, [::1]); use https://. Nothing was installed."
         }
         return
