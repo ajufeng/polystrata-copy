@@ -12737,6 +12737,41 @@ int64_t Engine::vram_total_mib() const {
     return mib + (next_ ? next_->vram_total_mib() : 0);
 }
 
+Engine::StateArenaTelemetry Engine::state_arena_telemetry() const {
+    StateArenaTelemetry t{};
+    int64_t env_park_vram = -1;
+    if (const char* v = std::getenv("STRATA_PARK_VRAM_MIB"); v && *v) {
+        char* end = nullptr;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (end != v && *end == '\0' && parsed >= 0) env_park_vram = static_cast<int64_t>(parsed);
+    }
+    t.kv_cow_active = (env_park_vram != 0) && supports_kv_cow_prefix();
+    t.basinkv_cow_active = supports_cow_prefix();
+    t.vram_cow_bytes = kv_cow_total_prefix_bytes();
+#if defined(STRATA_GPU_METAL)
+    t.is_unified = true;
+    t.total_vram_bytes = metal_system_ram_bytes();
+#else
+    t.is_unified = false;
+    const int64_t tot_mib = vram_total_mib();
+    t.total_vram_bytes = tot_mib > 0 ? (static_cast<uint64_t>(tot_mib) << 20) : 0;
+#endif
+    if (env_park_vram > 0) {
+        t.vram_park_mib = env_park_vram;
+    } else {
+        t.vram_park_mib = 0;
+    }
+
+    if (t.kv_cow_active || t.basinkv_cow_active || t.vram_park_mib > 0) {
+        t.tier = "vram_cow";
+    } else if (env_park_vram == 0) {
+        t.tier = "host_ram";
+    } else {
+        t.tier = "default";
+    }
+    return t;
+}
+
 std::string Engine::gpu_pci_bus_ids() const {
 #if defined(STRATA_USE_HIP) || (!defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL))
     std::vector<std::string> seen;
@@ -23947,6 +23982,22 @@ DispatchSummary Engine::collect_dispatch_summary(int batch_slots) {
                 st.reason = "disabled_by_env";
             }
 #endif
+        }
+        ds.paths.push_back(std::move(st));
+    }
+
+    // 8b. state_arena
+    {
+        DispatchPathState st{};
+        st.name = "state_arena";
+        const StateArenaTelemetry sa = state_arena_telemetry();
+        st.active = (sa.tier == "vram_cow" || sa.tier == "host_ram");
+        st.reason = sa.tier;
+        if (sa.vram_park_mib > 0) {
+            const std::string s = "park_vram_mib=" + std::to_string(sa.vram_park_mib);
+            join_detail(st.detail, s.c_str());
+        } else if (sa.tier == "host_ram") {
+            join_detail(st.detail, "park_vram_mib=0");
         }
         ds.paths.push_back(std::move(st));
     }

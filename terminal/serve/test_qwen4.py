@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -1239,6 +1240,274 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
                         for seq in (list(ids), tuple(ids)):
                             with self.subTest(qwen4=qwen4, n_turn_ids=len(turn_ids), n=len(ids), kind=type(seq)):
                                 self.assertEqual(svc._system_turn_end(seq), full_scan(svc, seq))
+
+
+class Qwen4SamePrefixAndDedupAdvertisementTests(unittest.TestCase):
+    """M0A-3: opt-in Qwen4 same-prefix dual-mode KV/GDN sharing and /health + /v1/status frame dedup advertisement."""
+
+    @classmethod
+    def setUpClass(cls):
+        b2u = ST.bytes_to_unicode()
+        specials = [
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+            "<think>", "</think>",
+            "<tool_call>", "</tool_call>",
+            "<tool_response>", "</tool_response>",
+        ]
+        cls.tok = ST.Tokenizer(
+            [b2u[b] for b in range(256)] + specials,
+            [],
+            [1] * 256 + [3] * len(specials),
+            pre="qwen4",
+            special_ids={"tokenizer.ggml.eos_token_id": 257},
+        )
+        cls.subset_tok = load_qwen4_subset_tokenizer()
+        cls.tpl = ChatTemplate(QWEN4_TPL)
+
+    def tearDown(self):
+        frontend.use_family(None)
+
+    def _make_svc(self, *, same_prefix: bool | None = None) -> Service:
+        svc = Service(MockEngine(self.tok, "ok", max_context=8192), self.tok, self.tpl, model_name="qwen4-35b-a3b")
+        if same_prefix is not None:
+            svc.qwen4_same_prefix = same_prefix
+        return svc
+
+    def test_config_and_env_precedence_and_effort_position_helpers(self):
+        q4_cfg = {"exe": "engine-poly/strata-poly", "arch": "qwen4exp", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_QWEN4_SAME_PREFIX", None)
+            self.assertFalse(S.parse_qwen4_same_prefix(q4_cfg))
+            self.assertEqual(S.effective_effort_position(q4_cfg), "start")
+            self.assertEqual(S.resolve_effort_end(q4_cfg, "strata-poly", self.tok, announce=False), (False, None))
+            self.assertFalse(S.model_settings(q4_cfg)["qwen4_same_prefix"])
+
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_SAME_PREFIX": "1"}):
+            self.assertTrue(S.parse_qwen4_same_prefix(q4_cfg))
+            self.assertEqual(S.effective_effort_position(q4_cfg), "end")
+            self.assertEqual(S.resolve_effort_end(q4_cfg, "strata-poly", self.tok, announce=False), (False, None))
+            self.assertTrue(S.model_settings(q4_cfg)["qwen4_same_prefix"])
+            # Explicit config false overrides env var
+            self.assertFalse(S.parse_qwen4_same_prefix({**q4_cfg, "qwen4_same_prefix": False}))
+            self.assertEqual(S.effective_effort_position({**q4_cfg, "qwen4_same_prefix": False}), "start")
+
+        # Config true overrides unset/0 env var; explicit effort_position="start" still respected
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_SAME_PREFIX": "0"}):
+            self.assertTrue(S.parse_qwen4_same_prefix({**q4_cfg, "qwen4_same_prefix": True}))
+            self.assertEqual(S.effective_effort_position({**q4_cfg, "qwen4_same_prefix": True}), "end")
+            self.assertEqual(
+                S.effective_effort_position({**q4_cfg, "qwen4_same_prefix": True, "effort_position": "start"}),
+                "start",
+            )
+            self.assertFalse(
+                S.model_settings({**q4_cfg, "qwen4_same_prefix": True, "effort_position": "start"})["qwen4_same_prefix"]
+            )
+            self.assertTrue(S.model_settings({**q4_cfg, "qwen4_same_prefix": True})["qwen4_same_prefix"])
+
+        with self.assertRaises(ValueError):
+            S.model_settings({**q4_cfg, "qwen4_same_prefix": "yes"})
+
+    def test_token_id_prefix_identity_between_off_and_low_when_opt_in_active(self):
+        msgs = [
+            {"role": "system", "content": "Be concise and accurate."},
+            {"role": "user", "content": "First step?"},
+            {"role": "assistant", "reasoning_content": "Inspect the active window.", "content": "Click OK."},
+            {"role": "user", "content": "Next step with literal </think> text?"},
+        ]
+
+        # Default OFF: off uses Message 0 `off.` while low uses `low.` (diverges early)
+        svc_off = self._make_svc(same_prefix=False)
+        self.assertEqual(svc_off.effective_effort_position(), "start")
+        default_off_ids = svc_off.encode_prompt(msgs, WEATHER_SCHEMA, {"enable_thinking": False})
+        default_low_ids = svc_off.encode_prompt(msgs, WEATHER_SCHEMA, {"enable_thinking": True, "reasoning_effort": "low"})
+        self.assertIn("Reasoning effort is set to off.", self.tok.decode(default_off_ids))
+        self.assertIn("Reasoning effort is set to low.", self.tok.decode(default_low_ids))
+        self.assertNotEqual(default_off_ids[:45], default_low_ids[:45])
+
+        # Opt-in ON (via env var as well as explicit attribute): 100% token-ID prefix identity up to <think>
+        svc = self._make_svc()
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_SAME_PREFIX": "1"}):
+            self.assertTrue(svc.qwen4_same_prefix)
+            self.assertEqual(svc.effective_effort_position(), "end")
+            self.assertEqual(svc.reasoning_effort_info()["effort_position"], "end")
+
+            for preserve in (None, False, True):
+                extra = {} if preserve is None else {"preserve_thinking": preserve}
+                with self.subTest(preserve=preserve):
+                    ids_low = svc.encode_prompt(
+                        msgs, WEATHER_SCHEMA, {"enable_thinking": True, "reasoning_effort": "low", **extra}
+                    )
+                    for off_kw in (
+                        {"enable_thinking": False},
+                        {"reasoning_effort": "off"},
+                        {"reasoning_effort": "none"},
+                        {"enable_thinking": False, "reasoning_effort": "high"},
+                    ):
+                        ids_off = svc.encode_prompt(msgs, WEATHER_SCHEMA, {**off_kw, **extra})
+                        close_tok = self.tok.encode("</think>", parse_special=True)
+                        self.assertEqual(ids_off[-len(close_tok):], close_tok)
+                        self.assertEqual(ids_off[:-len(close_tok)], ids_low)
+
+                        decoded_off = self.tok.decode(ids_off)
+                        self.assertIn("Reasoning effort is set to low.", decoded_off)
+                        self.assertNotIn("Reasoning effort is set to off.", decoded_off)
+                        self.assertTrue(decoded_off.endswith("<|im_start|>assistant\n<think></think>"))
+                        if preserve is False:
+                            self.assertNotIn("Inspect the active window.", decoded_off)
+                        else:
+                            self.assertIn("Inspect the active window.", decoded_off)
+
+                        # turn_key() points to the exact same assistant opener index for off and low
+                        fake_eng = type("E", (), {"turn_ids": svc.turn_ids, "effort_tail_ids": ()})()
+                        self.assertEqual(S.StrataEngine.turn_key(fake_eng, ids_off), S.StrataEngine.turn_key(fake_eng, ids_low))
+
+                    # add_generation_prompt=False is 100% token-identical between off and low
+                    hist_off = svc.encode_prompt(
+                        msgs, WEATHER_SCHEMA, {"enable_thinking": False, "add_generation_prompt": False, **extra}
+                    )
+                    hist_low = svc.encode_prompt(
+                        msgs, WEATHER_SCHEMA, {"enable_thinking": True, "reasoning_effort": "low", "add_generation_prompt": False, **extra}
+                    )
+                    self.assertEqual(hist_off, hist_low)
+                    self.assertFalse(self.tok.decode(hist_off).endswith("</think>"))
+
+                    # _head_prefix_ids stays consistent across off and low
+                    head_off = svc._head_prefix_ids(msgs[:1], WEATHER_SCHEMA, {"enable_thinking": False, **extra})
+                    head_low = svc._head_prefix_ids(msgs[:1], WEATHER_SCHEMA, {"reasoning_effort": "low", **extra})
+                    self.assertEqual(head_off, head_low)
+                    self.assertEqual(ids_low[:len(head_low)], head_low)
+
+            # high/xhigh keep their own effort banner
+            ids_high = svc.encode_prompt(msgs, WEATHER_SCHEMA, {"reasoning_effort": "high"})
+            self.assertIn("Reasoning effort is set to high.", self.tok.decode(ids_high))
+
+            # Also verify exact BPE subset tokenizer parity on real tiktoken merges
+            svc_sub = Service(MockEngine(self.subset_tok, "ok", max_context=8192), self.subset_tok, self.tpl, model_name="qwen4-35b-a3b")
+            sub_low = svc_sub.encode_prompt([{"role": "user", "content": "Hi"}], None, {"reasoning_effort": "low"})
+            sub_off = svc_sub.encode_prompt([{"role": "user", "content": "Hi"}], None, {"enable_thinking": False})
+            sub_close = self.subset_tok.encode("</think>", parse_special=True)
+            self.assertEqual(sub_off[-len(sub_close):], sub_close)
+            self.assertEqual(sub_off[:-len(sub_close)], sub_low)
+
+        # Exact prompt cache key isolates qwen4_same_prefix transitions (False <-> True)
+        svc_toggle = self._make_svc(same_prefix=False)
+        off_before = svc_toggle.encode_prompt(msgs, None, {"enable_thinking": False})
+        svc_toggle.qwen4_same_prefix = True
+        off_after = svc_toggle.encode_prompt(msgs, None, {"enable_thinking": False})
+        low_after = svc_toggle.encode_prompt(msgs, None, {"reasoning_effort": "low"})
+        self.assertNotEqual(off_before, off_after)
+        self.assertEqual(off_after[:-1], low_after)
+
+        # _render_qwen_cached direct path also aligns off with low and never double-closes </think>
+        svc_toggle._render_inc_cache.clear()
+        rc_low = svc_toggle._render_qwen_cached(msgs, WEATHER_SCHEMA, {"enable_thinking": True, "reasoning_effort": "low"}, True)
+        rc_off = svc_toggle._render_qwen_cached(msgs, WEATHER_SCHEMA, {"enable_thinking": False}, True)
+        self.assertEqual(rc_off, rc_low + "</think>")
+        self.assertEqual(
+            svc_toggle._render_qwen_cached(msgs, WEATHER_SCHEMA, {"enable_thinking": False}, False),
+            svc_toggle._render_qwen_cached(msgs, WEATHER_SCHEMA, {"reasoning_effort": "low"}, False),
+        )
+
+        class AlreadyClosedTemplate:
+            compact_think = True
+            _is_qwen4 = True
+            _has_last_query = False
+            caps = {"supports_tools": True, "supports_tool_calls": True, "supports_system_role": True}
+
+            def render(self, messages, tools=None, **kwargs):
+                eff = kwargs.get("reasoning_effort") or "high"
+                base = f"<|im_start|>system\nReasoning effort is set to {eff}.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
+                if kwargs.get("add_generation_prompt", True):
+                    return base + "<|im_start|>assistant\n<think></think>"
+                return base
+
+        svc_closed = Service(MockEngine(self.tok, "ok", max_context=8192), self.tok, AlreadyClosedTemplate(), model_name="qwen4-35b-a3b")
+        svc_closed.qwen4_same_prefix = True
+        rendered_closed = svc_closed.render_prompt([{"role": "user", "content": "Hi"}], None, {"enable_thinking": False})
+        self.assertTrue(rendered_closed.endswith("<think></think>"))
+        self.assertFalse(rendered_closed.endswith("</think></think>"))
+
+    def test_http_three_apis_same_prefix_and_health_dedup_advertisement(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=8192)
+        svc = Service(eng, tok, self.tpl, model_name="qwen4-35b-a3b")
+        svc.qwen4_same_prefix = True
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def req_json(method: str, path: str, body=None, headers=None):
+            data = None if body is None else json.dumps(body).encode("utf-8")
+            hdrs = {"Content-Type": "application/json", **(headers or {})} if body is not None else dict(headers or {})
+            r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, dict(resp.headers), json.loads(resp.read())
+
+        # 1. /health + /api/health + /v1/status frame dedup advertisement requires BOTH STRATA_VISION_PREENCODE=1 and api_key
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "0"}):
+            svc.api_key = ""
+            for ep in ("/health", "/api/health", "/v1/status"):
+                st, hdrs, payload = req_json("GET", ep)
+                self.assertEqual(st, 200)
+                self.assertFalse(payload["linger_frame_dedup"], ep)
+                self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None), ep)
+
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}):
+            svc.api_key = ""
+            st, hdrs, payload = req_json("GET", "/health")
+            self.assertEqual(st, 200)
+            self.assertFalse(payload["linger_frame_dedup"])
+            self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None))
+
+            # Text-only server (no vision encoder) must NOT advertise linger_frame_dedup even with api_key.
+            svc.api_key = "staging-key"
+            st, hdrs, payload = req_json("GET", "/health")
+            self.assertEqual(st, 200)
+            self.assertFalse(payload["linger_frame_dedup"])
+            self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None))
+
+            # Once vision is available, /health, /api/health, and /v1/status advertise linger_frame_dedup.
+            svc.has_vision = lambda: True
+            auth = {"Authorization": "Bearer staging-key"}
+            for ep in ("/health", "/api/health", "/v1/status"):
+                st, hdrs, payload = req_json("GET", ep, headers=auth if ep == "/v1/status" else None)
+                self.assertEqual(st, 200)
+                self.assertTrue(payload["linger_frame_dedup"], ep)
+                self.assertEqual(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None), "1", ep)
+            self.assertEqual(payload["reasoning_effort"]["effort_position"], "end")
+
+        # 2. All 3 APIs share exact token prefix up to <think> between off and low (with preserve_thinking=False honored)
+        svc.api_key = ""
+        msg = [{"role": "user", "content": "Hello"}]
+        for path, off_body, low_body in (
+            (
+                "/v1/chat/completions",
+                {"messages": msg, "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": False}},
+                {"messages": msg, "reasoning_effort": "low", "chat_template_kwargs": {"preserve_thinking": False}},
+            ),
+            (
+                "/v1/responses",
+                {"input": "Hello", "reasoning": {"effort": "off"}},
+                {"input": "Hello", "reasoning": {"effort": "low"}},
+            ),
+            (
+                "/v1/messages",
+                {"messages": msg, "max_tokens": 32, "thinking": {"type": "disabled"}},
+                {"messages": msg, "max_tokens": 32, "output_config": {"effort": "low"}},
+            ),
+        ):
+            with self.subTest(api=path):
+                eng.last_prompt = []
+                req_json("POST", path, off_body)
+                off_ids = list(eng.last_prompt)
+                eng.last_prompt = []
+                req_json("POST", path, low_body)
+                low_ids = list(eng.last_prompt)
+                close_len = len(tok.encode("</think>", parse_special=True))
+                self.assertEqual(off_ids[:-close_len], low_ids)
+                self.assertIn("Reasoning effort is set to low.", tok.decode(off_ids))
+                self.assertTrue(tok.decode(off_ids).endswith("<|im_start|>assistant\n<think></think>"))
 
 
 if __name__ == "__main__":

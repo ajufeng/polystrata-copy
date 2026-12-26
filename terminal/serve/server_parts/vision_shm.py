@@ -12,6 +12,7 @@ import ctypes
 import itertools
 import mmap
 import os
+import re
 import secrets
 import struct
 import sys
@@ -26,6 +27,206 @@ _LIVE_POSIX_SHM: set[str] = set()
 _POSIX_SHM_NAME_MAX = 30
 _MIN_POSIX_RAND_HEX = 4
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+MAX_INPUT_SHM_BYTES = 4 << 20
+MAX_PREFETCH_SHM_BYTES = 16 << 20
+MAX_PREFETCH_SHM_IMAGES = 16
+_SHM_NAME_TAIL_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
+_INPUT_SHM_POSIX_PREFIX = "/sv_in_"
+_INPUT_SHM_WIN_PREFIX = "Local\\sv_in_"
+_INPUT_SHM_SUFFIX_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+VISION_SHM_URI_PREFIX = "vision_shm://"
+
+
+def is_valid_shm_name(name: str, *, nt: bool | None = None) -> bool:
+    """Validate a cross-platform shared-memory segment name matching `strata::vision_shm::is_valid_shm_name`."""
+    if not isinstance(name, str) or not name or len(name) > 64:
+        return False
+    for ch in name:
+        if ord(ch) <= 0x20 or ch in (":", ","):
+            return False
+    is_nt = (os.name == "nt") if nt is None else bool(nt)
+    if is_nt:
+        if not name.startswith("Local\\") or len(name) <= 6:
+            return False
+        tail = name[6:]
+    else:
+        if len(name) > _POSIX_SHM_NAME_MAX or not name.startswith("/") or len(name) < 2:
+            return False
+        tail = name[1:]
+    if tail in (".", "..") or ".." in tail:
+        return False
+    return bool(_SHM_NAME_TAIL_RE.fullmatch(tail))
+
+
+def is_valid_input_shm_name(name: str, *, nt: bool | None = None) -> bool:
+    """Validate a producer-owned input staging segment name (strict `/sv_in_` or `Local\\sv_in_` namespace)."""
+    if not is_valid_shm_name(name, nt=nt):
+        return False
+    is_nt = (os.name == "nt") if nt is None else bool(nt)
+    prefix = _INPUT_SHM_WIN_PREFIX if is_nt else _INPUT_SHM_POSIX_PREFIX
+    if not name.startswith(prefix):
+        return False
+    suffix = name[len(prefix):]
+    return bool(suffix) and bool(_INPUT_SHM_SUFFIX_RE.fullmatch(suffix))
+
+
+def parse_vision_shm_url(
+    url: str,
+    *,
+    max_bytes: int = MAX_INPUT_SHM_BYTES,
+    nt: bool | None = None,
+) -> tuple[str, int, str, int | None, int | None]:
+    """Parse and validate `vision_shm://<name>?w=..&h=..&fmt=jpeg&len=..` -> `(name, len, fmt, w, h)`."""
+    if not isinstance(url, str) or not url.startswith(VISION_SHM_URI_PREFIX) or "#" in url:
+        raise ValueError("invalid vision_shm descriptor")
+    rest = url[len(VISION_SHM_URI_PREFIX):]
+    raw_name, has_q, raw_query = rest.partition("?")
+    name = urllib.parse.unquote(raw_name)
+    if not is_valid_input_shm_name(name, nt=nt):
+        raise ValueError("invalid vision_shm segment name")
+    if not has_q or not raw_query:
+        raise ValueError("vision_shm descriptor missing query parameters")
+    try:
+        pairs = urllib.parse.parse_qsl(raw_query, keep_blank_values=True, strict_parsing=True)
+    except ValueError as e:
+        raise ValueError(f"malformed vision_shm query: {e}") from None
+    params: dict[str, str] = {}
+    for key, val in pairs:
+        if key not in ("len", "fmt", "w", "h"):
+            raise ValueError(f"unexpected vision_shm query parameter: {key!r}")
+        if key in params:
+            raise ValueError(f"duplicate vision_shm query parameter: {key!r}")
+        params[key] = val
+    raw_len = params.get("len")
+    if not raw_len or not _POS_INT_RE.fullmatch(raw_len):
+        raise ValueError("vision_shm descriptor requires positive integer 'len'")
+    byte_len = int(raw_len)
+    if byte_len <= 0 or byte_len > max_bytes:
+        raise ValueError(f"vision_shm 'len' ({byte_len}) exceeds limit ({max_bytes})")
+    raw_fmt = params.get("fmt")
+    if raw_fmt is None:
+        fmt = "jpeg"
+    else:
+        fmt_low = raw_fmt.strip().lower()
+        if fmt_low == "jpg":
+            fmt = "jpeg"
+        elif fmt_low in ("jpeg", "png"):
+            fmt = fmt_low
+        else:
+            raise ValueError(f"unsupported vision_shm 'fmt': {raw_fmt!r}")
+    width: int | None = None
+    height: int | None = None
+    for dim_key in ("w", "h"):
+        raw_dim = params.get(dim_key)
+        if raw_dim is not None:
+            if not _POS_INT_RE.fullmatch(raw_dim):
+                raise ValueError(f"vision_shm '{dim_key}' must be a positive integer")
+            dim_val = int(raw_dim)
+            if dim_val <= 0 or dim_val > 16384:
+                raise ValueError(f"vision_shm '{dim_key}' ({dim_val}) out of bounds")
+            if dim_key == "w":
+                width = dim_val
+            else:
+                height = dim_val
+    return name, byte_len, fmt, width, height
+
+
+def validate_image_magic(data: bytes, fmt: str) -> None:
+    if fmt == "jpeg":
+        if len(data) < 4 or data[:2] != b"\xff\xd8":
+            raise ValueError("vision_shm payload is not a valid JPEG")
+        return
+    if fmt == "png":
+        if len(data) < 8 or data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("vision_shm payload is not a valid PNG")
+        return
+    raise ValueError(f"unsupported vision_shm format: {fmt!r}")
+
+
+def read_input_shm_bytes(
+    name: str,
+    byte_len: int,
+    *,
+    expected_fmt: str | None = None,
+    max_bytes: int = MAX_INPUT_SHM_BYTES,
+    nt: bool | None = None,
+) -> bytes:
+    """Open producer-owned shared memory read-only, read `byte_len` bytes safely, and close without unlinking."""
+    if not is_valid_input_shm_name(name, nt=nt):
+        raise ValueError("invalid vision_shm segment name")
+    if not isinstance(byte_len, int) or isinstance(byte_len, bool) or byte_len <= 0 or byte_len > max_bytes:
+        raise ValueError("invalid vision_shm byte length")
+    is_nt = (os.name == "nt") if nt is None else bool(nt)
+    if is_nt:
+        if os.name != "nt":
+            raise ValueError("Windows shared memory unavailable on non-Windows host")
+        h = _OpenFileMappingW(_FILE_MAP_READ, False, name)
+        if not h:
+            raise ValueError("vision_shm segment unavailable")
+        try:
+            ptr = _MapViewOfFile(h, _FILE_MAP_READ, 0, 0, byte_len)
+            if not ptr:
+                raise ValueError("vision_shm segment unreadable")
+            try:
+                data = ctypes.string_at(ptr, byte_len)
+            finally:
+                _UnmapViewOfFile(ptr)
+        finally:
+            _CloseHandle(h)
+    else:
+        if os.name == "nt" or _posix_lib is None:
+            raise ValueError("POSIX shm_open unavailable")
+        fd = _posix_lib.shm_open(name.encode("utf-8"), os.O_RDONLY)
+        if fd < 0:
+            raise ValueError("vision_shm segment unavailable")
+        try:
+            st = os.fstat(fd)
+            if st.st_size < byte_len:
+                raise ValueError("vision_shm segment size mismatch")
+            if sys.platform.startswith("linux"):
+                # On Linux, os.pread avoids mmap SIGBUS TOCTOU if the producer truncates/reuses a ring slot.
+                chunks = []
+                remaining = byte_len
+                offset = 0
+                while remaining > 0:
+                    try:
+                        chunk = os.pread(fd, remaining, offset)
+                    except OSError:
+                        raise ValueError("vision_shm segment unreadable") from None
+                    if not chunk:
+                        raise ValueError("vision_shm segment size mismatch")
+                    chunks.append(chunk)
+                    offset += len(chunk)
+                    remaining -= len(chunk)
+                data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            else:
+                # macOS Darwin shm_open Mach fds do not support pread(), and Darwin ftruncate cannot shrink.
+                try:
+                    mm = mmap.mmap(fd, byte_len, mmap.MAP_SHARED, mmap.PROT_READ)
+                except (OSError, ValueError):
+                    raise ValueError("vision_shm segment unreadable") from None
+                try:
+                    data = mm[:byte_len]
+                finally:
+                    mm.close()
+        finally:
+            os.close(fd)
+    if expected_fmt is not None:
+        validate_image_magic(data, expected_fmt)
+    return data
+
+
+def read_input_shm_url(
+    url: str,
+    *,
+    max_bytes: int = MAX_INPUT_SHM_BYTES,
+    nt: bool | None = None,
+) -> tuple[bytes, str, int | None, int | None]:
+    """Parse `vision_shm://...` descriptor and read raw image bytes zero-copy read-only."""
+    name, byte_len, fmt, width, height = parse_vision_shm_url(url, max_bytes=max_bytes, nt=nt)
+    data = read_input_shm_bytes(name, byte_len, expected_fmt=fmt, max_bytes=max_bytes, nt=nt)
+    return data, fmt, width, height
 
 
 def shm_enabled() -> bool:

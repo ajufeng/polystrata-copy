@@ -9586,3 +9586,321 @@ class StrataPinEphemeralCache(unittest.TestCase):
                                side_effect=ValueError("No user query found in messages.")):
             prefix_ids = self.svc.resolve_pin_prefix(messages, None, {}, ids, anchor=None)
         self.assertEqual(prefix_ids, list(ids[:expected_end]))
+
+
+class M21LoadsPinAndStateArenaTests(unittest.TestCase):
+    """M2-1: GET /v1/loads, multimodal pre-screenshot strata_prefix/strata_pin, and VRAM-tiered state arena."""
+
+    def _start_http(self, svc):
+        httpd = serve(svc, "127.0.0.1", 0)
+        port = httpd.server_address[1]
+        return httpd, f"http://127.0.0.1:{port}"
+
+    def _get(self, url: str, headers: dict | None = None):
+        req = urllib.request.Request(url, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def _post(self, url: str, body: dict, headers: dict | None = None):
+        hdrs = {"Content-Type": "application/json", **(headers or {})}
+        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def test_v1_loads_auth_and_state_transitions(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.api_key = "secret-k"
+        httpd, base = self._start_http(svc)
+        try:
+            st_unauth, _ = self._get(base + "/v1/loads")
+            self.assertEqual(st_unauth, 401)
+            st_bad, _ = self._get(base + "/v1/loads", {"Authorization": "Bearer wrong"})
+            self.assertEqual(st_bad, 401)
+
+            st_ok, body = self._get(base + "/v1/loads", {"Authorization": "Bearer secret-k"})
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(body["in_flight"], 0)
+            self.assertEqual(body["queued"], 0)
+            self.assertIs(body["busy"], False)
+            self.assertIs(body["idle"], True)
+            self.assertEqual(body["slots"], [{"id": 0, "phase": "idle", "is_processing": False}])
+
+            with svc.status_lock:
+                svc.status["busy"] = True
+                svc.status["first_token"] = None
+            st_pre, body_pre = self._get(base + "/v1/loads", {"x-api-key": "secret-k"})
+            self.assertEqual(st_pre, 200)
+            self.assertIs(body_pre["idle"], False)
+            self.assertIs(body_pre["busy"], True)
+            self.assertEqual(body_pre["in_flight"], 1)
+            self.assertEqual(body_pre["slots"], [{"id": 0, "phase": "prefilling", "is_processing": True}])
+
+            with svc.status_lock:
+                svc.status["first_token"] = time.time()
+            _, body_gen = self._get(base + "/v1/loads", {"Authorization": "Bearer secret-k"})
+            self.assertIs(body_gen["idle"], False)
+            self.assertEqual(body_gen["slots"], [{"id": 0, "phase": "generating", "is_processing": True}])
+
+            with svc.status_lock:
+                svc.status["busy"] = False
+                svc.status["first_token"] = None
+                svc.status["queued"] = 1
+            _, body_q = self._get(base + "/v1/loads", {"Authorization": "Bearer secret-k"})
+            self.assertEqual(body_q["queued"], 1)
+            self.assertIs(body_q["idle"], False)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_multimodal_resolve_prefix_and_pin_preserve_embeddings(self):
+        tok = ByteTokenizer()
+        with tempfile.TemporaryDirectory() as d:
+            class RecordingEngine(MockEngine):
+                def __init__(self):
+                    super().__init__(tok, "ok", max_context=CTX)
+                    self.pinned_calls = []
+                    self.gen_calls = []
+
+                def pin_cur(self, name, resident="ram", path=None):
+                    self.pinned_calls.append((name, resident))
+                    return {"tokens": 20, "bytes": 1280, "ms": 0.5}
+
+                def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, **kw):
+                    self.gen_calls.append({
+                        "len": len(ids),
+                        "max_new": max_new,
+                        "prefill_only": prefill_only,
+                        "embeddings": embeddings,
+                        "strata_prefix": sampling.get("strata_prefix"),
+                    })
+                    if prefill_only:
+                        return (x for x in ())
+                    return super().generate(ids, max_new, sampling, cancel, embeddings=embeddings, **kw)
+
+            eng = RecordingEngine()
+            vis = ImageMarkers.FakeVision(d)
+            svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+
+            # 1. Prefix slice WITHOUT images succeeds and keeps self.embeddings populated.
+            msgs_ok = [
+                {"role": "system", "content": "System rules before screenshot."},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Click OK"},
+                    {"type": "image", "source": "screen.png"},
+                ]},
+            ]
+            req_pfx = {"strata_prefix": {"messages": 1}}
+            ids_pfx, _, _ = svc.prepare(msgs_ok, None, {}, 16, req=req_pfx)
+            self.assertIn("tokens", req_pfx["strata_prefix"])
+            self.assertGreater(req_pfx["strata_prefix"]["tokens"], 0)
+            self.assertIsNotNone(svc.embeddings.path)
+            svc.drop_embeddings()
+
+            # 2. Prefix slice WITH images is ignored cleanly.
+            msgs_img_head = [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Turn 0 img"},
+                    {"type": "image", "source": "screen0.png"},
+                ]},
+                {"role": "user", "content": "Follow-up"},
+            ]
+            req_bad_pfx = {"strata_prefix": {"messages": 1}}
+            with contextlib.redirect_stdout(io.StringIO()):
+                svc.prepare(msgs_img_head, None, {}, 16, req=req_bad_pfx)
+            self.assertEqual(req_bad_pfx["strata_prefix"], {})
+            svc.drop_embeddings()
+
+            # 3. strata_pin rejects when leading system slice has images, succeeds when only later turns have images.
+            msgs_sys_img = [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "Sys"},
+                    {"type": "image", "source": "bad.png"},
+                ]},
+                {"role": "user", "content": "hi"},
+            ]
+            with self.assertRaisesRegex(ValueError, "pinned prefix contains images"):
+                svc.resolve_pin_prefix(msgs_sys_img, None, {}, [1, 2, 3, 4], has_images=True)
+            with self.assertRaises(ValueError):
+                svc.prepare(msgs_sys_img, None, {}, 16, req={"strata_pin": {"name": "bad_sys", "resident": "ram"}})
+            svc.drop_embeddings()
+
+            # 3b. strata_pin with prefill_only=True and trailing user images skips vision encoding cleanly.
+            vis_encode_calls = []
+            orig_enc = vis.encode
+            vis.encode = lambda src: (vis_encode_calls.append(src), orig_enc(src))[1]
+            try:
+                req_pre_only = {"strata_pin": {"name": "turn0_preonly", "resident": "ram", "prefill_only": True}}
+                _, _, mn_pre = svc.prepare(msgs_ok, None, {}, 16, req=req_pre_only)
+                self.assertEqual(mn_pre, 0)
+                self.assertEqual(vis_encode_calls, [], "prefill_only strata_pin must not encode trailing images")
+                self.assertGreater(len(req_pre_only["_strata_pin_resolved"]["prefix_ids"]), 0)
+            finally:
+                vis.encode = orig_enc
+
+            # 4. End-to-end multimodal POST /v1/chat/completions with strata_pin pins Turn-0 AND keeps embeddings!
+            httpd, base = self._start_http(svc)
+            try:
+                st, body = self._post(base + "/v1/chat/completions", {
+                    "model": "test",
+                    "max_tokens": 8,
+                    "messages": [
+                        {"role": "system", "content": "System rules before screenshot."},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": "Look at screenshot"},
+                            {"type": "image_url", "image_url": {"url": "screen1.png"}},
+                        ]},
+                    ],
+                    "strata_pin": {"name": "turn0", "resident": "ram", "prefill_only": False},
+                })
+                self.assertEqual(st, 200, body)
+                self.assertEqual(eng.pinned_calls, [("turn0", "ram")])
+                # First generate() is prefill_only for pin_prefix (no embeddings); second is the multimodal completion (with embeddings!).
+                self.assertEqual(len(eng.gen_calls), 2)
+                self.assertTrue(eng.gen_calls[0]["prefill_only"])
+                self.assertIsNone(eng.gen_calls[0]["embeddings"])
+                self.assertFalse(eng.gen_calls[1]["prefill_only"])
+                self.assertIsNotNone(eng.gen_calls[1]["embeddings"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_poly_state_arena_tiering_and_v1_status(self):
+        from serve.server import child_env
+        from serve.server_parts.engines import (
+            configure_poly_state_arena_env,
+            poly_state_arena_args,
+            poly_state_arena_policy,
+        )
+
+        # Stock strata-poly config WITHOUT opt-in state_arena must keep child_env 100% untouched
+        # and NEVER invoke _cuda_gpu_total_mib / nvidia-smi.
+        with mock.patch("serve.server._cuda_gpu_total_mib", side_effect=AssertionError("must not probe nvidia-smi on stock config")):
+            for stock_cfg in (
+                {"exe": "strata-poly", "args": ["--model", "m.gguf"]},
+                {"exe": "strata-poly", "backend": "cuda", "args": ["--model", "m.gguf"]},
+                {"exe": "strata-poly", "backend": "hip", "args": ["--model", "m.gguf"]},
+            ):
+                env_stock = child_env(stock_cfg)
+                self.assertNotIn("STRATA_METAL_KV_COW", env_stock)
+                self.assertNotIn("STRATA_POLY_CUDA_KV_COW", env_stock)
+                self.assertNotIn("STRATA_PARK_VRAM_MIB", env_stock)
+                self.assertNotIn("STRATA_PARK_ASYNC", env_stock)
+
+        # configure_poly_state_arena_env without explicit opt-in is a strict no-op.
+        env_noop = {}
+        pol_noop = configure_poly_state_arena_env(env_noop, {"exe": "strata-poly"}, unified_ram_mib=128 * 1024,
+                                                  backend="metal", platform_name="darwin")
+        self.assertEqual(pol_noop, {"enabled": False, "tier": "default"})
+        self.assertEqual(env_noop, {})
+
+        # >= 48 GiB Apple Silicon UMA (M5 64 GiB / 128 GiB) when opted in via state_arena=True
+        p_m5_64 = poly_state_arena_policy({"exe": "strata-poly", "state_arena": True, "basinkv": True},
+                                          unified_ram_mib=64 * 1024, backend="metal", platform_name="darwin")
+        self.assertEqual(p_m5_64["tier"], "vram_cow")
+        self.assertTrue(p_m5_64["kv_cow"])
+        self.assertEqual(p_m5_64["vram_park_mib"], 4096)
+        env_m5 = {}
+        configure_poly_state_arena_env(env_m5, {"exe": "strata-poly", "state_arena": True}, unified_ram_mib=128 * 1024,
+                                       backend="metal", platform_name="darwin")
+        self.assertEqual(env_m5["STRATA_METAL_KV_COW"], "1")
+        self.assertEqual(env_m5["STRATA_PARK_VRAM_MIB"], "4096")
+        self.assertNotIn("STRATA_PARK_ASYNC", env_m5)
+
+        # >= 48 GiB CUDA server GPU (80 GiB) when opted in
+        env_h200 = {}
+        configure_poly_state_arena_env(env_h200, {"exe": "strata-poly", "backend": "cuda", "state_arena": True},
+                                       vram_mib=80 * 1024, backend="cuda", platform_name="linux")
+        self.assertEqual(env_h200["STRATA_POLY_CUDA_KV_COW"], "1")
+        self.assertEqual(env_h200["STRATA_PARK_VRAM_MIB"], "4096")
+
+        # 8-24 GiB discrete GPU when opted in keeps VRAM parking off (host_ram tier) without fake STRATA_PARK_ASYNC
+        for vram in (8 * 1024, 16 * 1024, 24 * 1024):
+            env_low = {}
+            pol = configure_poly_state_arena_env(env_low, {"exe": "strata-poly", "backend": "cuda", "state_arena": True},
+                                                 vram_mib=vram, backend="cuda", platform_name="linux")
+            self.assertEqual(pol["tier"], "host_ram")
+            self.assertEqual(env_low["STRATA_PARK_VRAM_MIB"], "0")
+            self.assertNotIn("STRATA_PARK_ASYNC", env_low)
+            self.assertNotIn("STRATA_POLY_CUDA_KV_COW", env_low)
+            self.assertNotIn("STRATA_METAL_KV_COW", env_low)
+
+        # Explicit user KV-CoW opt-in on < 48 GiB is NOT silently broken by STRATA_PARK_VRAM_MIB=0
+        env_explicit_cow = {"STRATA_POLY_CUDA_KV_COW": "1"}
+        configure_poly_state_arena_env(env_explicit_cow, {"exe": "strata-poly", "backend": "cuda", "state_arena": True},
+                                       vram_mib=24 * 1024, backend="cuda", platform_name="linux")
+        self.assertNotIn("STRATA_PARK_VRAM_MIB", env_explicit_cow)
+
+        # Explicit user STRATA_PARK_VRAM_MIB override is preserved
+        env_custom = {"STRATA_PARK_VRAM_MIB": "0"}
+        configure_poly_state_arena_env(env_custom, {"exe": "strata-poly", "state_arena": True}, unified_ram_mib=64 * 1024,
+                                       backend="metal", platform_name="darwin")
+        self.assertEqual(env_custom["STRATA_PARK_VRAM_MIB"], "0")
+
+        # Opt-in BasinKV / state_arena spawn flags
+        flags_hi = poly_state_arena_args({"exe": "strata-poly", "basinkv": True, "state_arena": True},
+                                         ["--model", "m.gguf"], unified_ram_mib=64 * 1024,
+                                         backend="metal", platform_name="darwin")
+        self.assertEqual(flags_hi, ["--basinkv-pool-mib", "4096", "--conversation-cache-mib", "4096",
+                                    "--shared-prefix-mib", "2048"])
+        flags_lo = poly_state_arena_args({"exe": "strata-poly", "basinkv": True, "state_arena": True},
+                                         ["--model", "m.gguf"], vram_mib=16 * 1024,
+                                         backend="cuda", platform_name="linux")
+        self.assertEqual(flags_lo, ["--conversation-cache-mib", "4096"])
+
+        # Non-State-Arena basinkv=True must NOT inject --basinkv-pool-mib (prevents Inkling 2 / HIP / generic regression)
+        self.assertEqual(
+            poly_state_arena_args({"exe": "strata-poly", "basinkv": True}, ["--model", "m.gguf"],
+                                  vram_mib=80 * 1024, backend="cuda", platform_name="linux"),
+            [],
+        )
+        # Even with state_arena=True, Inkling 2 and HIP/SYCL backends must NEVER receive --basinkv-pool-mib
+        flags_inkling2 = poly_state_arena_args(
+            {"exe": "strata-poly", "basinkv": True, "state_arena": True},
+            ["--model", "Inkling2-35B.gguf"],
+            vram_mib=80 * 1024, backend="cuda", platform_name="linux",
+        )
+        self.assertNotIn("--basinkv-pool-mib", flags_inkling2)
+        flags_hip = poly_state_arena_args(
+            {"exe": "strata-poly", "basinkv": True, "state_arena": True, "backend": "hip"},
+            ["--model", "qwen4.gguf"],
+            vram_mib=80 * 1024, backend="hip", platform_name="linux",
+        )
+        self.assertNotIn("--basinkv-pool-mib", flags_hip)
+
+        # Default engine_args without opt-in flags stays byte-identical
+        self.assertEqual(engine_args({"exe": "strata-poly", "args": ["--model", "m.gguf"]}), ["--model", "m.gguf"])
+        self.assertEqual(
+            engine_args({"exe": "strata-poly", "basinkv": True, "args": ["--model", "Inkling2.gguf"]}),
+            ["--model", "Inkling2.gguf", "--basinkv"],
+        )
+
+        # GET /v1/status omits state_arena for non-poly engines, surfaces it for strata-poly, and gates vision_shm on loopback
+        tok = ByteTokenizer()
+        eng_classic = MockEngine(tok, "ok", max_context=CTX)
+        eng_classic.spawn = ("strata", ["--model", "m.gguf"], ".", None, {}, False, None)
+        eng_classic.info = {"version": "0.1.66"}
+        svc_classic = Service(eng_classic, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertNotIn("state_arena", svc_classic.v1_status())
+
+        eng = MockEngine(tok, "ok", max_context=CTX)
+        eng.spawn = ("strata-poly", ["--model", "m.gguf", "--conversation-cache-mib", "4096"], ".", None,
+                     {"STRATA_METAL_KV_COW": "1", "STRATA_PARK_VRAM_MIB": "4096"}, False, None)
+        eng.info = {"version": "0.1.66", "sessions": 1, "kv_cow": 1, "conversation_cache_mib": 4096, "shared_prefix_mib": 2048}
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.api_key = "k"
+        st = svc.v1_status()
+        self.assertIn("state_arena", st)
+        self.assertEqual(st["state_arena"]["tier"], "vram_cow")
+        self.assertEqual(st["state_arena"]["vram_park_mib"], 4096)
+        self.assertTrue(st["state_arena"]["kv_cow"])
+        self.assertEqual(st["state_arena"]["conversation_cache_mib"], 4096)
+        self.assertEqual(st["state_arena"]["shared_prefix_mib"], 2048)
+        self.assertFalse(svc.v1_status(loopback=False)["vision_shm"])

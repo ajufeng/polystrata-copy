@@ -3913,5 +3913,664 @@ class SharedPrefixTokCacheTests(unittest.TestCase):
         self.assertEqual(svc_can._shared_prefix_inflight, {})
 
 
+class ParallelLoadsEndpointTests(unittest.TestCase):
+    """M2-1: GET /v1/loads across --parallel batch slots."""
+
+    def test_v1_loads_reports_batch_slot_phases_and_idle(self):
+        tok = ByteTokenizer()
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "fake_batch.py"
+            script.write_text(FAKE_BATCH, encoding="utf-8")
+            real_popen = server.subprocess.Popen
+            with mock.patch.object(
+                server.subprocess, "Popen",
+                lambda cmd, **kw: real_popen([sys.executable, str(script), *cmd[1:]], **kw),
+            ):
+                eng = StrataEngine("strata", ["--batch", "2"], cwd=d)
+            svc = Service(eng, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+            svc.api_key = "k"
+            httpd = serve(svc, port=0)
+            port = httpd.server_address[1]
+            try:
+                def get_loads():
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/loads",
+                        headers={"Authorization": "Bearer k"},
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        return r.status, json.loads(r.read().decode("utf-8"))
+
+                code, body = get_loads()
+                self.assertEqual(code, 200)
+                self.assertTrue(body["idle"])
+                self.assertEqual(body["in_flight"], 0)
+                self.assertEqual(body["queued"], 0)
+                self.assertEqual(len(body["slots"]), 2)
+                self.assertTrue(all(sl["phase"] == "idle" and not sl["is_processing"] for sl in body["slots"]))
+
+                # Simulate an active generating slot and verify idle becomes False immediately.
+                eng.slot_live[0] = {"state": "decoding", "prompt_tokens": 128, "generated": 4, "first_token": time.time()}
+                with svc.status_lock:
+                    svc.live_reqs[1] = ({"busy": True}, [])
+                    svc.status["busy"] = True
+                try:
+                    _, busy_body = get_loads()
+                    self.assertFalse(busy_body["idle"])
+                    self.assertEqual(busy_body["in_flight"], 1)
+                    self.assertTrue(busy_body["busy"])
+                    self.assertEqual(busy_body["slots"][0], {"id": 0, "phase": "generating", "is_processing": True})
+                    self.assertEqual(busy_body["slots"][1], {"id": 1, "phase": "idle", "is_processing": False})
+                finally:
+                    eng.slot_live[0] = None
+                    with svc.status_lock:
+                        svc.live_reqs.clear()
+                        svc.status["busy"] = False
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                eng.close()
+
+
+class ParallelPriorityPreemptionTests(FakeEngineCase):
+    """M3-1: X-Skydive-Priority parsing, priority queue ordering, and foreground BYIELD/slot preemption."""
+
+    def _stream_chat_ttft(self, text: str, *, priority: str | None = None, body_priority: str | None = None,
+                          max_tokens: int = 32) -> tuple[float, str]:
+        body = {
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": max_tokens,
+            "reasoning_effort": "none",
+            "stream": True,
+        }
+        if body_priority is not None:
+            body["priority"] = body_priority
+        headers = {"Content-Type": "application/json"}
+        if priority is not None:
+            headers["X-Skydive-Priority"] = priority
+        req = urllib.request.Request(
+            self.base + "/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers=headers,
+        )
+        t0 = time.monotonic()
+        ttft = None
+        parts: list[str] = []
+        with urllib.request.urlopen(req, timeout=60) as r:
+            for raw in r:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data: "):
+                    continue
+                payload = line[6:]
+                if payload == "[DONE]":
+                    break
+                chunk = json.loads(payload)
+                delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
+                tok = delta.get("content")
+                if tok:
+                    if ttft is None:
+                        ttft = time.monotonic() - t0
+                    parts.append(tok)
+        self.assertIsNotNone(ttft, "stream produced no content tokens")
+        return float(ttft), "".join(parts)
+
+    def _chat_with_priority(self, text: str, *, priority: str | None = None,
+                            body_priority: str | None = None, max_tokens: int = 64) -> dict:
+        body = {
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": max_tokens,
+            "reasoning_effort": "none",
+        }
+        if body_priority is not None:
+            body["priority"] = body_priority
+        headers = {"Content-Type": "application/json"}
+        if priority is not None:
+            headers["X-Skydive-Priority"] = priority
+        req = urllib.request.Request(
+            self.base + "/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())
+
+    def test_priority_header_parsing_and_batch_mtp_args(self):
+        parse_prio = server.parse_request_priority
+        self.assertEqual(parse_prio({}, {}), "foreground")
+        # Bare JSON body "priority" is intentionally ignored so generic callers are unaffected.
+        self.assertEqual(parse_prio(None, {"priority": "background"}), "foreground")
+        self.assertEqual(parse_prio({"x-skydive-priority": "Background"}, {"priority": "foreground"}), "background")
+        self.assertEqual(parse_prio({"X-Skydive-Priority": " foreground "}, {"priority": "background"}), "foreground")
+        self.assertEqual(parse_prio({"X-Skydive-Priority": "invalid"}, {"priority": "background"}), "foreground")
+        self.assertEqual(parse_prio({}, {"priority": "invalid"}), "foreground")
+
+        for n in (2, 3, 4):
+            self.assertEqual(
+                parallel_args({"exe": "/e/build/strata-poly", "parallel": n, "batch_mtp": True}, []),
+                ["--batch", str(n), "--batch-mtp"],
+            )
+            self.assertEqual(
+                parallel_args({"exe": "/e/build/strata-poly", "parallel": n}, []),
+                ["--batch", str(n)],
+            )
+            # Explicit --batch-mtp=off in saved args must not be overridden by batch_mtp: true
+            self.assertEqual(
+                parallel_args({"exe": "/e/build/strata-poly", "parallel": n, "batch_mtp": True}, ["--batch-mtp=off"]),
+                ["--batch", str(n)],
+            )
+
+        self.start(2, more=["--batch-mtp"])
+        seen: list[tuple[str, str]] = []
+        orig_generate = self.engine.generate
+
+        def spy_generate(ids, max_new, sampling, cancel, *a, **kw):
+            seen.append((getattr(cancel, "_strata_priority", "missing"), len(ids)))
+            return orig_generate(ids, max_new, sampling, cancel, *a, **kw)
+
+        with mock.patch.object(self.engine, "generate", side_effect=spy_generate):
+            # 1) Chat completions: X-Skydive-Priority header selects background; bare body "priority" stays foreground.
+            self._chat_with_priority("hi1", priority="background", body_priority="foreground")
+            self._chat_with_priority("hi2", body_priority="background")
+            self._chat_with_priority("hi3")
+            # 2) /v1/messages & /v1/responses share the same X-Skydive-Priority header propagation.
+            req_msg = urllib.request.Request(
+                self.base + "/v1/messages",
+                data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi4"}], "max_tokens": 16}).encode(),
+                headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01", "X-Skydive-Priority": "background"},
+            )
+            with urllib.request.urlopen(req_msg, timeout=30) as r:
+                self.assertEqual(r.status, 200)
+            req_resp = urllib.request.Request(
+                self.base + "/v1/responses",
+                data=json.dumps({"model": "m", "input": "hi5"}).encode(),
+                headers={"Content-Type": "application/json", "X-Skydive-Priority": "background"},
+            )
+            with urllib.request.urlopen(req_resp, timeout=30) as r:
+                self.assertEqual(r.status, 200)
+
+        self.assertEqual([p for p, _ in seen], ["background", "foreground", "foreground", "background", "background"])
+
+    def test_foreground_queue_priority_and_no_background_starvation(self):
+        self.start(2, more=["--batch-mtp"])
+        e = self.engine
+        admitted_order: list[str] = []
+        errors: list[str] = []
+
+        def worker(label: str, plen: int, prio: str, start_gate: threading.Event):
+            c = threading.Event()
+            c._strata_priority = prio
+            start_gate.wait(timeout=5)
+            try:
+                gen = e._take_control(c, plen, new=True)
+                for _ in gen:
+                    pass
+                admitted_order.append(label)
+                e.ctl.release()
+            except Exception as err:  # noqa: BLE001
+                errors.append(f"{label}: {err!r}")
+
+        # Hold ctl while queuing 2 older/shorter background waiters and 1 newer/longer foreground waiter.
+        self.assertTrue(e.ctl.acquire(timeout=2))
+        bg_gate = threading.Event()
+        fg_gate = threading.Event()
+        t_bg1 = threading.Thread(target=worker, args=("bg1", 120, "background", bg_gate))
+        t_bg2 = threading.Thread(target=worker, args=("bg2", 80, "background", bg_gate))
+        t_fg = threading.Thread(target=worker, args=("fg", 2400, "foreground", fg_gate))
+        t_bg1.start()
+        t_bg2.start()
+        bg_gate.set()
+        deadline = time.monotonic() + 3.0
+        while e.waiting < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(e.waiting, 2)
+
+        t_fg.start()
+        fg_gate.set()
+        deadline = time.monotonic() + 3.0
+        while e.waiting < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(e.waiting, 3)
+
+        # Verify _admit_next prefers foreground even though background arrived earlier and is shorter.
+        with e.slot_cv:
+            picked = e._admit_next()
+            self.assertEqual(e._entry_priority(picked), "foreground")
+
+        e.ctl.release()
+        for th in (t_fg, t_bg1, t_bg2):
+            th.join(timeout=10)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(admitted_order[0], "fg", f"foreground did not jump ahead of background: {admitted_order}")
+        self.assertEqual(set(admitted_order), {"fg", "bg1", "bg2"}, "background starved after foreground finished")
+
+    def test_immediate_byield_on_background_even_with_fewer_unread_tokens(self):
+        # Part A: Background solo GEN prefill (~350 tokens < YIELD_MIN_REMAINING_TOKENS=512)
+        # preempted immediately by longer foreground (~1600 tokens) via BYIELD.
+        self.start(2, more=["--batch-mtp"])
+        bg_prompt = "b" * 350
+        fg_prompt = "f" * 1600
+        out: dict[str, str] = {}
+        errs: list[str] = []
+
+        def run_bg():
+            try:
+                r = self._chat_with_priority(bg_prompt, priority="background", max_tokens=32)
+                out["bg"] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                errs.append(repr(err))
+
+        def run_fg():
+            try:
+                r = self._chat_with_priority(fg_prompt, priority="foreground", max_tokens=32)
+                out["fg"] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                errs.append(repr(err))
+
+        t_bg = threading.Thread(target=run_bg)
+        t_bg.start()
+        time.sleep(0.03)
+        t_fg = threading.Thread(target=run_fg)
+        t_fg.start()
+        t_fg.join(timeout=30)
+        t_bg.join(timeout=30)
+        self.assertEqual(errs, [])
+        self.assertEqual(out, {"bg": "ok, done.", "fg": "ok, done."})
+        log_lines = self.log.read_text().splitlines()
+        self.assertTrue(any(line.startswith("YIELD ") for line in log_lines), f"expected BYIELD on short bg: {log_lines}")
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_immediate_byield_on_background_bgen_admit_even_with_fewer_unread_tokens(self):
+        # Part B: Slot 0 busy with background LONGREPLY, slot 1 actively prefilling ~450-tok background BGEN,
+        # longer foreground (~1600 tokens) arrives -> immediate BYIELD on slot 1 and all finish cleanly.
+        self.start(2, more=["--batch-mtp"])
+        out: dict[str, str] = {}
+        errs: list[str] = []
+
+        def run(key: str, text: str, prio: str, max_tokens: int):
+            try:
+                r = self._chat_with_priority(text, priority=prio, max_tokens=max_tokens)
+                out[key] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                errs.append(f"{key}: {err!r}")
+
+        t_bg0 = threading.Thread(target=run, args=("bg0", "LONGREPLY bg0", "background", 80))
+        t_bg0.start()
+        time.sleep(0.10)
+        t_bg1 = threading.Thread(target=run, args=("bg1", "b" * 450, "background", 32))
+        t_bg1.start()
+
+        # Wait deterministically until bg1's BGEN (> 400 tokens) has started reading on a batch slot.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.log.exists():
+                lines = self.log.read_text().splitlines()
+                if any(line.startswith("BGEN ") and int(line.split()[2]) > 400 for line in lines):
+                    break
+            time.sleep(0.005)
+        else:
+            self.fail(f"bg1 BGEN never started: {self.log.read_text().splitlines() if self.log.exists() else []}")
+
+        t_fg = threading.Thread(target=run, args=("fg", "f" * 1600, "foreground", 32))
+        t_fg.start()
+        for th in (t_fg, t_bg1, t_bg0):
+            th.join(timeout=30)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errs, [])
+        self.assertEqual(out["fg"], "ok, done.")
+        self.assertEqual(out["bg1"], "ok, done.")
+        self.assertEqual(out["bg0"], "ok, " + "la " * 15 + "done.")
+        log_lines = self.log.read_text().splitlines()
+        self.assertTrue(any(line.startswith("YIELD ") for line in log_lines), f"expected BYIELD on BGEN bg1: {log_lines}")
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_concurrent_background_streams_foreground_ttft_overhead_and_completion(self):
+        fg_prompt = "fg " * 550  # ~1650 bytes -> ~500ms unloaded baseline TTFT in FAKE_BATCH
+
+        # 1) 3 concurrent background streams under --batch 4 --batch-mtp (with background prefill + decode).
+        self.start(4, more=["--batch-mtp"])
+        baseline_ttft, base_txt = self._stream_chat_ttft(fg_prompt, priority="foreground", max_tokens=24)
+        self.assertEqual(base_txt, "ok, done.")
+
+        bg_results: dict[int, str] = {}
+        errs: list[str] = []
+
+        def bg_worker(idx: int, prompt: str):
+            try:
+                r = self._chat_with_priority(prompt, priority="background", max_tokens=80)
+                bg_results[idx] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                errs.append(f"bg{idx}: {err!r}")
+
+        bg_threads = [
+            threading.Thread(target=bg_worker, args=(0, "LONGREPLY bg0")),
+            threading.Thread(target=bg_worker, args=(1, "LONGREPLY bg1")),
+            threading.Thread(target=bg_worker, args=(2, "LONGREPLY " + "x" * 1600)),
+        ]
+        bg_threads[0].start()
+        bg_threads[1].start()
+        time.sleep(0.12)  # bg0 & bg1 actively decoding in slots
+        bg_threads[2].start()
+        time.sleep(0.03)  # bg2 actively prefilling when foreground arrives
+
+        loaded_ttft, fg_txt = self._stream_chat_ttft(fg_prompt, priority="foreground", max_tokens=24)
+        for th in bg_threads:
+            th.join(timeout=30)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errs, [])
+        self.assertEqual(fg_txt, "ok, done.")
+        expected_long = "ok, " + "la " * 15 + "done."
+        for idx in (0, 1, 2):
+            self.assertEqual(bg_results.get(idx), expected_long)
+        overhead = (loaded_ttft - baseline_ttft) / max(1e-6, baseline_ttft)
+        self.assertLess(
+            overhead, 0.15,
+            f"foreground TTFT overhead {overhead:.1%} >= 15% (baseline={baseline_ttft:.3f}s loaded={loaded_ttft:.3f}s)",
+        )
+        self.assertFalse(any(self.engine.slot_busy))
+
+        # 2) Saturated --batch 2 --batch-mtp (all 2 slots actively decoding background LONGREPLY streams).
+        self.tearDown()
+        self.start(2, more=["--batch-mtp"])
+        sat_baseline_ttft, sat_base_txt = self._stream_chat_ttft(fg_prompt, priority="foreground", max_tokens=24)
+        self.assertEqual(sat_base_txt, "ok, done.")
+
+        sat_bg_results: dict[int, str] = {}
+        sat_errs: list[str] = []
+
+        def sat_bg_worker(idx: int):
+            try:
+                r = self._chat_with_priority(f"LONGREPLY sat{idx}", priority="background", max_tokens=80)
+                sat_bg_results[idx] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                sat_errs.append(f"sat_bg{idx}: {err!r}")
+
+        sat_threads = [threading.Thread(target=sat_bg_worker, args=(0,)), threading.Thread(target=sat_bg_worker, args=(1,))]
+        for th in sat_threads:
+            th.start()
+        deadline = time.monotonic() + 5.0
+        while sum(1 for b in self.engine.slot_busy if b) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(sum(1 for b in self.engine.slot_busy if b), 2)
+
+        sat_loaded_ttft, sat_fg_txt = self._stream_chat_ttft(fg_prompt, priority="foreground", max_tokens=24)
+        for th in sat_threads:
+            th.join(timeout=30)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(sat_errs, [])
+        self.assertEqual(sat_fg_txt, "ok, done.")
+        self.assertEqual(sat_bg_results, {0: expected_long, 1: expected_long})
+        sat_overhead = (sat_loaded_ttft - sat_baseline_ttft) / max(1e-6, sat_baseline_ttft)
+        self.assertLess(
+            sat_overhead, 0.15,
+            f"saturated foreground TTFT overhead {sat_overhead:.1%} >= 15% "
+            f"(baseline={sat_baseline_ttft:.3f}s loaded={sat_loaded_ttft:.3f}s)",
+        )
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_non_preemptable_background_slot_does_not_starve_preemptable_slot(self):
+        # Part A: Unit-level Gate-2 regression check on _request_bg_preemption_locked():
+        # slot 0 non-preemptable (slot_preemptable[0] == False) in "reading" or "paused",
+        # even if stale-present in _fg_preempt_slots, must be pruned and never chosen over
+        # preemptable background slot 1 ("decoding" or "reading").
+        e_unit = StrataEngine("missing-executable", [], lazy=True)
+        e_unit.slot_cv = threading.Condition()
+        e_unit.batch = 2
+        with e_unit.slot_cv:
+            e_unit.slot_busy = [True, True]
+            e_unit.slot_claims = {0, 1}
+            e_unit.slot_releasing = set()
+            e_unit.slot_priority = ["background", "background"]
+            e_unit.slot_preemptable = [False, True]
+            e_unit.slot_paused = {0}
+            e_unit.slot_live = [
+                {"slot": 0, "state": "reading", "generated": 0, "started": 2.0},
+                {"slot": 1, "state": "decoding", "generated": 5, "started": 1.0},
+            ]
+            e_unit._fg_admitting = 1
+            e_unit._fg_preempt_slots = {0}  # stale non-preemptable slot must be pruned
+            chosen = e_unit._request_bg_preemption_locked()
+            self.assertEqual(chosen, 1)
+            self.assertEqual(e_unit._fg_preempt_slots, {1})
+
+            # Also verify when slot 1 is still in "reading" and slot 0 is in "reading" (not paused):
+            e_unit.slot_paused = set()
+            e_unit._fg_preempt_slots.clear()
+            e_unit.slot_live = [
+                {"slot": 0, "state": "reading", "generated": 0, "started": 2.0},
+                {"slot": 1, "state": "reading", "generated": 0, "started": 1.0},
+            ]
+            chosen_reading = e_unit._request_bg_preemption_locked()
+            self.assertEqual(chosen_reading, 1)
+            self.assertEqual(e_unit._fg_preempt_slots, {1})
+
+            # Multi-slot cascade protection (--parallel 4): once slot 1 is freed while _fg_admitting == 1,
+            # free_slots (1) >= _fg_admitting (1) -> must NOT preempt additional background slots 2 or 3!
+            e_unit.batch = 4
+            e_unit.slot_busy = [True, False, True, True]
+            e_unit.slot_claims = {0, 2, 3}
+            e_unit.slot_releasing = set()
+            e_unit.slot_priority = ["foreground", None, "background", "background"]
+            e_unit.slot_preemptable = [False, False, True, True]
+            e_unit.slot_live = [
+                {"slot": 0, "state": "decoding", "generated": 5, "started": 1.0},
+                None,
+                {"slot": 2, "state": "decoding", "generated": 5, "started": 2.0},
+                {"slot": 3, "state": "decoding", "generated": 5, "started": 3.0},
+            ]
+            e_unit._fg_admitting = 1
+            e_unit._fg_preempt_slots = set()
+            self.assertEqual(e_unit._free_batch_slots_locked(), 1)
+            self.assertIsNone(e_unit._request_bg_preemption_locked())
+            self.assertEqual(e_unit._fg_preempt_slots, set())
+
+        # Part B: Live concurrent run under --batch 2 --batch-mtp:
+        # bg0 (non-replayable grammar -> slot_preemptable=False) holds slot 0,
+        # bg1 (preemptable text-only -> slot_preemptable=True) holds slot 1,
+        # arriving foreground fg must preempt bg1 (slot 1) without starving behind bg0.
+        self.start(2, more=["--batch-mtp"])
+        e = self.engine
+        e.info = {**(e.info or {}), "grammar": 1, "grammar_tool": 0}
+        e.compile_grammar = lambda *a, **kw: (True, None, 0.0)
+
+        results: dict[str, str] = {}
+        errs: list[str] = []
+
+        def run_gen(key: str, text: str, prio: str, max_new: int, sampling: dict):
+            cancel = threading.Event()
+            cancel._strata_priority = prio
+            try:
+                toks = [t for t in e.generate(list(text.encode("utf-8")), max_new, sampling, cancel) if t is not None]
+                results[key] = e.decode_tokens(toks) if hasattr(e, "decode_tokens") else ByteTokenizer().decode(toks)
+            except Exception as err:  # noqa: BLE001
+                errs.append(f"{key}: {err!r}")
+
+        bg0_sampling = {
+            server.GRAMMAR_KEY: "gid_nonreplay",
+            server.GRAMMAR_SPEC_KEY: ("gid_nonreplay", "json_object", False, '{"type":"object"}'),
+        }
+        t_bg0 = threading.Thread(target=run_gen, args=("bg0", "LONGREPLY bg0_grammar", "background", 80, bg0_sampling))
+        t_bg1 = threading.Thread(target=run_gen, args=("bg1", "LONGREPLY bg1_text", "background", 80, {}))
+        t_bg0.start()
+        time.sleep(0.05)
+        t_bg1.start()
+
+        deadline = time.monotonic() + 5.0
+        while sum(1 for b in e.slot_busy if b) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(sum(1 for b in e.slot_busy if b), 2)
+
+        # Verify slot priorities and preemptable flags match bg0 (False) and bg1 (True).
+        with e.slot_cv:
+            self.assertEqual(e.slot_priority, ["background", "background"])
+            self.assertIn(False, e.slot_preemptable)
+            self.assertIn(True, e.slot_preemptable)
+            non_pre_slot = e.slot_preemptable.index(False)
+            pre_slot = e.slot_preemptable.index(True)
+
+        t_fg0 = time.monotonic()
+        t_fg = threading.Thread(target=run_gen, args=("fg", "short_fg", "foreground", 32, {}))
+        t_fg.start()
+        t_fg.join(timeout=10)
+        fg_elapsed = time.monotonic() - t_fg0
+        self.assertFalse(t_fg.is_alive(), "foreground starved behind non-preemptable background slot")
+        self.assertLess(fg_elapsed, 0.75, f"foreground took too long ({fg_elapsed:.3f}s) instead of preempting slot {pre_slot}")
+
+        t_bg0.join(timeout=30)
+        t_bg1.join(timeout=30)
+        self.assertFalse(t_bg0.is_alive())
+        self.assertFalse(t_bg1.is_alive())
+        self.assertEqual(errs, [])
+        self.assertEqual(results["fg"], "ok, done.<|im_end|>")
+        expected_long = "ok, " + "la " * 15 + "done.<|im_end|>"
+        self.assertEqual(results["bg0"], expected_long)
+        self.assertEqual(results["bg1"], expected_long)
+        log_lines = self.log.read_text().splitlines()
+        self.assertIn(f"BSTOP {pre_slot} active", log_lines, f"expected BSTOP on preemptable slot {pre_slot}: {log_lines}")
+        self.assertNotIn(f"BSTOP {non_pre_slot} active", log_lines, f"must not BSTOP non-preemptable slot {non_pre_slot}: {log_lines}")
+        self.assertFalse(any(e.slot_busy))
+
+    def test_seeded_stochastic_background_slot_is_not_preempted(self):
+        # Seeded stochastic background request (seed=42, temperature=0.7) must stay non-preemptable
+        # so deterministic RNG sequence is never reset mid-generation.
+        self.start(2, more=["--batch-mtp"])
+        e = self.engine
+        results: dict[str, str] = {}
+        errs: list[str] = []
+
+        def run_gen(key: str, text: str, prio: str, max_new: int, sampling: dict):
+            cancel = threading.Event()
+            cancel._strata_priority = prio
+            try:
+                toks = [t for t in e.generate(list(text.encode("utf-8")), max_new, sampling, cancel) if t is not None]
+                results[key] = ByteTokenizer().decode(toks)
+            except Exception as err:  # noqa: BLE001
+                errs.append(f"{key}: {err!r}")
+
+        t_bg0 = threading.Thread(
+            target=run_gen,
+            args=("bg_seeded", "LONGREPLY seeded_bg", "background", 80, {"seed": 42, "temperature": 0.7}),
+        )
+        t_bg1 = threading.Thread(
+            target=run_gen,
+            args=("bg_greedy", "LONGREPLY greedy_bg", "background", 80, {"temperature": 0.0}),
+        )
+        t_bg0.start()
+        time.sleep(0.05)
+        t_bg1.start()
+        deadline = time.monotonic() + 5.0
+        while sum(1 for b in e.slot_busy if b) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(sum(1 for b in e.slot_busy if b), 2)
+        with e.slot_cv:
+            self.assertIn(False, e.slot_preemptable)
+            self.assertIn(True, e.slot_preemptable)
+            seeded_slot = e.slot_preemptable.index(False)
+            greedy_slot = e.slot_preemptable.index(True)
+
+        t_fg = threading.Thread(target=run_gen, args=("fg", "short_fg", "foreground", 32, {}))
+        t_fg.start()
+        for th in (t_fg, t_bg0, t_bg1):
+            th.join(timeout=30)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errs, [])
+        log_lines = self.log.read_text().splitlines()
+        self.assertIn(f"BSTOP {greedy_slot} active", log_lines)
+        self.assertNotIn(f"BSTOP {seeded_slot} active", log_lines)
+        self.assertFalse(any(e.slot_busy))
+
+    def test_bg_slot_holders_waiting_in_take_control_do_not_deadlock_fg_admitting(self):
+        # Regression for Carbon High Finding #1 (P0):
+        # With --parallel 2 and both slots held by background requests blocked inside _take_control()
+        # when Foreground enters _fg_admitting=1, preemptable background slot-holders must drop their
+        # resident slot via on_fg_preempt so Foreground acquires a slot immediately without deadlocking,
+        # and non-preemptable background slot-holders must NOT be blocked by _fg_admitting.
+        self.start(2, more=["--batch-mtp"])
+        e = self.engine
+
+        # Case A: Preemptable background slot-holder in _take_control drops slot when _fg_admitting=1
+        dropped = []
+        e.slot_busy[0] = True
+        e.slot_busy[1] = True
+        e.slot_claims.update({0, 1})
+        e._fg_admitting = 1
+        e._fg_preempt_slots.add(0)
+
+        cancel_bg = threading.Event()
+        cancel_bg._strata_priority = "background"
+
+        def on_preempt():
+            if 0 in e.slot_claims:
+                e.slot_busy[0] = False
+                e.slot_claims.discard(0)
+                e._fg_preempt_slots.discard(0)
+                dropped.append(0)
+                e.slot_cv.notify_all()
+
+        done_bg = threading.Event()
+
+        def run_bg_take():
+            cancel_bg._strata_on_fg_preempt = on_preempt
+            gen = e._take_control(cancel_bg, 64)
+            try:
+                for _ in gen:
+                    pass
+            finally:
+                cancel_bg._strata_on_fg_preempt = None
+                done_bg.set()
+                if e.ctl.locked():
+                    try:
+                        e.ctl.release()
+                    except RuntimeError:
+                        pass
+
+        th = threading.Thread(target=run_bg_take)
+        th.start()
+        deadline = time.monotonic() + 3.0
+        while not dropped and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(dropped, [0], "preemptable background waiting in _take_control must drop its slot for _fg_admitting")
+        self.assertFalse(e.slot_busy[0])
+        cancel_bg.set()
+        with e.slot_cv:
+            e.slot_cv.notify_all()
+        th.join(timeout=3.0)
+        self.assertFalse(th.is_alive())
+
+        # Case B: Non-preemptable background slot-holder (holding_nonpreemptable_slot=True) is NOT
+        # deadlocked by _fg_admitting=1 (so it can re-enter BGEN, finish decoding, and free its slot).
+        cancel_np = threading.Event()
+        cancel_np._strata_priority = "background"
+        acquired_np = []
+
+        def run_np_take():
+            cancel_np._strata_holding_nonpreemptable_slot = True
+            gen = e._take_control(cancel_np, 1)
+            ok = False
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as stop:
+                ok = bool(stop.value)
+            finally:
+                cancel_np._strata_holding_nonpreemptable_slot = False
+            acquired_np.append(ok)
+            if ok:
+                e.ctl.release()
+
+        th_np = threading.Thread(target=run_np_take)
+        th_np.start()
+        th_np.join(timeout=3.0)
+        self.assertFalse(th_np.is_alive(), "non-preemptable background slot-holder must not deadlock on _fg_admitting")
+        self.assertEqual(acquired_np, [True])
+
+        # Clean up synthetic state
+        with e.slot_cv:
+            e._fg_admitting = 0
+            e.slot_busy[1] = False
+            e.slot_claims.discard(1)
+            e._fg_preempt_slots.clear()
+            e.slot_cv.notify_all()
+
+
 if __name__ == "__main__":
     unittest.main()

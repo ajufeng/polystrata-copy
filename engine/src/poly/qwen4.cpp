@@ -563,12 +563,12 @@ void Qwen4::drop_qwen4_metal_graphs() {
 
 #if defined(STRATA_POLY_HAS_KV_COW)
 int Qwen4::kv_cow_env_state() noexcept {
+    if (const char* park = std::getenv("STRATA_PARK_VRAM_MIB"); park && park[0] == '0' && park[1] == '\0') {
+        return 0;
+    }
 #if defined(STRATA_GPU_METAL)
-    static const int st = [] {
-        const char* v = std::getenv("STRATA_METAL_KV_COW");
-        return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
-    }();
-    return st;
+    const char* v = std::getenv("STRATA_METAL_KV_COW");
+    return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
 #else
     const char* v = std::getenv("STRATA_POLY_CUDA_KV_COW");
     if (!v || !*v) return -1;

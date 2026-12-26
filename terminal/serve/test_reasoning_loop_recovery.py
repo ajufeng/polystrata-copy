@@ -1042,6 +1042,41 @@ class LazyRecoveryCallbackTests(unittest.TestCase):
         calls = [ev.call for kind, ev in events if kind == 'event' and ev.kind == 'tool_call']
         self.assertEqual([(c.name, c.arguments) for c in calls], [('lookup', {'q': 'hello'})])
 
+    def test_qwen4_same_prefix_compat_with_recovery(self):
+        # With qwen4_same_prefix=True, off skips recovery (thinking=False), low skips rerender, high recovers to low.
+        service_off, eng_off = self._make_qwen4_service([self.loop])
+        service_off.qwen4_same_prefix = True
+        ids_off, thinking_off, max_off = service_off.prepare(
+            [{'role': 'user', 'content': 'Hi'}], None, {'enable_thinking': False}, max_new=40000
+        )
+        self.assertFalse(thinking_off)
+        self.assertIn('Reasoning effort is set to low.', self.tok.decode(ids_off))
+        self.assertTrue(self.tok.decode(ids_off).endswith('<|im_start|>assistant\n<think></think>'))
+        events_off = list(service_off.run(ids_off, thinking_off, None, max_off, {}, threading.Event()))
+        self.assertEqual(len(eng_off.calls), 1)
+        self.assertEqual(events_off[-1][1]['reasoning_recoveries'], 0)
+
+        service_low, eng_low = self._make_qwen4_service([self.loop])
+        service_low.qwen4_same_prefix = True
+        ids_low, thinking_low, max_low = service_low.prepare(
+            [{'role': 'user', 'content': 'Hi'}], None, {'reasoning_effort': 'low'}, max_new=40000
+        )
+        self.assertTrue(thinking_low)
+        self.assertEqual(service_low.embeddings.recovery_rerender[1], 'skip')
+        events_low = list(service_low.run(ids_low, thinking_low, None, max_low, {}, threading.Event()))
+        self.assertEqual(len(eng_low.calls), 1)
+        self.assertEqual(events_low[-1][1]['reasoning_recoveries'], 0)
+
+        service_high, eng_high = self._make_qwen4_service([self.loop, 'Done.</think>Recovered.'])
+        service_high.qwen4_same_prefix = True
+        ids_high, thinking_high, max_high = service_high.prepare(
+            [{'role': 'user', 'content': 'Hi'}], None, {'reasoning_effort': 'high'}, max_new=40000
+        )
+        events_high = list(service_high.run(ids_high, thinking_high, None, max_high, {}, threading.Event()))
+        self.assertEqual(len(eng_high.calls), 2)
+        self.assertEqual(events_high[-1][1]['reasoning_recoveries'], 1)
+        self.assertTrue(self.tok.decode(eng_high.calls[1][0]).startswith('<|im_start|>system\nReasoning effort is set to low.'))
+
 
 class _VocabTokenizer:
     """Minimal word/subword tokenizer for testing exact token-ID periods directly."""

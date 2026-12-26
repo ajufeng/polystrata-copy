@@ -1228,6 +1228,16 @@ public:
     int64_t vram_free_mib() const;
     int64_t vram_used_mib() const;
     int64_t vram_total_mib() const;
+    struct StateArenaTelemetry {
+        std::string tier = "default";
+        uint64_t total_vram_bytes = 0;
+        bool is_unified = false;
+        int64_t vram_park_mib = 0;
+        size_t vram_cow_bytes = 0;
+        bool kv_cow_active = false;
+        bool basinkv_cow_active = false;
+    };
+    StateArenaTelemetry state_arena_telemetry() const;
     /// Normalized PCI bus IDs ("domain:bus:dev.fn", comma-separated across split cards) of the GPUs this engine uses;
     /// empty on backends without PCI bus IDs (Metal/SYCL) or when unavailable.
     std::string gpu_pci_bus_ids() const;

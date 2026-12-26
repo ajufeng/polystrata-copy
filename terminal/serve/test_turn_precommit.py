@@ -823,6 +823,40 @@ class CanonicalTokenBuildingTests(unittest.TestCase):
             rendered = svc_i.render_prompt(msgs, None, {"enable_thinking": False, "add_generation_prompt": False})
             self.assertFalse(rendered.endswith(server.INK_TEXT_OPEN))
 
+    def test_qwen4_same_prefix_precommit_and_cross_mode_prefix_identity(self):
+        svc, tok = self._make_service(QWEN4_TEMPLATE, qwen4=True, preserve_thinking=True)
+        svc.qwen4_same_prefix = True
+        msgs = [{"role": "user", "content": "Explain Qwen4 same-prefix precommit."}]
+        asst = {"role": "assistant", "content": "Short answer.", "reasoning_content": "Brief thought."}
+        follow = {"role": "user", "content": "Follow up."}
+
+        for kw_turn1, kw_turn2, preserve in (
+            ({"enable_thinking": False, "preserve_thinking": False}, {"reasoning_effort": "low", "preserve_thinking": False}, False),
+            ({"reasoning_effort": "low", "preserve_thinking": False}, {"enable_thinking": False, "preserve_thinking": False}, False),
+            ({"enable_thinking": False, "preserve_thinking": True}, {"reasoning_effort": "low", "preserve_thinking": True}, True),
+            ({"reasoning_effort": "low", "preserve_thinking": True}, {"enable_thinking": False, "preserve_thinking": True}, True),
+        ):
+            with self.subTest(kw_turn1=kw_turn1, kw_turn2=kw_turn2, preserve=preserve):
+                svc.preserve_thinking = preserve
+                svc.preserve_thinking_configured = True
+                prompt_ids, _, _ = svc.prepare(msgs, None, kw_turn1, max_new=64)
+                ctx = svc.embeddings.precommit_ctx
+                self.assertIsNotNone(ctx)
+                warm_ids, reason = tp.build_precommit_token_ids(
+                    svc, ctx, prompt_ids, "Short answer.", "Brief thought.", ()
+                )
+                self.assertEqual(reason, "")
+                self.assertIsNotNone(warm_ids)
+                turn2_ids = svc.encode_prompt(msgs + [asst, follow], None, kw_turn2, store=False)
+                self.assertEqual(turn2_ids[:len(warm_ids)], warm_ids)
+                self.assertIn(turn2_ids[len(warm_ids)], svc.turn_ids)
+                self.assertIn("Reasoning effort is set to low.", tok.decode(warm_ids))
+                fake_eng = types.SimpleNamespace(turn_ids=svc.turn_ids, effort_tail_ids=())
+                self.assertEqual(
+                    server.StrataEngine.turn_key(fake_eng, turn2_ids),
+                    f" turn_at={turn2_ids.index(next(iter(svc.turn_ids)), len(warm_ids) + 1)}",
+                )
+
     def test_gemma4_bpe_no_dangling_turn_opener_and_turn_key_points_to_assistant(self):
         class _Gemma4BpeTok(ByteTokenizer):
             SPECIALS = [

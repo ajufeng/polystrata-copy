@@ -878,6 +878,36 @@ def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> s
 PARALLEL_MAX = 8      # without a layer split the engine's batch window holds at most 8 rows (kVerifyNarrowT); --batch-mtp waves more through it
 POLY_PARALLEL_MAX = 64   # strata-poly writes up to 64 answers together (--batch 0..64)
 
+PRIORITY_FOREGROUND = "foreground"
+PRIORITY_BACKGROUND = "background"
+VALID_PRIORITIES = frozenset((PRIORITY_FOREGROUND, PRIORITY_BACKGROUND))
+
+
+def parse_request_priority(headers=None, body=None, *, default: str = PRIORITY_FOREGROUND) -> str:
+    """Parse opt-in X-Skydive-Priority header ('foreground' | 'background').
+
+    Ignores un-namespaced JSON body fields so generic API callers using `"priority"` are unaffected.
+    """
+    del body
+    raw_hdr = None
+    if headers is not None:
+        if hasattr(headers, "items"):
+            for k, v in headers.items():
+                if isinstance(k, str) and k.lower() == "x-skydive-priority":
+                    raw_hdr = v
+                    break
+        elif hasattr(headers, "get"):
+            raw_hdr = headers.get("X-Skydive-Priority")
+            if raw_hdr is None:
+                raw_hdr = headers.get("x-skydive-priority")
+    if isinstance(raw_hdr, str):
+        norm = raw_hdr.strip().lower()
+        if norm in VALID_PRIORITIES:
+            return norm
+        if norm:
+            return default
+    return default
+
 
 SPLIT_MAX_LANES = 8   # the all-cards split engine runs 1..8 lanes (strata_control/split_engine.py MAX_LANES)
 
@@ -889,6 +919,17 @@ def parallel_flag_conflicts(cfg: dict) -> bool:
     return ("--batch" in args or "--slots" in args) and not cfg.get("split_engine_note")
 
 
+def _wants_batch_mtp_flag(cfg: dict, args: list[str], n: int) -> bool:
+    return (
+        cfg.get("batch_mtp") is True
+        and n >= 2
+        and not any(a == "--batch-mtp" or a.startswith("--batch-mtp=") for a in args)
+        and "--no-draft" not in args
+        and cfg.get("drafting") != "off"
+        and cfg.get("mtp") is not False
+    )
+
+
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
@@ -897,10 +938,12 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         # the all-cards split engine: its run config carries --batch N (its lanes); "parallel" (the Terminal's --parallel, the app's Concurrent requests) sets N
         n = cfg.get("parallel")
         if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
-            args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
+            eff_n = min(n, SPLIT_MAX_LANES)
+            args[args.index("--batch") + 1] = str(eff_n)
+            return ["--batch-mtp"] if _wants_batch_mtp_flag(cfg, args, eff_n) else []
         return []
     if "--batch" in args or "--slots" in args:
-        return []
+        return ["--batch-mtp"] if _wants_batch_mtp_flag(cfg, args, parallel_slots(cfg)) else []
     n = cfg.get("parallel")
     if n is None or n is False:
         return []
@@ -917,12 +960,18 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
             print(f'[strata] "parallel": {n} - strata-poly writes at most {POLY_PARALLEL_MAX} answers together; it will '
                   f"use {POLY_PARALLEL_MAX}", flush=True)
             n = POLY_PARALLEL_MAX
-        return ["--batch", str(n)]
+        out = ["--batch", str(n)]
+        if _wants_batch_mtp_flag(cfg, args, n):
+            out.append("--batch-mtp")
+        return out
     if (n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
         print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
               f"{PARALLEL_MAX}", flush=True)
-    return ["--batch", str(n)]
+    out = ["--batch", str(n)]
+    if _wants_batch_mtp_flag(cfg, args, n):
+        out.append("--batch-mtp")
+    return out
 
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
@@ -1237,6 +1286,330 @@ def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict
                 "can stop with \"unspecified launch failure\". Update the engine (./setup.sh --update, or `strata update`) so it is built for every card in this PC.")
     except Exception:
         return None
+
+
+POLY_HIGH_VRAM_THRESHOLD_MIB = 48 * 1024
+POLY_VRAM_PARK_MAX_MIB = 4096
+POLY_VRAM_PARK_MIN_MIB = 512
+
+
+def _is_poly_cfg_or_exe(cfg: dict | None) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    return Path(str(cfg.get("exe") or "")).stem.lower() in ("strata-poly", "strata-glm")
+
+
+def poly_state_arena_opted_in(cfg: dict | None) -> bool:
+    """True only when a `strata-poly` config explicitly opts into VRAM-tiered State Arena."""
+    if not _is_poly_cfg_or_exe(cfg):
+        return False
+    assert isinstance(cfg, dict)
+    if cfg.get("state_arena") is False:
+        return False
+    forced = str(cfg.get("state_arena_tier") or "").strip().lower()
+    if forced == "off":
+        return False
+    return cfg.get("state_arena") is True or forced in ("auto", "vram_cow", "host_ram", "host_async")
+
+
+def _parse_optional_nonneg_int(raw) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return val if val >= 0 else None
+
+
+def poly_state_arena_policy(
+    cfg: dict | None,
+    *,
+    vram_mib: float | None = None,
+    unified_ram_mib: float | None = None,
+    backend: str | None = None,
+    platform_name: str | None = None,
+) -> dict:
+    """Resolve the opt-in VRAM-tiered state arena policy for `strata-poly`.
+
+    - >= 48 GiB GPU/UMA (Apple Silicon M5 Max/Ultra, server GPUs): enable VRAM KV-CoW / bounded
+      VRAM parking (`min(4096, 10% of VRAM)` MiB) without starving model weights.
+    - < 48 GiB discrete GPUs: keep VRAM multi-slot parking off (`STRATA_PARK_VRAM_MIB=0`)
+      and park conversations in host RAM (`tier="host_ram"`) to protect MoE expert cache.
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    plat = platform_name or sys.platform
+    eff_backend = str(backend or cfg.get("backend") or ("metal" if plat == "darwin" else "cuda")).strip().lower()
+    is_unified = eff_backend == "metal"
+    forced_raw = cfg.get("state_arena_tier")
+    forced = str(forced_raw).strip().lower() if forced_raw is not None else None
+    if cfg.get("state_arena") is False or forced == "off":
+        return {
+            "enabled": False,
+            "tier": "off",
+            "backend": eff_backend,
+            "unified_memory": is_unified,
+            "total_vram_mib": None,
+            "vram_park_mib": 0,
+            "kv_cow": False,
+            "kv_cow_env": None,
+            "basinkv_pool_mib": 0,
+            "conversation_cache_mib": 0,
+            "shared_prefix_mib": 0,
+        }
+
+    budget_mib = unified_ram_mib if (is_unified and unified_ram_mib is not None) else vram_mib
+    if budget_mib is not None and budget_mib <= 0:
+        budget_mib = None
+
+    if forced == "vram_cow" or (
+        forced in (None, "auto") and budget_mib is not None and budget_mib >= POLY_HIGH_VRAM_THRESHOLD_MIB
+    ):
+        cap_mib = (
+            POLY_VRAM_PARK_MAX_MIB
+            if budget_mib is None
+            else min(POLY_VRAM_PARK_MAX_MIB, max(POLY_VRAM_PARK_MIN_MIB, int(budget_mib * 0.10)))
+        )
+        kv_cow_env = (
+            "STRATA_METAL_KV_COW"
+            if eff_backend == "metal"
+            else ("STRATA_POLY_CUDA_KV_COW" if eff_backend == "cuda" else None)
+        )
+        return {
+            "enabled": True,
+            "tier": "vram_cow",
+            "backend": eff_backend,
+            "unified_memory": is_unified,
+            "total_vram_mib": int(round(budget_mib)) if budget_mib is not None else None,
+            "vram_park_mib": cap_mib,
+            "kv_cow": kv_cow_env is not None,
+            "kv_cow_env": kv_cow_env,
+            "basinkv_pool_mib": cap_mib if cfg.get("basinkv") is True else 0,
+            "conversation_cache_mib": min(cap_mib, 4096),
+            "shared_prefix_mib": min(cap_mib // 2, 2048),
+        }
+
+    if forced in ("host_ram", "host_async") or (
+        forced in (None, "auto") and budget_mib is not None and budget_mib < POLY_HIGH_VRAM_THRESHOLD_MIB
+    ):
+        return {
+            "enabled": True,
+            "tier": "host_ram",
+            "backend": eff_backend,
+            "unified_memory": is_unified,
+            "total_vram_mib": int(round(budget_mib)) if budget_mib is not None else None,
+            "vram_park_mib": 0,
+            "kv_cow": False,
+            "kv_cow_env": None,
+            "basinkv_pool_mib": 0,
+            "conversation_cache_mib": 4096,
+            "shared_prefix_mib": 0,
+        }
+
+    return {
+        "enabled": False,
+        "tier": "default",
+        "backend": eff_backend,
+        "unified_memory": is_unified,
+        "total_vram_mib": int(round(budget_mib)) if budget_mib is not None else None,
+        "vram_park_mib": 0,
+        "kv_cow": False,
+        "kv_cow_env": None,
+        "basinkv_pool_mib": 0,
+        "conversation_cache_mib": 0,
+        "shared_prefix_mib": 0,
+    }
+
+
+def configure_poly_state_arena_env(
+    env: dict,
+    cfg: dict | None,
+    *,
+    vram_mib: float | None = None,
+    unified_ram_mib: float | None = None,
+    backend: str | None = None,
+    platform_name: str | None = None,
+) -> dict:
+    """Apply opt-in VRAM-tiered state arena defaults to `env` for `strata-poly`.
+
+    Strict no-op unless the config explicitly opts in (`state_arena: true` or `state_arena_tier`),
+    so the default path stays byte-identical for all general-purpose `strata-poly` users.
+    """
+    if not poly_state_arena_opted_in(cfg):
+        return {"enabled": False, "tier": "default"}
+    policy = poly_state_arena_policy(
+        cfg,
+        vram_mib=vram_mib,
+        unified_ram_mib=unified_ram_mib,
+        backend=backend,
+        platform_name=platform_name,
+    )
+    if policy["tier"] == "vram_cow":
+        if policy.get("kv_cow_env"):
+            env.setdefault(policy["kv_cow_env"], "1")
+        env.setdefault("STRATA_PARK_VRAM_MIB", str(policy["vram_park_mib"]))
+    elif policy["tier"] == "host_ram":
+        explicit_cow = (
+            str(env.get("STRATA_METAL_KV_COW") or "").strip() == "1"
+            or str(env.get("STRATA_POLY_CUDA_KV_COW") or "").strip() == "1"
+        )
+        if not explicit_cow:
+            env.setdefault("STRATA_PARK_VRAM_MIB", "0")
+    return policy
+
+
+def _is_inkling2_cfg(cfg: dict, args: list[str]) -> bool:
+    parts = [
+        str(cfg.get("model") or ""),
+        str(cfg.get("path") or ""),
+        str(cfg.get("arch") or ""),
+        str(cfg.get("model_arch") or ""),
+    ]
+    for i, a in enumerate(args):
+        if a in ("--model", "-m") and i + 1 < len(args):
+            parts.append(args[i + 1])
+        elif a.startswith("--model="):
+            parts.append(a.split("=", 1)[1])
+    joined = " ".join(parts).lower()
+    return any(tok in joined for tok in ("inkling2", "inkling-2", "inkling_2"))
+
+
+def poly_state_arena_args(
+    cfg: dict | None,
+    args: list[str],
+    *,
+    vram_mib: float | None = None,
+    unified_ram_mib: float | None = None,
+    backend: str | None = None,
+    platform_name: str | None = None,
+    takes_flag=None,
+) -> list[str]:
+    """Return optional CLI spawn flags for `strata-poly` VRAM-tiered state arena when opted in."""
+    if not _is_poly_cfg_or_exe(cfg):
+        return []
+    cfg = cfg if isinstance(cfg, dict) else {}
+    if not poly_state_arena_opted_in(cfg):
+        return []
+    policy = poly_state_arena_policy(
+        cfg,
+        vram_mib=vram_mib,
+        unified_ram_mib=unified_ram_mib,
+        backend=backend,
+        platform_name=platform_name,
+    )
+    out: list[str] = []
+    arg_strs = [str(a) for a in args]
+
+    def _has_flag(flag: str) -> bool:
+        return flag in arg_strs or any(a.startswith(flag + "=") for a in arg_strs)
+
+    eff_backend = str(policy.get("backend") or "").strip().lower()
+    if (
+        cfg.get("basinkv") is True
+        and policy["tier"] == "vram_cow"
+        and eff_backend in ("cuda", "metal")
+        and not _is_inkling2_cfg(cfg, arg_strs)
+        and (takes_flag is None or takes_flag("--basinkv-pool-mib") is True)
+    ):
+        pool_mib = cfg.get("basinkv_pool_mib")
+        if not _has_flag("--basinkv-pool-mib") and not _has_flag("--basinkv-paged"):
+            eff_pool = pool_mib if isinstance(pool_mib, int) and not isinstance(pool_mib, bool) and pool_mib > 0 else policy["basinkv_pool_mib"]
+            if eff_pool > 0:
+                out += ["--basinkv-pool-mib", str(eff_pool)]
+    if (
+        policy["conversation_cache_mib"] > 0
+        and cfg.get("conversation_cache_mib") is None
+        and not _has_flag("--conversation-cache-mib")
+    ):
+        out += ["--conversation-cache-mib", str(policy["conversation_cache_mib"])]
+    if (
+        policy["tier"] == "vram_cow"
+        and policy["shared_prefix_mib"] > 0
+        and cfg.get("shared_prefix_mib") is None
+        and not _has_flag("--shared-prefix-mib")
+    ):
+        out += ["--shared-prefix-mib", str(policy["shared_prefix_mib"])]
+    return out
+
+
+def _flag_int_from_args(args: list | tuple, flag: str) -> int | None:
+    items = [str(a) for a in (args or ())]
+    prefix = flag + "="
+    for i, tok in enumerate(items):
+        if tok == flag and i + 1 < len(items):
+            return _parse_optional_nonneg_int(items[i + 1])
+        if tok.startswith(prefix):
+            return _parse_optional_nonneg_int(tok[len(prefix):])
+    return None
+
+
+def poly_state_arena_status(
+    engine,
+    *,
+    cfg: dict | None = None,
+    env: dict | None = None,
+    total_vram_mib: float | None = None,
+    unified: bool | None = None,
+) -> dict:
+    """Build the state-arena telemetry payload surfaced in `GET /v1/status` for `strata-poly`."""
+    del cfg
+    info = dict(getattr(engine, "info", None) or {})
+    spawn = getattr(engine, "spawn", None)
+    spawn_args = list(spawn[1]) if isinstance(spawn, tuple) and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)) else []
+    spawn_env = (
+        dict(spawn[4])
+        if isinstance(spawn, tuple) and len(spawn) > 4 and isinstance(spawn[4], dict)
+        else dict(env or {})
+    )
+    arena_info = info.get("state_arena") if isinstance(info.get("state_arena"), dict) else {}
+
+    env_park_vram = _parse_optional_nonneg_int(spawn_env.get("STRATA_PARK_VRAM_MIB"))
+    info_park_vram = _parse_optional_nonneg_int(arena_info.get("vram_park_mib"))
+    vram_park_mib = info_park_vram if info_park_vram is not None else (env_park_vram if env_park_vram is not None else 0)
+
+    metal_cow = str(spawn_env.get("STRATA_METAL_KV_COW") or "").strip() == "1"
+    cuda_cow = str(spawn_env.get("STRATA_POLY_CUDA_KV_COW") or "").strip() == "1"
+    kv_cow = (env_park_vram != 0) and (
+        bool(arena_info.get("kv_cow")) or info.get("kv_cow") in (1, True, "1") or metal_cow or cuda_cow
+    )
+    basinkv_pool_mib = (
+        _parse_optional_nonneg_int(arena_info.get("basinkv_pool_mib"))
+        or _parse_optional_nonneg_int(info.get("basinkv_pool_mib"))
+        or _flag_int_from_args(spawn_args, "--basinkv-pool-mib")
+    )
+    basinkv_paged = bool(arena_info.get("basinkv_paged")) or "--basinkv-paged" in spawn_args or (
+        isinstance(basinkv_pool_mib, int) and basinkv_pool_mib > 0
+    )
+
+    conv_cache_mib = info.get("conversation_cache_mib")
+    if conv_cache_mib is None:
+        conv_cache_mib = _flag_int_from_args(spawn_args, "--conversation-cache-mib")
+    shared_prefix_mib = info.get("shared_prefix_mib")
+    if shared_prefix_mib is None:
+        shared_prefix_mib = _flag_int_from_args(spawn_args, "--shared-prefix-mib")
+
+    info_tier = str(arena_info.get("tier") or "").strip()
+    if info_tier:
+        tier = info_tier
+    elif kv_cow or basinkv_paged or vram_park_mib > 0:
+        tier = "vram_cow"
+    elif env_park_vram == 0:
+        tier = "host_ram"
+    else:
+        tier = "default"
+
+    return {
+        "tier": tier,
+        "vram_park_mib": int(vram_park_mib),
+        "kv_cow": bool(kv_cow),
+        "basinkv_paged": bool(basinkv_paged),
+        "basinkv_pool_mib": int(basinkv_pool_mib or 0),
+        "conversation_cache_mib": int(conv_cache_mib) if isinstance(conv_cache_mib, int) else None,
+        "shared_prefix_mib": int(shared_prefix_mib) if isinstance(shared_prefix_mib, int) else None,
+        "vram_cow_bytes": int(arena_info.get("vram_cow_bytes") or info.get("kv_cow_bytes") or 0),
+        "total_vram_mib": int(round(total_vram_mib)) if total_vram_mib is not None else None,
+        "unified_memory": bool(unified) if unified is not None else (sys.platform == "darwin"),
+    }
 
 
 class ByteTokenizer:

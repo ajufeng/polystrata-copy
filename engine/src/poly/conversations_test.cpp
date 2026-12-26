@@ -24562,6 +24562,206 @@ void kv_cow_review_fixes_test() {
     }
 }
 
+void pinned_turn0_prescreenshot_protection_and_state_arena_test() {
+    // 1. Pinned Turn-0 pre-screenshot checkpoint survives rolling multimodal turns & restores at Turn-0 boundary.
+    {
+        CacheOptions o = options(64, 4);
+        o.checkpoints = 4;
+        o.every = 64;
+        o.pin_mib = 16;
+        o.radix_prefix = true;
+        Chat c(o);
+        std::vector<int32_t> turn0_sys = text(55741, 200);
+        c.ask(turn0_sys, 0);
+        check(c.kept.pin_current("turn0_sys", true) == Restored::ok,
+              "M2-1 pin: pinned Turn-0 pre-screenshot prefix");
+
+        // Run 10 multimodal turns with negative image tokens and rolling checkpoints (> o.checkpoints = 4),
+        // then simulate image-pruning returning to Turn-0 boundary + new screenshot!
+        std::vector<int32_t> convo = turn0_sys;
+        for (int turn = 1; turn <= 10; ++turn) {
+            convo.push_back(-10 - turn);
+            convo.push_back(-20 - turn);
+            const std::vector<int32_t> turn_text = text(56000 + turn * 100, 70);
+            convo.insert(convo.end(), turn_text.begin(), turn_text.end());
+            c.ask(convo, 0);
+        }
+        std::vector<int32_t> after_prune = turn0_sys;
+        after_prune.push_back(-99);
+        const std::vector<int32_t> fresh_q = text(59900, 40);
+        after_prune.insert(after_prune.end(), fresh_q.begin(), fresh_q.end());
+        const int64_t r = c.kept.resume(after_prune);
+        check(r == (int64_t) turn0_sys.size(),
+              "M2-1 pin: Turn-0 pre-screenshot checkpoint survived rolling turns & restored at 200");
+    }
+
+    // 2. Conversations respects park_vram_mib == 0 (disables GPU KV-CoW capture) and
+    //    pin_auto_prefix_cow2() / fit_auto_pins() enforce STRATA_PARK_VRAM_MIB BEFORE GPU allocation.
+    {
+        struct FakeKvCow : Fake {
+            bool cow_enabled = true;
+            uint64_t next_id = 1;
+            uint64_t bound_id = 0;
+            int64_t bound_len = 0;
+            struct Slab {
+                size_t bytes = 0;
+                int64_t len = 0;
+                int refs = 0;
+            };
+            std::map<uint64_t, Slab> slabs;
+            size_t next_capture_bytes = size_t{64} << 20;
+            int capture_calls = 0;
+
+            void reset() {
+                Fake::reset();
+                bound_id = 0;
+                bound_len = 0;
+            }
+            void load_state(const uint8_t* src, int64_t pos) {
+                Fake::load_state(src, pos);
+                if (bound_id != 0 && pos < bound_len) {
+                    bound_id = 0;
+                    bound_len = 0;
+                }
+            }
+            bool supports_kv_cow_prefix() const { return cow_enabled; }
+            int64_t kv_cow_idx_block() const { return 64; }
+            int64_t kv_cow_min_len() const { return 64; }
+            size_t kv_cow_capture_bytes(int64_t = -1) const { return next_capture_bytes; }
+            uint64_t kv_cow_bound_id() const { return bound_id; }
+            int64_t kv_cow_bound_len() const { return bound_len; }
+            uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+                if (!cow_enabled || len <= 0 || (len % 64) != 0 || len <= 64 || tail_end < len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                const uint64_t id = next_id++;
+                slabs[id] = Slab{next_capture_bytes, len, 1};
+                ++capture_calls;
+                bound_id = id;
+                bound_len = len;
+                at = len;
+                return id;
+            }
+            uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+                if (!cow_enabled || len <= 0 || (len % 64) != 0 || len <= 64 || len > at) return 0;
+                const uint64_t id = next_id++;
+                slabs[id] = Slab{next_capture_bytes, len, 1};
+                ++capture_calls;
+                bound_id = id;
+                bound_len = len;
+                return id;
+            }
+            bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+                auto it = slabs.find(id);
+                if (it == slabs.end() || len > it->second.len) return false;
+                bound_id = id;
+                bound_len = len;
+                at = len;
+                return true;
+            }
+            bool retain_kv_cow_prefix(uint64_t id) {
+                auto it = slabs.find(id);
+                if (it == slabs.end()) return false;
+                ++it->second.refs;
+                return true;
+            }
+            void release_kv_cow_prefix(uint64_t id) {
+                auto it = slabs.find(id);
+                if (it == slabs.end()) return;
+                if (--it->second.refs <= 0) {
+                    if (bound_id == id) {
+                        bound_id = 0;
+                        bound_len = 0;
+                    }
+                    slabs.erase(it);
+                }
+            }
+            size_t kv_cow_prefix_bytes(uint64_t id) const {
+                auto it = slabs.find(id);
+                return it == slabs.end() ? 0 : it->second.bytes;
+            }
+            size_t kv_cow_total_prefix_bytes() const {
+                size_t total = 0;
+                for (const auto& kv : slabs) total += kv.second.bytes;
+                return total;
+            }
+            bool has_kv_cow_prefix(uint64_t id) const { return slabs.count(id) > 0; }
+        };
+        static_assert(strata::poly::detail::HasKvCowPrefixApi<FakeKvCow>::value,
+                      "FakeKvCow must satisfy HasKvCowPrefixApi");
+        static_assert(strata::poly::detail::HasKvCowKeepLiveApi<FakeKvCow>::value,
+                      "FakeKvCow must satisfy HasKvCowKeepLiveApi");
+        static_assert(strata::poly::detail::HasKvCowCaptureBytesApi<FakeKvCow>::value,
+                      "FakeKvCow must satisfy HasKvCowCaptureBytesApi");
+
+        FakeKvCow fk_off;
+        CacheOptions off_opt = options(64, 2);
+        off_opt.auto_prefix_mib = 256;
+        off_opt.park_vram_mib = 0;
+        Conversations<FakeKvCow> host_only(fk_off, off_opt);
+        check(host_only.park_vram_mib() == 0 && !host_only.can_admit_kv_cow_capture(256),
+              "M2-1 arena: park_vram_mib=0 disables GPU KV-CoW capture");
+
+        // Tight VRAM cap (2 MiB) with generous host auto_prefix_mib (64 MiB):
+        // Populate 1 older host-RAM auto-prefix (kv_cow_id == 0), then test BOTH:
+        // (a) oversized 3 MiB KV-CoW falls back cleanly to host-RAM WITHOUT calling capture_kv_cow_prefix_keep_live(),
+        // (b) 3 distinct 1 MiB KV-CoW auto-prefixes allocate real GPU slabs, evict cow_a's GPU slab BEFORE allocating cow_c
+        //     so total GPU VRAM stays <= 2 MiB, and NEVER evict the oldest innocent host-RAM entry!
+        FakeKvCow fk_cap;
+        fk_cap.cow_enabled = false;
+        CacheOptions cap_opt = options(64, 4);
+        cap_opt.auto_prefix_mib = 64;
+        cap_opt.auto_prefix_slots = 8;
+        cap_opt.auto_prefix_min = 64;
+        cap_opt.park_vram_mib = 2;
+        Conversations<FakeKvCow> capped(fk_cap, cap_opt);
+        auto feed_and_pin = [&](const std::vector<int32_t>& seq, int64_t cut) {
+            const int64_t got = capped.resume(seq);
+            capped.prefix_at(cut);
+            for (int64_t i = got; i < (int64_t) seq.size(); ++i) {
+                capped.before(i, i + 1 == (int64_t) seq.size());
+                fk_cap.eval(&seq[(size_t) i], 1);
+                capped.read(&seq[(size_t) i], 1);
+            }
+            capped.prompt_was((int64_t) seq.size());
+            return capped.pin_auto_prefix(cut);
+        };
+        const std::vector<int32_t> host_pfx = text(77001, 128);
+        check(feed_and_pin(host_pfx + text(77002, 16), 128) == Restored::ok && capped.auto_prefix_count() == 1,
+              "fit_auto_pins: host-RAM auto-prefix populated");
+
+        // (a) Turn KV-CoW on with 3 MiB slab (> 2 MiB park_vram_mib cap):
+        //     pin_auto_prefix_cow2() must refuse upfront without allocating any GPU slab and fall back to host-RAM!
+        fk_cap.cow_enabled = true;
+        fk_cap.next_capture_bytes = size_t{3} << 20;
+        check(!capped.can_admit_kv_cow_capture(128),
+              "fit_auto_pins: oversized 3 MiB KV-CoW rejected upfront against 2 MiB park_vram_mib");
+        const std::vector<int32_t> big_pfx = text(77051, 128);
+        check(feed_and_pin(big_pfx + text(77052, 16), 128) == Restored::ok,
+              "pin_auto_prefix_cow2: oversized 3 MiB slab falls back cleanly to host-RAM auto-prefix");
+        check(fk_cap.capture_calls == 0 && fk_cap.slabs.empty(),
+              "pin_auto_prefix_cow2: oversized 3 MiB slab allocated ZERO GPU KV-CoW slabs");
+
+        // (b) Add 3 distinct 1 MiB KV-CoW auto-prefixes (total 3 MiB > 2 MiB VRAM cap, well within 64 MiB host cap):
+        //     must allocate real GPU slabs and evict cow_a's GPU slab, NEVER the oldest host-RAM entry!
+        fk_cap.next_capture_bytes = size_t{1} << 20;
+        const std::vector<int32_t> cow_a = text(77101, 128);
+        const std::vector<int32_t> cow_b = text(77201, 128);
+        const std::vector<int32_t> cow_c = text(77301, 128);
+        check(feed_and_pin(cow_a + text(77102, 16), 128) == Restored::ok, "fit_auto_pins: cow_a admitted (1 MiB)");
+        const uint64_t cow_a_slab_id = fk_cap.bound_id;
+        check(cow_a_slab_id != 0 && fk_cap.slabs.size() == 1, "fit_auto_pins: cow_a created real GPU KV-CoW slab");
+        check(feed_and_pin(cow_b + text(77202, 16), 128) == Restored::ok, "fit_auto_pins: cow_b admitted (2 MiB)");
+        check(fk_cap.slabs.size() == 2, "fit_auto_pins: cow_b created 2nd real GPU KV-CoW slab");
+        check(feed_and_pin(cow_c + text(77302, 16), 128) == Restored::ok, "fit_auto_pins: cow_c admitted by evicting cow_a");
+        // Release cur()'s live binding by resuming host_pfx so only auto_prefixes_ pins remain; cow_a slab must be gone!
+        const int64_t host_resume = capped.resume(host_pfx + text(77004, 16));
+        check(host_resume == 128,
+              "fit_auto_pins: host-RAM auto-prefix survived VRAM CoW eviction pressure");
+        check(fk_cap.slabs.count(cow_a_slab_id) == 0 && fk_cap.kv_cow_total_prefix_bytes() <= (size_t{2} << 20),
+              "fit_auto_pins: cow_a GPU slab evicted and total VRAM CoW <= 2 MiB park_vram_mib");
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -25248,6 +25448,7 @@ int main() {
             }
         }
     }
+    pinned_turn0_prescreenshot_protection_and_state_arena_test();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
