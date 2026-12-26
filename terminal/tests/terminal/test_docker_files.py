@@ -28,14 +28,15 @@ def sh_path(p) -> str:
 class Scripts(unittest.TestCase):
     @unittest.skipIf(SH is None, "needs sh")
     def test_shell_scripts_parse(self):
-        for name in ("entrypoint.sh", "strata-wrapper.sh", "healthcheck.sh", "build.sh", "publish.sh"):
+        for name in ("entrypoint.sh", "strata-wrapper.sh", "healthcheck.sh", "build.sh"):
             r = subprocess.run([SH, "-n", sh_path(DOCKER / name)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
 
     @unittest.skipIf(BASH is None, "needs bash")
-    def test_smoke_test_parses_with_bash(self):           # it is a bash script (process substitution), not POSIX sh
-        r = subprocess.run([BASH, "-n", sh_path(DOCKER / "smoke-test.sh")], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+    def test_smoke_test_parses_with_bash(self):           # bash scripts (arrays / process substitution), not POSIX sh
+        for name in ("smoke-test.sh", "publish.sh"):
+            r = subprocess.run([BASH, "-n", sh_path(DOCKER / name)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
 
     @unittest.skipIf(SH is None or shutil.which("tar") is None, "needs sh and tar")
     def test_build_script_exits_zero_after_assembling_a_context(self):
@@ -247,13 +248,16 @@ class Publishing(unittest.TestCase):
     """The scripts and the workflow that publish the images (docker/publish.sh, docker/fetch-engines.py, .github/workflows/docker-images.yml)."""
     WORKFLOW = ROOT.parent / ".github" / "workflows" / "docker-images.yml"
 
-    @unittest.skipIf(SH is None, "needs sh")
+    @unittest.skipIf(BASH is None, "needs bash")
     def test_publish_script_parses_and_defaults_to_not_pushing(self):
         path = DOCKER / "publish.sh"
-        self.assertEqual(subprocess.run([SH, "-n", sh_path(path)], capture_output=True, text=True).returncode, 0)
+        self.assertEqual(subprocess.run([BASH, "-n", sh_path(path)], capture_output=True, text=True).returncode, 0)
         text = path.read_text(encoding="utf-8")
         self.assertNotIn("\r", text)
         self.assertIn('push=""', text)                      # no --push, no docker push
+        self.assertIn('image="ghcr.io/simplexai-labs/polystrata"', text)
+        self.assertIn('github_repo="simplexai-labs/PolyStrata"', text)
+        self.assertNotIn("niko1221/strata", text.lower())
         pushes = re.findall(r'^[^#\n]*docker push "', text, re.M)
         self.assertEqual(len(pushes), 2, pushes)             # the version tag and latest-<flavor>, both inside `if [ -n "$push" ]`
 
@@ -301,9 +305,283 @@ class Publishing(unittest.TestCase):
         self.assertEqual(data["permissions"], {"contents": "read"})
         self.assertEqual(data["jobs"]["image"]["permissions"], {"contents": "read", "packages": "write"})
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("ghcr.io/niko1221/strata", text)
+        self.assertNotIn("niko1221/strata", text.lower())
+        self.assertIn("ghcr.io/%s/polystrata", text)
         self.assertIn("docker/publish.sh", text)
         self.assertNotIn("${{ secrets.GITHUB_TOKEN }}\" |", text)   # the token goes through an env variable, not into the command line
+
+    def test_workflow_security_invariants(self):
+        data = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
+        checkout_count = 0
+        for job_name, job in data["jobs"].items():
+            trusted_checkout = False
+            for step in job["steps"]:
+                run_cmd = step.get("run")
+                if run_cmd is not None:
+                    self.assertNotRegex(
+                        run_cmd,
+                        r"\$\{\{",
+                        f"job {job_name!r} step {step.get('name')!r} interpolates GitHub expression inside run:",
+                    )
+                uses = step.get("uses", "")
+                if uses.startswith("actions/checkout"):
+                    checkout_count += 1
+                    self.assertRegex(
+                        uses,
+                        r"^actions/checkout@[0-9a-f]{40}$",
+                        f"job {job_name!r} actions/checkout must be pinned to a 40-char commit SHA: {uses}",
+                    )
+                    with_cfg = step.get("with") or {}
+                    self.assertIs(
+                        with_cfg.get("persist-credentials"),
+                        False,
+                        f"job {job_name!r} actions/checkout must set persist-credentials: false",
+                    )
+                    ref = str(with_cfg.get("ref", ""))
+                    self.assertNotIn("inputs.", ref, f"job {job_name!r} must not pass raw inputs.* directly to checkout ref")
+                    if not ref and "path" not in with_cfg:
+                        trusted_checkout = True
+                    if ref:
+                        self.assertEqual(with_cfg.get("path"), "source", "source_ref checkout must be isolated under path: source")
+            self.assertTrue(trusted_checkout, f"job {job_name!r} must check out the trusted workflow ref")
+        self.assertGreaterEqual(checkout_count, 3)
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn('"${args[@]}"', text)
+        self.assertIn('"${pub_args[@]}"', text)
+        self.assertNotIn("fetch-engines.py $args", text)
+        self.assertNotIn("$PUSH", text.split("tools/docker/publish.sh", 1)[1].splitlines()[0])
+
+    @unittest.skipIf(BASH is None, "needs bash")
+    def test_workflow_validate_step_rejects_unsafe_inputs_and_derives_image(self):
+        import os
+        import tempfile
+        data = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
+        validate_step = next(s for s in data["jobs"]["plan"]["steps"] if s.get("id") == "validate")
+        script = validate_step["run"]
+
+        def run_validate(tag: str, want: str = "", source_ref: str = "", owner: str = "SimplexAI-Labs"):
+            with tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp) / "github_output"
+                out_file.write_text("", encoding="utf-8")
+                env = dict(os.environ, TAG=tag, WANT=want, SOURCE_REF=source_ref, REPO_OWNER=owner, GITHUB_OUTPUT=sh_path(out_file))
+                r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=env)
+                outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line)
+                return r, outputs
+
+        r, out = run_validate("v0.2.20-poly.18", want="cuda13,rocm-gfx120x", source_ref="", owner="SimplexAI-Labs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["source_ref"], "refs/tags/v0.2.20-poly.18")
+        self.assertEqual(out["image"], "ghcr.io/simplexai-labs/polystrata")
+
+        r, out = run_validate("v0.2.7", source_ref="main", owner="simplexai-labs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["source_ref"], "refs/heads/main")
+        self.assertEqual(out["image"], "ghcr.io/simplexai-labs/polystrata")
+
+        r, out = run_validate("v0.2.7", want="sycl", source_ref="v0.2.8-rc.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out["source_ref"], "refs/tags/v0.2.8-rc.1")
+
+        for bad_source in ("feat/unreviewed", "a" * 40, "refs/pull/123/head", "HEAD~1", "main;id", "$(id)", "v0.2.7..v0.2.8"):
+            r, _ = run_validate("v0.2.7", source_ref=bad_source)
+            self.assertNotEqual(r.returncode, 0, f"source_ref {bad_source!r} should be rejected")
+
+        for bad_tag in ('v0.2.7"; id; #', "v0.2.7$(id)", "v0.2.7 * ", "../../evil", "main", "v0.2.7..1"):
+            r, _ = run_validate(bad_tag)
+            self.assertNotEqual(r.returncode, 0, f"release_tag {bad_tag!r} should be rejected")
+
+        for bad_want in ("cuda13;id", "cuda13 *", "unknown", "cuda13,", ",cuda13", "cuda13, cuda12"):
+            r, _ = run_validate("v0.2.7", want=bad_want)
+            self.assertNotEqual(r.returncode, 0, f"flavors {bad_want!r} should be rejected")
+
+    @unittest.skipIf(BASH is None, "needs bash")
+    def test_workflow_summary_step_treats_inputs_as_data(self):
+        import os
+        import tempfile
+        data = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
+        summary_step = next(s for s in data["jobs"]["image"]["steps"] if s.get("name") == "Summary")
+        with tempfile.TemporaryDirectory() as tmp:
+            summary_file = Path(tmp) / "summary.md"
+            marker = Path(tmp) / "pwned"
+            payload_tag = f'v0.2.7"; touch "{sh_path(marker)}"; #'
+            payload_flavor = f'$(touch "{sh_path(marker)}")'
+            env = dict(
+                os.environ,
+                FLAVOR=payload_flavor,
+                INPUT_TAG=payload_tag,
+                PUSHED="false",
+                IMAGE="ghcr.io/simplexai-labs/polystrata",
+                GITHUB_STEP_SUMMARY=sh_path(summary_file),
+            )
+            r = subprocess.run([BASH, "-c", summary_step["run"]], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(marker.exists(), "Summary step executed shell payload")
+            summary = summary_file.read_text(encoding="utf-8")
+            self.assertIn(payload_tag, summary)
+            self.assertIn(payload_flavor, summary)
+
+    @unittest.skipIf(BASH is None or shutil.which("git") is None, "needs bash and git")
+    def test_workflow_verify_source_ref_step_accepts_matching_ref_and_rejects_tampering(self):
+        import os
+        import tempfile
+
+        data = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
+        verify_step = next(s for s in data["jobs"]["image"]["steps"] if s.get("name") == "Verify checked-out source ref")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "source"
+            src.mkdir()
+            git_env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME="Test",
+                GIT_AUTHOR_EMAIL="test@example.com",
+                GIT_COMMITTER_NAME="Test",
+                GIT_COMMITTER_EMAIL="test@example.com",
+            )
+            subprocess.run(["git", "init", "-b", "main"], cwd=src, env=git_env, check=True, capture_output=True)
+            (src / "a.txt").write_text("one\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=src, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=src, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "tag", "v0.2.7"], cwd=src, env=git_env, check=True, capture_output=True)
+
+            ok_main = subprocess.run(
+                [BASH, "-c", verify_step["run"]],
+                cwd=tmp,
+                env=dict(os.environ, EXPECTED_REF="refs/heads/main"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_main.returncode, 0, ok_main.stderr)
+
+            ok_tag = subprocess.run(
+                [BASH, "-c", verify_step["run"]],
+                cwd=tmp,
+                env=dict(os.environ, EXPECTED_REF="refs/tags/v0.2.7"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_tag.returncode, 0, ok_tag.stderr)
+
+            bad_ref = subprocess.run(
+                [BASH, "-c", verify_step["run"]],
+                cwd=tmp,
+                env=dict(os.environ, EXPECTED_REF="refs/heads/feat/evil"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_ref.returncode, 0)
+
+            (src / "b.txt").write_text("two\n", encoding="utf-8")
+            subprocess.run(["git", "add", "b.txt"], cwd=src, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "drift"], cwd=src, env=git_env, check=True, capture_output=True)
+            mismatch = subprocess.run(
+                [BASH, "-c", verify_step["run"]],
+                cwd=tmp,
+                env=dict(os.environ, EXPECTED_REF="refs/tags/v0.2.7"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(mismatch.returncode, 0)
+
+    @unittest.skipIf(BASH is None, "needs bash")
+    def test_publish_script_quotes_args_without_word_splitting_or_glob_expansion(self):
+        import json
+        import os
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            bindir = tpath / "bin"
+            bindir.mkdir()
+            (tpath / "match_one.txt").write_text("x", encoding="utf-8")
+            (tpath / "match_two.txt").write_text("y", encoding="utf-8")
+            argv_log = tpath / "argv.json"
+
+            docker_stub = bindir / "docker"
+            docker_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+            docker_stub.chmod(0o755)
+
+            recorder = bindir / "record_argv.py"
+            recorder.write_text(
+                "import json, os, sys\n"
+                "with open(os.environ['ARGV_LOG'], 'w', encoding='utf-8') as fh:\n"
+                "    json.dump(sys.argv[1:], fh)\n"
+                "print('cuda13\\tcuda\\tSKIP')\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            py_stub = bindir / "fake-python"
+            py_stub.write_text(
+                f"#!/bin/sh\nexec \"{sh_path(sys.executable)}\" \"{sh_path(recorder)}\" \"$@\"\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            py_stub.chmod(0o755)
+
+            env = dict(
+                os.environ,
+                PATH=f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+                PYTHON=sh_path(py_stub),
+                ARGV_LOG=str(argv_log),
+                MSYS_NO_PATHCONV="1",
+            )
+            tricky_source = "dir with spaces * [1] match_*.txt"
+            r = subprocess.run(
+                [
+                    BASH,
+                    sh_path(DOCKER / "publish.sh"),
+                    "--source",
+                    tricky_source,
+                    "--version",
+                    "0.2.7-test",
+                    "--flavors",
+                    "cuda13",
+                ],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)     # SKIP -> exit 3 (no flavor built)
+            recorded = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertIn("--source", recorded)
+            self.assertEqual(recorded[recorded.index("--source") + 1], tricky_source)
+
+            argv_log.unlink()
+            r2 = subprocess.run(
+                [
+                    BASH,
+                    sh_path(DOCKER / "publish.sh"),
+                    "--release-tag",
+                    "v0.2.7",
+                    "--flavors",
+                    "cuda13",
+                ],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r2.returncode, 3, r2.stdout + r2.stderr)
+            recorded2 = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertEqual(recorded2[recorded2.index("--release-tag") + 1], "v0.2.7")
+            self.assertEqual(recorded2[recorded2.index("--repo") + 1], "simplexai-labs/PolyStrata")
+
+            for bad_args in (
+                ["--release-tag", "v0.2.7$(id)", "--flavors", "cuda13"],
+                ["--release-tag", "v0.2.7", "--flavors", "cuda13 *"],
+                ["--release-tag", "v0.2.7", "--flavors", "cuda13", "--repo", "../evil"],
+                ["--release-tag", "v0.2.7", "--flavors", "cuda13", "--image", "ghcr.io/Upper/polystrata"],
+                ["--release-tag", "v0.2.7", "--flavors", "cuda13", "--image", "ghcr.io/a/b;id"],
+            ):
+                bad = subprocess.run(
+                    [BASH, sh_path(DOCKER / "publish.sh"), *bad_args],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(bad.returncode, 2, f"expected exit 2 for {bad_args!r}, got {bad.returncode}: {bad.stderr}")
 
 
 if __name__ == "__main__":

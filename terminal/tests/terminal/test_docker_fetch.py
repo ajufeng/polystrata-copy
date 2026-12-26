@@ -101,6 +101,30 @@ class FetchEngines(unittest.TestCase):
         self.assertTrue((Path(hy4_out) / "engine-component.json").is_file())
         self.assertEqual(json.loads((Path(hy4_out) / "engine-component.json").read_text(encoding="utf-8")).get("shape"), "hy4")
 
+    def test_defaults_to_polystrata_repo_and_validates_release_tag_and_repo(self):
+        r = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("simplexai-labs/PolyStrata", r.stdout)
+        self.assertNotIn("Niko1221/Strata", r.stdout)
+
+        bad_tag = subprocess.run(
+            [sys.executable, str(SCRIPT), "--release-tag", "v0.2.7/../../evil", "--list"],
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+        )
+        self.assertEqual(bad_tag.returncode, 2, bad_tag.stderr)
+        self.assertIn("invalid --release-tag", bad_tag.stderr)
+
+        bad_repo = subprocess.run(
+            [sys.executable, str(SCRIPT), "--release-tag", "v0.2.7", "--repo", "../evil", "--list"],
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+        )
+        self.assertEqual(bad_repo.returncode, 2, bad_repo.stderr)
+        self.assertIn("invalid --repo", bad_repo.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

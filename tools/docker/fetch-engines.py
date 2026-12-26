@@ -20,6 +20,7 @@ stderr. Nothing is installed anywhere and nothing is pushed. Needs only the Pyth
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -39,6 +40,9 @@ FLAVORS = {
     "sycl": ("sycl", None, "sycl"),                 # Intel Arc; only when the release has a Linux SYCL package
 }
 PLATFORM = "linux-x86_64"
+DEFAULT_REPO = "simplexai-labs/PolyStrata"
+RELEASE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z_-]+(\.[0-9A-Za-z_-]+)*)?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def log(message: str) -> None:
@@ -121,7 +125,7 @@ def fetch_one(feed: feedmod.Feed, pkg: feedmod.EnginePackage, out: Path, trusted
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--release-tag", help="the GitHub release tag, for example v0.2.7")
-    ap.add_argument("--repo", default="Niko1221/Strata", help="owner/name of the GitHub repository (default %(default)s)")
+    ap.add_argument("--repo", default=DEFAULT_REPO, help="owner/name of the GitHub repository (default %(default)s)")
     ap.add_argument("--source", help="a release folder or base URL holding strata-feed.json(.sig) and the archives (instead of --release-tag)")
     ap.add_argument("--flavors", default=",".join(FLAVORS), help="comma separated; default: all (%s)" % ", ".join(FLAVORS))
     ap.add_argument("--out", type=Path, help="where the unpacked package folders go")
@@ -132,7 +136,14 @@ def main() -> int:
         ap.error("give exactly one of --release-tag and --source")
     if not a.list and not a.out:
         ap.error("--out is required")
+    if a.release_tag:
+        if not RELEASE_TAG_RE.match(a.release_tag) or len(a.release_tag) > 128:
+            ap.error(f"invalid --release-tag {a.release_tag!r} (expected vX.Y.Z[(.|-)suffix])")
+        if not REPO_RE.match(a.repo) or ".." in a.repo:
+            ap.error(f"invalid --repo {a.repo!r} (expected owner/name)")
     flavors = [f.strip() for f in a.flavors.split(",") if f.strip()]
+    if not flavors:
+        ap.error("no flavors requested")
     unknown = [f for f in flavors if f not in FLAVORS]
     if unknown:
         ap.error(f"unknown flavor {', '.join(unknown)} (known: {', '.join(FLAVORS)})")

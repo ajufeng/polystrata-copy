@@ -6,7 +6,7 @@ name: Docker images
 # For each flavor the job downloads the engine package from the release and checks it against the signed update feed
 # (tools/docker/fetch-engines.py: the feed's Ed25519 signature, the archive's SHA-256, the manifest hash, the package signature,
 # every file's hash), builds the image with tools/docker/build.sh and, only when "push" is on, pushes
-#   ghcr.io/niko1221/strata:<version>-<flavor>   and   ghcr.io/niko1221/strata:latest-<flavor>
+#   ghcr.io/<owner>/polystrata:<version>-<flavor>   and   ghcr.io/<owner>/polystrata:latest-<flavor>
 # The first run with "push" off builds everything without publishing it (a dry run).
 
 on:
@@ -32,7 +32,7 @@ on:
         default: true
         type: boolean
       source_ref:
-        description: 'Git ref of the tools/docker/Dockerfile.src and the Terminal sources (empty: the release tag)'
+        description: 'Git ref of the Terminal sources: empty (the release tag), main, or a release tag (vX.Y.Z...)'
         required: false
         default: ''
         type: string
@@ -40,32 +40,91 @@ on:
 permissions:
   contents: read
 
-env:
-  IMAGE: ghcr.io/niko1221/strata
+defaults:
+  run:
+    shell: bash
 
 jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
       flavors: ${{ steps.list.outputs.flavors }}
+      source_ref: ${{ steps.validate.outputs.source_ref }}
+      image: ${{ steps.validate.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout trusted workflow scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.source_ref || inputs.release_tag }}
+          persist-credentials: false
+      - name: Validate inputs and resolve source ref
+        id: validate
+        env:
+          TAG: ${{ inputs.release_tag }}
+          WANT: ${{ inputs.flavors }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          tag_re='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z_-]+(\.[0-9A-Za-z_-]+)*)?$'
+          if [[ ! "$TAG" =~ $tag_re ]] || (( ${#TAG} > 128 )); then
+            echo "::error::Invalid release_tag: must match vX.Y.Z[(.|-)suffix]" >&2
+            exit 1
+          fi
+          if [[ -n "$WANT" ]]; then
+            if [[ ! "$WANT" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]]; then
+              echo "::error::Invalid flavors input: expected comma-separated flavor names" >&2
+              exit 1
+            fi
+            IFS=',' read -r -a requested_flavors <<< "$WANT"
+            for f in "${requested_flavors[@]}"; do
+              case "$f" in
+                cuda13|cuda12|rocm-gfx120x|rocm-gfx110x|rocm-gfx1151|sycl) ;;
+                *)
+                  echo "::error::Unknown flavor in flavors input: $f" >&2
+                  exit 1
+                  ;;
+              esac
+            done
+          fi
+          if [[ -z "$SOURCE_REF" ]]; then
+            resolved_ref="refs/tags/$TAG"
+          elif [[ "$SOURCE_REF" == "main" ]]; then
+            resolved_ref="refs/heads/main"
+          elif [[ "$SOURCE_REF" =~ $tag_re ]] && (( ${#SOURCE_REF} <= 128 )); then
+            resolved_ref="refs/tags/$SOURCE_REF"
+          else
+            echo "::error::Invalid source_ref: only empty (release_tag), 'main', or a release tag (vX.Y.Z...) is allowed" >&2
+            exit 1
+          fi
+          owner_lower="${REPO_OWNER,,}"
+          if [[ ! "$owner_lower" =~ ^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$ ]]; then
+            echo "::error::Invalid repository owner for GHCR image name" >&2
+            exit 1
+          fi
+          {
+            printf 'source_ref=%s\n' "$resolved_ref"
+            printf 'image=ghcr.io/%s/polystrata\n' "$owner_lower"
+          } >> "$GITHUB_OUTPUT"
       - name: Which flavors does the release have a package for
         id: list
         env:
           WANT: ${{ inputs.flavors }}
           TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
         run: |
-          set -eu
-          args="--release-tag $TAG --list --skip-missing"
-          [ -n "$WANT" ] && args="$args --flavors $WANT"
-          python3 tools/docker/fetch-engines.py $args > list.tsv
+          set -euo pipefail
+          args=(--release-tag "$TAG" --repo "$REPO" --list --skip-missing)
+          if [[ -n "$WANT" ]]; then
+            args+=(--flavors "$WANT")
+          fi
+          python3 tools/docker/fetch-engines.py "${args[@]}" > list.tsv
           cat list.tsv
           flavors=$(awk -F'\t' '$3 != "SKIP" {printf "%s\"%s\"", (n++ ? "," : ""), $1}' list.tsv)
-          [ -n "$flavors" ] || { echo "the release has no engine package for any requested flavor"; exit 1; }
-          echo "flavors=[$flavors]" >> "$GITHUB_OUTPUT"
+          if [[ -z "$flavors" ]]; then
+            echo "the release has no engine package for any requested flavor" >&2
+            exit 1
+          fi
+          printf 'flavors=[%s]\n' "$flavors" >> "$GITHUB_OUTPUT"
 
   image:
     needs: plan
@@ -80,9 +139,36 @@ jobs:
       matrix:
         flavor: ${{ fromJSON(needs.plan.outputs.flavors) }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout trusted workflow scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.source_ref || inputs.release_tag }}
+          persist-credentials: false
+      - name: Checkout validated Terminal sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.source_ref }}
+          path: source
+          persist-credentials: false
+      - name: Verify checked-out source ref
+        env:
+          EXPECTED_REF: ${{ needs.plan.outputs.source_ref }}
+        run: |
+          set -euo pipefail
+          ref_re='^(refs/heads/main|refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z_-]+(\.[0-9A-Za-z_-]+)*)?)$'
+          if [[ ! "$EXPECTED_REF" =~ $ref_re ]] || (( ${#EXPECTED_REF} > 140 )); then
+            echo "::error::Unexpected source_ref passed to image job" >&2
+            exit 1
+          fi
+          head_sha=$(git -C source rev-parse --verify HEAD)
+          if [[ "$EXPECTED_REF" == "refs/heads/main" ]]; then
+            ref_sha=$(git -C source rev-parse --verify refs/remotes/origin/main 2>/dev/null || git -C source rev-parse --verify refs/heads/main)
+          else
+            ref_sha=$(git -C source rev-parse --verify "${EXPECTED_REF}^{commit}")
+          fi
+          if [[ "$head_sha" != "$ref_sha" ]]; then
+            echo "::error::Checked-out source HEAD ($head_sha) does not match $EXPECTED_REF ($ref_sha)" >&2
+            exit 1
+          fi
       - name: Free disk space (the runner has about 14 GB; a package plus its image needs about 10 GB)
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
@@ -98,17 +184,40 @@ jobs:
         env:
           TAG: ${{ inputs.release_tag }}
           FLAVOR: ${{ matrix.flavor }}
-          PUSH: ${{ inputs.push && '--push' || '' }}
-          LATEST: ${{ !inputs.latest && '--no-latest' || '' }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          REPO: ${{ github.repository }}
+          PUSH: ${{ inputs.push }}
+          LATEST: ${{ inputs.latest }}
         run: |
-          tools/docker/publish.sh --release-tag "$TAG" --flavors "$FLAVOR" --image "$IMAGE" $PUSH $LATEST
+          set -euo pipefail
+          pub_args=(
+            --release-tag "$TAG"
+            --repo "$REPO"
+            --source-dir "$GITHUB_WORKSPACE/source"
+            --flavors "$FLAVOR"
+            --image "$IMAGE"
+          )
+          if [[ "$PUSH" == "true" ]]; then
+            pub_args+=(--push)
+          fi
+          if [[ "$LATEST" != "true" ]]; then
+            pub_args+=(--no-latest)
+          fi
+          tools/docker/publish.sh "${pub_args[@]}"
+      - name: Log out of ghcr.io
+        if: ${{ always() && inputs.push }}
+        run: docker logout ghcr.io >/dev/null 2>&1 || true
       - name: Summary
         if: ${{ always() }}
-        run: |
-          {
-            echo "### ${{ matrix.flavor }}"
-            echo "- release: ${{ inputs.release_tag }}, pushed: ${{ inputs.push }}"
-            echo "- image: \`$IMAGE:${INPUT_TAG#v}-${{ matrix.flavor }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
         env:
+          FLAVOR: ${{ matrix.flavor }}
           INPUT_TAG: ${{ inputs.release_tag }}
+          PUSHED: ${{ inputs.push }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          {
+            printf '### %s\n' "$FLAVOR"
+            printf -- '- release: %s, pushed: %s\n' "$INPUT_TAG" "$PUSHED"
+            printf -- '- image: `%s:%s-%s`\n' "$IMAGE" "${INPUT_TAG#v}" "$FLAVOR"
+          } >> "$GITHUB_STEP_SUMMARY"
