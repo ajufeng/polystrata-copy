@@ -143,7 +143,10 @@ class StaticSecurityGuards(unittest.TestCase):
         sh = INSTALL_SH.read_text(encoding="utf-8")
         self.assertNotIn("set -- $line", sh)
         self.assertIn("set -f", sh)
+        self.assertIn("validate_feed_url", sh)
+        self.assertIn("--proto-redir", sh)
         self.assertIn("validate_version", sh)
+        self.assertLess(sh.index('validate_feed_url "$FEED"'), sh.index('fetch "$FEED/install-manifest.txt"'))
         self.assertLess(sh.index("verify_feed_python \"$py3\""), sh.index("tar -xzf"))
         self.assertLess(sh.index("verify_feed_openssl"), sh.index("tar -xzf"))
         self.assertLess(sh.index("validate_version \"$version\""), sh.index('rm -rf "$dest.incoming"'))
@@ -152,9 +155,17 @@ class StaticSecurityGuards(unittest.TestCase):
         ps1 = INSTALL_PS1.read_text(encoding="utf-8")
         self.assertIn("# <ed25519-verify>", ps1)
         self.assertIn("# </ed25519-verify>", ps1)
+        self.assertIn("# <feed-url-guard>", ps1)
+        self.assertIn("# </feed-url-guard>", ps1)
+        self.assertIn("# <cmd-shim-guard>", ps1)
+        self.assertIn("# </cmd-shim-guard>", ps1)
+        self.assertIn("Assert-SafeFeedUrl $feed", ps1)
+        self.assertIn("ResponseUri.Scheme -ine 'https'", ps1)
+        self.assertIn("Write-FallbackLauncher $current $dest", ps1)
         self.assertIn("Verify-SignedFeed", ps1)
         self.assertIn("^[0-9A-Za-z][0-9A-Za-z._-]*$", ps1)
         self.assertIn("[IO.Path]::GetDirectoryName($dest)", ps1)
+        self.assertLess(ps1.index("Assert-SafeFeedUrl $feed"), ps1.index('Fetch "$feed/install-manifest.txt"'))
         self.assertLess(ps1.index("Verify-SignedFeed $feedJson $feedSig"), ps1.index("Expand-Archive"))
         self.assertLess(ps1.index("Verify-SignedFeed $feedJson $feedSig"), ps1.index("& $strata update --check"))
         self.assertLess(ps1.index("GetDirectoryName($dest)"), ps1.index("Remove-Item -Recurse -Force $incoming"))
@@ -469,10 +480,86 @@ class InstallShSecurity(unittest.TestCase):
         self.assertIn("install python3 or OpenSSL", r.stderr)
         self.assertFalse(marker.exists())
 
+    def test_rejects_non_loopback_http_and_non_http_schemes_before_network(self):
+        # Put a fake curl first on PATH that records any attempted network call.
+        net_marker = self.root / "curl_called.txt"
+        fakes = self.root / "fake_net_bin"
+        fakes.mkdir()
+        fake_curl = fakes / "curl"
+        fake_curl.write_text(f"#!/bin/sh\necho called > '{net_marker}'\nexit 99\n", encoding="utf-8", newline="\n")
+        fake_curl.chmod(0o755)
+        path_env = str(fakes) + os.pathsep + os.environ["PATH"]
+
+        bad_feeds = [
+            "http://example.com/strata",
+            "http://192.168.1.50:8099/strata",
+            "http://127.0.0.1.evil.com/strata",
+            "http://127.0.0.1@evil.com/strata",
+            "http://localhost.evil.com/strata",
+            "http://localhost@evil.com/strata",
+            "http://[::1]@evil.com/strata",
+            "file:///tmp/strata-feed",
+            "ftp://example.com/strata",
+            "http://example.com/strata\nhttp://127.0.0.1:8099",
+        ]
+        for bad_url in bad_feeds:
+            with self.subTest(feed=bad_url):
+                r = self._run_sh(
+                    data_dir=self.root / "data_badfeed",
+                    bin_dir=self.root / "bin_badfeed",
+                    extra_env={"STRATA_FEED": bad_url, "PATH": path_env},
+                )
+                self.assertNotEqual(r.returncode, 0, f"should reject feed {bad_url!r}: {r.stdout} {r.stderr}")
+                self.assertIn("refusing unsafe STRATA_FEED URL", r.stderr)
+                self.assertFalse(net_marker.exists(), f"network call attempted for rejected feed {bad_url!r}")
+
+    def test_allows_loopback_http_and_rejects_plaintext_http_rel_downgrade(self):
+        # Loopback http://127.0.0.1:<port> succeeds for a valid signed feed
+        ok_archive = _make_tar_gz({"bin/strata": b"#!/bin/sh\nexit 0\n"}, executable={"bin/strata"})
+        _write_signed_feed(
+            self.feed_dir,
+            key=self.key,
+            plat=PLAT,
+            fmt="tar.gz",
+            version="3.0.0",
+            rel_url="control/strata-control-3.0.0.tar.gz",
+            archive_bytes=ok_archive,
+            feed_name=FEED_FILE,
+        )
+        r_ok = self._run_sh(
+            data_dir=self.root / "data_loopback_ok",
+            bin_dir=self.root / "bin_loopback_ok",
+            extra_env={"STRATA_INSTALL_TEST_TRUST": "1"},
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+        # Loopback http://localhost and http://[::1] pass URL validation (fail at refused port, not URL guard)
+        for loop_url in ("http://localhost:9", "http://[::1]:9"):
+            with self.subTest(feed=loop_url):
+                r_loop = self._run_sh(
+                    data_dir=self.root / "data_loop_check",
+                    bin_dir=self.root / "bin_loop_check",
+                    extra_env={"STRATA_FEED": loop_url},
+                )
+                self.assertNotEqual(r_loop.returncode, 0)
+                self.assertNotIn("refusing unsafe STRATA_FEED URL", r_loop.stderr)
+
+        # Plaintext http:// downgrade inside manifest rel field is rejected before download
+        (self.feed_dir / "install-manifest.txt").write_text(
+            f"{PLAT} 3.0.0 http://evil.example/terminal.tar.gz {'a' * 64} 1024\n", encoding="utf-8"
+        )
+        r_down = self._run_sh(
+            data_dir=self.root / "data_rel_http",
+            bin_dir=self.root / "bin_rel_http",
+            extra_env={"STRATA_INSTALL_TEST_TRUST": "1"},
+        )
+        self.assertNotEqual(r_down.returncode, 0)
+        self.assertIn("invalid archive path", r_down.stderr)
+
 
 @unittest.skipUnless(POWERSHELL, "needs Windows PowerShell")
 class WindowsPowerShellSecurity(unittest.TestCase):
-    """Live PowerShell execution tests for install.ps1 Ed25519/traversal/tamper guards and START-HERE.bat :pyorg."""
+    """Live PowerShell execution tests for install.ps1 Ed25519/traversal/tamper/URL/shim guards and START-HERE.bat :pyorg."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="strata-sec-win-")
@@ -480,27 +567,41 @@ class WindowsPowerShellSecurity(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.key = signing.generate_key()
 
-    def _run_ps1(self, feed_dir: Path, data_dir: Path, *, test_trust: bool = True) -> subprocess.CompletedProcess:
-        runner = self.root / "run_install.ps1"
-        trust_line = "$env:STRATA_INSTALL_TEST_TRUST = '1'" if test_trust else "Remove-Item Env:STRATA_INSTALL_TEST_TRUST -ErrorAction SilentlyContinue"
-        runner.write_text(
-            "$ErrorActionPreference = 'Continue'\n"
-            f"$env:STRATA_FEED = 'file:///{feed_dir.as_posix()}'\n"
-            f"$env:STRATA_DATA_DIR = '{data_dir}'\n"
-            "$env:STRATA_NO_PATH = '1'\n"
-            "Remove-Item Env:STRATA_UPDATE_TRUSTED_KEYS -ErrorAction SilentlyContinue\n"
-            f"{trust_line}\n"
-            f"try {{ Invoke-Expression (Get-Content -Raw -LiteralPath '{INSTALL_PS1}'); exit 0 }} catch {{ exit 1 }}\n",
-            encoding="utf-8-sig",
-        )
-        return subprocess.run(
-            [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-        )
+    def _run_ps1(self, feed_dir: Path, data_dir: Path, *, test_trust: bool = True, feed_url: str | None = None) -> subprocess.CompletedProcess:
+        server = None
+        if feed_url is None:
+            handler = partial(SimpleHTTPRequestHandler, directory=str(feed_dir))
+            handler.log_message = lambda *a, **k: None  # type: ignore[attr-defined]
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            feed_url = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            runner = self.root / "run_install.ps1"
+            trust_line = "$env:STRATA_INSTALL_TEST_TRUST = '1'" if test_trust else "Remove-Item Env:STRATA_INSTALL_TEST_TRUST -ErrorAction SilentlyContinue"
+            escaped_feed = feed_url.replace("'", "''")
+            escaped_data = str(data_dir).replace("'", "''")
+            runner.write_text(
+                "$ErrorActionPreference = 'Continue'\n"
+                f"$env:STRATA_FEED = '{escaped_feed}'\n"
+                f"$env:STRATA_DATA_DIR = '{escaped_data}'\n"
+                "$env:STRATA_NO_PATH = '1'\n"
+                "Remove-Item Env:STRATA_UPDATE_TRUSTED_KEYS -ErrorAction SilentlyContinue\n"
+                f"{trust_line}\n"
+                f"try {{ Invoke-Expression (Get-Content -Raw -LiteralPath '{INSTALL_PS1}'); exit 0 }} catch {{ exit 1 }}\n",
+                encoding="utf-8-sig",
+            )
+            return subprocess.run(
+                [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+        finally:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
 
     def test_powershell_ed25519_verifier_matches_signing_py(self):
         ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
@@ -624,6 +725,90 @@ class WindowsPowerShellSecurity(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("SHA-256 mismatch", r.stdout + r.stderr)
         self.assertEqual(list(temp_dir.iterdir()), [], "unique temp directory must be cleaned up in finally")
+
+    def test_install_ps1_rejects_non_loopback_http_and_allows_loopback(self):
+        ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
+        m = re.search(r"# <feed-url-guard>\r?\n(.*?)# </feed-url-guard>", ps1_text, re.S)
+        self.assertIsNotNone(m)
+        guard_src = m.group(1)
+        script = self.root / "feed_url_test.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "function Die([string]$msg) { throw $msg }\n"
+            + guard_src
+            + "\n"
+            + "$good = @('https://github.com/Niko1221/Strata/releases/latest/download', 'https://example.org:8443/feed', 'http://127.0.0.1:8099', 'http://127.0.0.1/feed', 'http://localhost:8099/feed', 'http://[::1]:8099/feed')\n"
+            + "$bad = @('http://example.com/feed', 'http://192.168.1.50:8099/feed', 'http://127.0.0.1.evil.com/feed', 'http://127.0.0.1@evil.com/feed', 'http://localhost.evil.com/feed', 'http://localhost@evil.com/feed', 'http://[::1]@evil.com/feed', 'file:///C:/feed', 'ftp://example.com/feed')\n"
+            + "foreach ($u in $good) { Assert-SafeFeedUrl $u }\n"
+            + "foreach ($u in $bad) {\n"
+            + "  $rejected = $false\n"
+            + "  try { Assert-SafeFeedUrl $u } catch { $rejected = $true }\n"
+            + "  if (-not $rejected) { throw \"FAILED TO REJECT: $u\" }\n"
+            + "}\n"
+            + "Write-Output 'URL_GUARD_OK'\n",
+            encoding="utf-8-sig",
+        )
+        r = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("URL_GUARD_OK", r.stdout)
+
+        # End-to-end check on install.ps1 rejecting non-loopback http:// and file:/// immediately
+        for bad_url in ("http://example.com/strata", "file:///C:/strata"):
+            r_end = self._run_ps1(self.root, self.root / "data_url", test_trust=False, feed_url=bad_url)
+            self.assertNotEqual(r_end.returncode, 0, r_end.stdout + r_end.stderr)
+            self.assertIn("refusing unsafe STRATA_FEED URL", r_end.stdout + r_end.stderr)
+
+    def test_install_ps1_rejects_batch_metacharacters_in_fallback_cmd_shim(self):
+        ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
+        m = re.search(r"# <cmd-shim-guard>\r?\n(.*?)# </cmd-shim-guard>", ps1_text, re.S)
+        self.assertIsNotNone(m)
+        shim_src = m.group(1)
+        safe_cur = self.root / "safe_current"
+        safe_dest = self.root / "Ünï test" / "terminal" / "1.0.0"
+        bad_cur = self.root / "bad_current"
+        script = self.root / "shim_guard_test.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            + shim_src
+            + "\n"
+            + f"$badCur = '{str(bad_cur).replace(chr(39), chr(39)*2)}'\n"
+            + "$badPaths = @(\n"
+            + "  'C:\\bad\"quote\\1.0',\n"
+            + "  'C:\\bad%PATH%\\1.0',\n"
+            + "  'C:\\bad!bang\\1.0',\n"
+            + "  'C:\\bad&calc\\1.0',\n"
+            + "  'C:\\bad|pipe\\1.0',\n"
+            + "  'C:\\bad<lt\\1.0',\n"
+            + "  'C:\\bad>gt\\1.0',\n"
+            + "  'C:\\bad^caret\\1.0',\n"
+            + "  'C:\\bad;semi\\1.0',\n"
+            + "  (\"C:\\bad\" + [char]13 + \"cr\\1.0\"),\n"
+            + "  (\"C:\\bad\" + [char]10 + \"lf\\1.0\")\n"
+            + ")\n"
+            + "foreach ($p in $badPaths) {\n"
+            + "  $rejected = $false\n"
+            + "  try { Write-FallbackLauncher $badCur $p } catch { $rejected = $true }\n"
+            + "  if (-not $rejected) { throw \"FAILED TO REJECT: $p\" }\n"
+            + "  if (Test-Path (Join-Path $badCur 'bin\\strata.cmd')) { throw \"SHIM WRITTEN FOR: $p\" }\n"
+            + "}\n"
+            + f"Write-FallbackLauncher '{str(safe_cur).replace(chr(39), chr(39)*2)}' '{str(safe_dest).replace(chr(39), chr(39)*2)}'\n"
+            + f"if (-not (Test-Path (Join-Path '{str(safe_cur).replace(chr(39), chr(39)*2)}' 'bin\\strata.cmd'))) {{ throw 'SAFE SHIM MISSING' }}\n"
+            + "Write-Output 'SHIM_GUARD_OK'\n",
+            encoding="utf-8-sig",
+        )
+        r = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SHIM_GUARD_OK", r.stdout)
 
 
 if __name__ == "__main__":

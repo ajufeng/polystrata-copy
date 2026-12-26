@@ -40,13 +40,35 @@ die() { printf 'strata installer: %s\n' "$*" >&2; exit 1; }
 # Everything below is one function, called on the last line: a download that stops half-way is a syntax error (nothing runs), not a half installer.
 main() {
   # ---- tools
+  # Enforce transport security BEFORE any network request: require https://, allowing plaintext http://
+  # only for loopback hosts (127.0.0.1, localhost, [::1]) used by local test feeds.
+  validate_feed_url() {
+    [ -n "$1" ] || return 1
+    case "$1" in
+      *[[:space:]]*|*[[:cntrl:]]*) return 1 ;;
+    esac
+    if printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[Hh][Tt][Tt][Pp][Ss]://[^/@?#]+(/.*)?$'; then
+      return 0
+    fi
+    if printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[Hh][Tt][Tt][Pp]://(127\.0\.0\.1|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|\[::1\])(:[0-9]+)?(/.*)?$'; then
+      return 0
+    fi
+    return 1
+  }
+  validate_feed_url "$FEED" || die "refusing unsafe STRATA_FEED URL ($FEED): only https:// URLs (or http:// on loopback 127.0.0.1, localhost, [::1]) are allowed. Nothing was installed."
+
   # The network rule (strata_control/netpolicy.py): a server that does not answer is given up after 15 s and one more try, and a download stops
   # only when no data comes for 60 s (a slow line that works is never cut). A refused connection or no DNS answer fails at once.
   if command -v curl >/dev/null 2>&1; then
-    fetch() { curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 60 --retry 1 --retry-delay 2 -o "$2" "$1"; }
+    fetch() { curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 60 --retry 1 --retry-delay 2 --proto '=http,https' --proto-redir "$(case "$1" in [Hh][Tt][Tt][Pp][Ss]://*) printf %s =https ;; *) printf %s =http,https ;; esac)" -o "$2" "$1"; }
   elif command -v wget >/dev/null 2>&1; then
     if wget --help 2>&1 | grep -q -- '--connect-timeout'; then      # GNU wget
-      fetch() { wget -q --dns-timeout=15 --connect-timeout=15 --read-timeout=60 --tries=2 --waitretry=2 -O "$2" "$1"; }
+      fetch() {
+        case "$1" in
+          [Hh][Tt][Tt][Pp][Ss]://*) wget -q --https-only --dns-timeout=15 --connect-timeout=15 --read-timeout=60 --tries=2 --waitretry=2 -O "$2" "$1" ;;
+          *) wget -q --dns-timeout=15 --connect-timeout=15 --read-timeout=60 --tries=2 --waitretry=2 -O "$2" "$1" ;;
+        esac
+      }
     else                                                            # BusyBox wget: one read timeout only
       fetch() { wget -q -T 60 -O "$2" "$1"; }
     fi

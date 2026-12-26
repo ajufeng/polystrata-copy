@@ -194,6 +194,55 @@ function Verify-SignedFeed([string]$feedPath, [string]$sigPath, [string]$plat, [
 }
 
 function Die([string]$msg) { [Console]::Error.WriteLine("strata installer: $msg"); throw "strata installer stopped" }
+
+# <feed-url-guard>
+function Assert-SafeFeedUrl([string]$url) {
+    if ([string]::IsNullOrWhiteSpace($url) -or $url -match '[\s\x00-\x1F]') {
+        Die "refusing unsafe STRATA_FEED URL ($url): only https:// URLs (or http:// on loopback 127.0.0.1, localhost, [::1]) are allowed. Nothing was installed."
+    }
+    $uri = $null
+    if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -or $null -eq $uri) {
+        Die "refusing unsafe STRATA_FEED URL ($url): only https:// URLs (or http:// on loopback 127.0.0.1, localhost, [::1]) are allowed. Nothing was installed."
+    }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo) -or -not [string]::IsNullOrEmpty($uri.Query) -or -not [string]::IsNullOrEmpty($uri.Fragment)) {
+        Die "refusing unsafe STRATA_FEED URL ($url): only https:// URLs (or http:// on loopback 127.0.0.1, localhost, [::1]) are allowed. Nothing was installed."
+    }
+    $scheme = $uri.Scheme.ToLowerInvariant()
+    if ($scheme -eq 'https') {
+        if ([string]::IsNullOrEmpty($uri.Host) -or $url -notmatch '(?i)^https://[^/@?#\s]+(/.*)?$') {
+            Die "refusing unsafe STRATA_FEED URL ($url): only https:// URLs (or http:// on loopback 127.0.0.1, localhost, [::1]) are allowed. Nothing was installed."
+        }
+        return
+    }
+    if ($scheme -eq 'http') {
+        $h = $uri.Host.ToLowerInvariant()
+        $loopback = ($h -eq '127.0.0.1' -or $h -eq 'localhost' -or $h -eq '::1' -or $h -eq '[::1]')
+        if (-not $loopback -or $url -notmatch '(?i)^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$') {
+            Die "refusing unsafe STRATA_FEED URL ($url): plaintext http:// is allowed only for loopback hosts (127.0.0.1, localhost, [::1]); use https://. Nothing was installed."
+        }
+        return
+    }
+    Die "refusing unsafe STRATA_FEED URL ($url): only https:// URLs (or http:// on loopback 127.0.0.1, localhost, [::1]) are allowed. Nothing was installed."
+}
+# </feed-url-guard>
+
+# <cmd-shim-guard>
+function Assert-SafeBatchPath([string]$path) {
+    if ([string]::IsNullOrEmpty($path) -or $path -match '["%!&|<>^;\r\n]') {
+        throw "install path contains unsafe batch metacharacters ($path)"
+    }
+}
+
+function Write-FallbackLauncher([string]$currentDir, [string]$destDir) {
+    Assert-SafeBatchPath $destDir
+    $target = Join-Path $destDir 'bin\strata.cmd'
+    Assert-SafeBatchPath $target
+    if (Test-Path $currentDir) { Remove-Item -Recurse -Force $currentDir -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path (Join-Path $currentDir 'bin') | Out-Null
+    Set-Content -Encoding Ascii -Path (Join-Path $currentDir 'bin\strata.cmd') -Value @('@echo off', ('"' + $target + '" %*'))
+    Set-Content -Encoding Ascii -Path (Join-Path $currentDir 'current.txt') -Value $destDir
+}
+# </cmd-shim-guard>
 # older Windows 10 builds offer only TLS 1.0/1.1 to Windows PowerShell 5.1, and GitHub accepts only 1.2; a company proxy may want the Windows sign-in
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 try { if ([Net.WebRequest]::DefaultWebProxy) { [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
@@ -218,6 +267,9 @@ function Fetch([string]$url, [string]$out) {
             }
             $resp = $req.GetResponse()
             try {
+                if ($url -match '(?i)^https://' -and $resp.ResponseUri -and $resp.ResponseUri.Scheme -ine 'https') {
+                    throw "refusing redirect downgrade from https:// to $($resp.ResponseUri.Scheme)://"
+                }
                 $in = $resp.GetResponseStream()
                 $fs = [IO.File]::Create($out)
                 try {
@@ -272,6 +324,7 @@ function Add-ToUserPath([string]$dir, [string]$sub = 'Environment') {
 if (-not $feed) {
     Die 'this installer does not know where the Strata release folder is. Set $env:STRATA_FEED to its address and run it again, for example: $env:STRATA_FEED=''https://example.org/strata'''
 }
+Assert-SafeFeedUrl $feed
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { Die 'this is the Windows installer; on Linux or macOS use install.sh.' }
 $arch = $env:PROCESSOR_ARCHITEW6432; if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
 if ($arch -ne 'AMD64') { Die "this computer ($arch) is a Windows on ARM PC. Strata needs an NVIDIA or AMD graphics card and has no engine for ARM processors, so it could not run a model here. Run this installer on a Windows PC with an Intel or AMD processor (x64) and one of those cards." }
@@ -393,15 +446,15 @@ try {
     }
     Move-Item $incoming $dest
     $current = Join-Path $data 'terminal\current'
+    if (($current -match '["%!&|<>^;\r\n]') -or ($dest -match '["%!&|<>^;\r\n]')) {
+        Die "refusing unsafe install path containing batch metacharacters ($dest). Nothing was changed."
+    }
     if (Test-Path $current) { cmd /c rmdir "$current" | Out-Null }
     cmd /c mklink /J "$current" "$dest" | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $current 'bin\strata.cmd'))) {
         # a drive that cannot hold a junction (not NTFS) or a policy that forbids it: a small launcher in its place does the same job
         try {
-            if (Test-Path $current) { Remove-Item -Recurse -Force $current -ErrorAction SilentlyContinue }
-            New-Item -ItemType Directory -Force -Path (Join-Path $current 'bin') | Out-Null
-            Set-Content -Encoding Ascii -Path (Join-Path $current 'bin\strata.cmd') -Value @('@echo off', ('"' + (Join-Path $dest 'bin\strata.cmd') + '" %*'))
-            Set-Content -Encoding Ascii -Path (Join-Path $current 'current.txt') -Value $dest
+            Write-FallbackLauncher $current $dest
             Write-Host '  (this drive could not make a link, so a small launcher was used instead)'
         }
         catch { Die "Strata was unpacked but its start command could not be set up ($($_.Exception.Message)). Run it directly: $dest\bin\strata.cmd" }
