@@ -917,6 +917,85 @@ class TestVisionShmIngestionProtocol(unittest.TestCase):
             self.assertFalse(body4["vision_shm"])
             self.assertNotIn("X-Skydive-Vision-Shm", hdrs4)
 
+    def test_is_loopback_client_handles_ipv4_and_ipv6_addresses(self):
+        from serve import server as S
+
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(Path(__file__).resolve().parent / "chat_template.jinja"),
+                      model_name="qwen4-35b")
+        svc.api_key = "secret"
+        svc.has_vision = lambda: True
+
+        import socketserver
+        seen_client_addrs: list[str] = []
+
+        def _make_handler_cls(addr: str):
+            class _H(S.make_handler(svc)):
+                def __init__(self, request, client_address, server):
+                    seen_client_addrs.append(addr)
+                    super().__init__(request, (addr, 54321), server)
+            return _H
+
+        # Direct unit check across IPv4, IPv6, IPv4-mapped IPv6, zone IDs, and proxy headers.
+        handler_cls = S.make_handler(svc)
+        for addr, expected in (
+            ("127.0.0.1", True),
+            ("127.0.0.2", True),
+            ("192.168.10.111", False),
+            ("10.0.0.5", False),
+            ("::1", True),
+            ("::1%lo0", True),
+            ("::ffff:127.0.0.1", True),
+            ("::ffff:192.168.10.111", False),
+            ("fe80::1%eth0", False),
+            ("not-an-ip", False),
+            ("", False),
+        ):
+            with self.subTest(addr=addr):
+                h = object.__new__(handler_cls)
+                h.headers = {}
+                h.client_address = (addr, 54321)
+                self.assertIs(h._is_loopback_client(), expected)
+
+        for hdr_name, hdr_val in (
+            ("X-Forwarded-For", "192.168.10.111"),
+            ("Forwarded", "for=192.168.10.111"),
+            ("CF-Connecting-IP", "192.168.10.111"),
+            ("X-Real-IP", "192.168.10.111"),
+            ("Via", "1.1 proxy"),
+            ("True-Client-IP", "192.168.10.111"),
+            ("Origin", "https://evil.example"),
+        ):
+            with self.subTest(header=hdr_name):
+                h = object.__new__(handler_cls)
+                h.headers = {hdr_name: hdr_val}
+                h.client_address = ("127.0.0.1", 54321)
+                self.assertIs(h._is_loopback_client(), False)
+
+        # End-to-end HTTP GET /health & GET /v1/status from a non-loopback IPv4 address (regression for IPv4Address.ipv4_mapped).
+        class _RemoteIPv4Server(socketserver.TCPServer):
+            allow_reuse_address = True
+
+            def __init__(self):
+                super().__init__(("127.0.0.1", 0), _make_handler_cls("192.168.10.111"))
+
+        srv = _RemoteIPv4Server()
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        with mock.patch.dict(os.environ, {"STRATA_VISION_SHM": "1", "STRATA_VISION_PREENCODE": "1"}):
+            for path in ("/health", "/v1/status"):
+                req = urllib.request.Request(base + path, headers={"Authorization": "Bearer secret"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read())
+                    self.assertFalse(body["vision_shm"], path)
+                    self.assertNotIn("X-Skydive-Vision-Shm", dict(resp.headers.items()))
+        self.assertTrue(seen_client_addrs)
+
     def test_linux_pread_avoids_mmap_sigbus_and_sanitizes_errors(self):
         jpg = _build_exif_jpeg(b"II", 1)
 

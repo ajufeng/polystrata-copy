@@ -150,7 +150,7 @@ def _only_objects(node, root, refs=()):
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
 
 
-def prepare_format(response_format, messages, with_tools=False):
+def prepare_format(response_format, messages, with_tools=False, *, directive_at_tail: bool = False):
     if response_format is None:
         return messages, None
     if not isinstance(response_format, dict):
@@ -225,14 +225,39 @@ def prepare_format(response_format, messages, with_tools=False):
     if response_format.get("repair_latex_escapes") is True:
         validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
-    if messages and messages[0].get("role") == "system":
-        content = messages[0].get("content") or ""
-        if isinstance(content, list):
-            messages[0]["content"] = content + [{"type": "text", "text": directive}]
+    placed_at_tail = False
+    if directive_at_tail and messages and messages[-1].get("role") == "user":
+        tail_content = messages[-1].get("content")
+        if isinstance(tail_content, str):
+            stripped = tail_content.strip()
+            if not (stripped.startswith("<tool_response>") and stripped.endswith("</tool_response>")):
+                messages[-1]["content"] = (tail_content + "\n\n" + directive) if tail_content else directive
+                placed_at_tail = True
+        elif isinstance(tail_content, list):
+            has_tool_resp = any(
+                isinstance(p, dict)
+                and p.get("type") == "text"
+                and isinstance(p.get("text"), str)
+                and (s := p["text"].strip()).startswith("<tool_response>")
+                and s.endswith("</tool_response>")
+                for p in tail_content
+            )
+            if not has_tool_resp:
+                sep = "\n\n" if tail_content else ""
+                messages[-1]["content"] = list(tail_content) + [{"type": "text", "text": sep + directive}]
+                placed_at_tail = True
+        elif tail_content is None:
+            messages[-1]["content"] = directive
+            placed_at_tail = True
+    if not placed_at_tail:
+        if messages and messages[0].get("role") == "system":
+            content = messages[0].get("content") or ""
+            if isinstance(content, list):
+                messages[0]["content"] = content + [{"type": "text", "text": directive}]
+            else:
+                messages[0]["content"] = content + "\n\n" + directive
         else:
-            messages[0]["content"] = content + "\n\n" + directive
-    else:
-        messages.insert(0, {"role": "system", "content": directive})
+            messages.insert(0, {"role": "system", "content": directive})
     return messages, validator
 
 

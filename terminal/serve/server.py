@@ -22283,8 +22283,9 @@ def make_handler(svc: Service):
                 return True
             try:
                 ip = ipaddress.ip_address(host)
-                if ip.ipv4_mapped is not None:
-                    ip = ip.ipv4_mapped
+                mapped = getattr(ip, "ipv4_mapped", None)
+                if mapped is not None:
+                    ip = mapped
                 return bool(ip.is_loopback)
             except ValueError:
                 return False
@@ -22529,7 +22530,13 @@ def make_handler(svc: Service):
                 prompt_tools = tools
                 active_tools = None if no_tools else tools
                 force = svc.force_text(forced_call(req.get("tool_choice"), active_tools))      # a bad value is a 400 before anything is sent
-                messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(prompt_tools))
+                tail_fmt = bool(getattr(svc, "qwen4", False) and getattr(svc, "qwen4_same_prefix", False))
+                messages, validator = prepare_format(
+                    req.get("response_format"),
+                    messages,
+                    with_tools=bool(prompt_tools),
+                    directive_at_tail=tail_fmt,
+                )
                 if validator is not None and req.get("strata_mcp"):
                     raise ValueError("structured response_format with MCP is not supported")
                 if pin_spec is not None and pin_spec["resident"] == "cache":
@@ -22972,7 +22979,13 @@ def make_handler(svc: Service):
             if prefetched_shm is None:
                 return None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(prompt_tools))
+                tail_fmt = bool(getattr(svc, "qwen4", False) and getattr(svc, "qwen4_same_prefix", False))
+                messages, validator = prepare_format(
+                    responses_api.text_format(req),
+                    messages,
+                    with_tools=bool(prompt_tools),
+                    directive_at_tail=tail_fmt,
+                )
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request

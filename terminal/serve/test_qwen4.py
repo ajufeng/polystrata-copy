@@ -1427,6 +1427,63 @@ class Qwen4SamePrefixAndDedupAdvertisementTests(unittest.TestCase):
         self.assertTrue(rendered_closed.endswith("<think></think>"))
         self.assertFalse(rendered_closed.endswith("</think></think>"))
 
+    def test_qwen4_same_prefix_places_response_format_directive_at_tail_preserving_prefix(self):
+        from serve import structured
+
+        msgs = [
+            {"role": "system", "content": "You are a live computer-use agent."},
+            {"role": "user", "content": "Step 1: open settings."},
+            {"role": "assistant", "content": "click 100 100"},
+            {"role": "user", "content": "Step 2: inspect the modal."},
+        ]
+        # Default (directive_at_tail=False) stays byte-identical: mutates messages[0]
+        sys_msgs, _ = structured.prepare_format({"type": "json_object"}, msgs)
+        self.assertIn("OUTPUT FORMAT REQUIREMENT", sys_msgs[0]["content"])
+        self.assertNotIn("OUTPUT FORMAT REQUIREMENT", sys_msgs[-1]["content"])
+        self.assertNotIn("OUTPUT FORMAT REQUIREMENT", msgs[0]["content"])
+
+        # Opt-in tail mode keeps messages[0] and prior turns untouched
+        tail_msgs, _ = structured.prepare_format({"type": "json_object"}, msgs, directive_at_tail=True)
+        self.assertEqual(tail_msgs[0], msgs[0])
+        self.assertEqual(tail_msgs[1], msgs[1])
+        self.assertEqual(tail_msgs[2], msgs[2])
+        self.assertTrue(tail_msgs[-1]["content"].startswith("Step 2: inspect the modal.\n\nOUTPUT FORMAT REQUIREMENT"))
+        self.assertEqual(msgs[-1]["content"], "Step 2: inspect the modal.")
+
+        # Token-ID prefix identity between Fast (no response_format) and Slow (with response_format=json_object)
+        svc = self._make_svc(same_prefix=True)
+        fast_ids = svc.encode_prompt(msgs, None, {"enable_thinking": False, "preserve_thinking": False})
+        slow_ids = svc.encode_prompt(
+            tail_msgs, None, {"enable_thinking": True, "reasoning_effort": "low", "preserve_thinking": False}
+        )
+        prefix_upto_step2 = svc.encode_prompt(
+            msgs, None, {"enable_thinking": True, "reasoning_effort": "low", "preserve_thinking": False, "add_generation_prompt": False}
+        )
+        end_tok = self.tok.encode("<|im_end|>\n", parse_special=True)
+        shared_prefix = prefix_upto_step2[:-len(end_tok)]
+        self.assertEqual(fast_ids[:len(shared_prefix)], shared_prefix)
+        self.assertEqual(slow_ids[:len(shared_prefix)], shared_prefix)
+
+        # Multimodal list user tail preserves earlier parts without mutating caller lists
+        mm_msgs = [
+            {"role": "system", "content": "Sys"},
+            {"role": "user", "content": [{"type": "text", "text": "Look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+        ]
+        orig_len = len(mm_msgs[-1]["content"])
+        mm_tail, _ = structured.prepare_format({"type": "json_object"}, mm_msgs, directive_at_tail=True)
+        self.assertEqual(len(mm_msgs[-1]["content"]), orig_len)
+        self.assertEqual(mm_tail[0], mm_msgs[0])
+        self.assertEqual(mm_tail[-1]["content"][:2], mm_msgs[-1]["content"])
+        self.assertIn("OUTPUT FORMAT REQUIREMENT", mm_tail[-1]["content"][2]["text"])
+
+        # <tool_response> wrapper and non-user tail safely fall back to system message
+        tr_msgs = [{"role": "system", "content": "Sys"}, {"role": "user", "content": "<tool_response>ok</tool_response>"}]
+        tr_out, _ = structured.prepare_format({"type": "json_object"}, tr_msgs, directive_at_tail=True)
+        self.assertIn("OUTPUT FORMAT REQUIREMENT", tr_out[0]["content"])
+        asst_msgs = [{"role": "system", "content": "Sys"}, {"role": "assistant", "content": "hi"}]
+        asst_out, _ = structured.prepare_format({"type": "json_object"}, asst_msgs, directive_at_tail=True)
+        self.assertIn("OUTPUT FORMAT REQUIREMENT", asst_out[0]["content"])
+
     def test_http_three_apis_same_prefix_and_health_dedup_advertisement(self):
         tok = ByteTokenizer()
         eng = MockEngine(tok, "ok", max_context=8192)
@@ -1508,6 +1565,71 @@ class Qwen4SamePrefixAndDedupAdvertisementTests(unittest.TestCase):
                 self.assertEqual(off_ids[:-close_len], low_ids)
                 self.assertIn("Reasoning effort is set to low.", tok.decode(off_ids))
                 self.assertTrue(tok.decode(off_ids).endswith("<|im_start|>assistant\n<think></think>"))
+
+        # 3. HTTP E2E wiring for /v1/chat/completions response_format & /v1/responses text.format
+        #    - When qwen4_same_prefix=True: directive goes to tail, sharing token-ID prefix with Fast (off)
+        #    - When qwen4_same_prefix=False: directive stays in Message 0 system prompt (default byte-identical)
+        end_tok = tok.encode(S.IM_END, parse_special=True)
+        eng.scripts = [tok.encode('</think>{"ok": true}', parse_special=True) + end_tok]
+        eng.script = eng.scripts[0]
+        eng.turns = 0
+        struct_msgs = [
+            {"role": "system", "content": "You are a live computer-use agent."},
+            {"role": "user", "content": "Inspect the current dialog."},
+        ]
+        for path, fast_body, slow_body in (
+            (
+                "/v1/chat/completions",
+                {"messages": struct_msgs, "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": False}},
+                {
+                    "messages": struct_msgs,
+                    "reasoning_effort": "low",
+                    "response_format": {"type": "json_object"},
+                    "chat_template_kwargs": {"preserve_thinking": False},
+                },
+            ),
+            (
+                "/v1/responses",
+                {"instructions": "You are a live computer-use agent.", "input": "Inspect the current dialog.", "reasoning": {"effort": "off"}},
+                {
+                    "instructions": "You are a live computer-use agent.",
+                    "input": "Inspect the current dialog.",
+                    "reasoning": {"effort": "low"},
+                    "text": {"format": {"type": "json_object"}},
+                },
+            ),
+        ):
+            with self.subTest(structured_api=path, same_prefix=True):
+                svc.qwen4_same_prefix = True
+                eng.last_prompt = []
+                req_json("POST", path, fast_body)
+                fast_ids = list(eng.last_prompt)
+                eng.last_prompt = []
+                req_json("POST", path, slow_body)
+                slow_ids = list(eng.last_prompt)
+                slow_text = tok.decode(slow_ids)
+                self.assertIn("OUTPUT FORMAT REQUIREMENT", slow_text)
+                self.assertLess(
+                    slow_text.index("Inspect the current dialog."),
+                    slow_text.index("OUTPUT FORMAT REQUIREMENT"),
+                )
+                # Fast and Slow share the entire prefix through the end of the user query text.
+                idx_end = slow_text.index("Inspect the current dialog.") + len("Inspect the current dialog.")
+                shared_len = len(tok.encode(slow_text[:idx_end], parse_special=True))
+                self.assertEqual(fast_ids[:shared_len], slow_ids[:shared_len])
+                self.assertGreater(shared_len, 0)
+
+            with self.subTest(structured_api=path, same_prefix=False):
+                svc.qwen4_same_prefix = False
+                eng.last_prompt = []
+                req_json("POST", path, slow_body)
+                slow_text = tok.decode(list(eng.last_prompt))
+                self.assertIn("OUTPUT FORMAT REQUIREMENT", slow_text)
+                self.assertLess(
+                    slow_text.index("OUTPUT FORMAT REQUIREMENT"),
+                    slow_text.index("Inspect the current dialog."),
+                )
+        svc.qwen4_same_prefix = True
 
 
 if __name__ == "__main__":
