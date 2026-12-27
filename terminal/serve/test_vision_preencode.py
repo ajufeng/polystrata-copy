@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from serve import images as images_api
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, Service, Vision, serve
-from serve.server_parts.vision_preencode import FrameStore, MAX_EXPANDED, PREFIX, frame_key, scope, preencode, checked_data
+from serve.server_parts.vision_preencode import FrameStore, MAX_EXPANDED, PREFIX, frame_key, scope, preencode, checked_data, checked_data_bytes
 from serve.test_server import CTX, MockEngine, UnloadableEngine
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -594,6 +594,18 @@ class VisionPreencodeTest(unittest.TestCase):
         for url in ["file:///etc/hosts", "https://example.com/foo", "data:image/jpeg;base64,!", None]:
             with self.assertRaises(ValueError):
                 checked_data(url)
+            with self.assertRaises(ValueError):
+                checked_data_bytes(url)
+
+    def test_preencode_decodes_base64_once(self):
+        svc = service()
+        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+        self.assertEqual(code, 200)
+        self.assertEqual(reply["image_id"], KEY)
+        # prepare_keys must receive raw decoded bytes (b"\x00"), not the base64 data URL.
+        called_sources = svc.vision.prepare_keys.call_args[0][0]
+        self.assertEqual(called_sources, [b"\x00"])
+        self.assertEqual(checked_data_bytes(URL), (URL, b"\x00"))
 
 
 if __name__ == "__main__":
