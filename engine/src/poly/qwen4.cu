@@ -14901,8 +14901,11 @@ q4_hip_hc_mix_fused_kernel(const void* __restrict__ w_down,
                 }
             }
 
-            float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
-            ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
+            float ss = 0.0f;
+            ss = fmaf(v0.x, v0.x, ss); ss = fmaf(v0.y, v0.y, ss);
+            ss = fmaf(v0.z, v0.z, ss); ss = fmaf(v0.w, v0.w, ss);
+            ss = fmaf(v1.x, v1.x, ss); ss = fmaf(v1.y, v1.y, ss);
+            ss = fmaf(v1.z, v1.z, ss); ss = fmaf(v1.w, v1.w, ss);
             const float total_ss = hip_hc_block_sum_256(ss, smem.p3.red);
             const float inv = rsqrtf(total_ss * (1.0f / 2048.0f) + eps);
 

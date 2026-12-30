@@ -331,7 +331,11 @@ bool q4_hip_claim_async_shexp(const void* engine_key, int n, const float** out_s
     if (out_sh_gate) *out_sh_gate = nullptr;
     static const bool env_on = [] {
         const char* v = std::getenv("STRATA_POLY_HIP_SHEXP_OVERLAP");
+#if defined(_WIN32)
+        return v && *v && v[0] != '0';
+#else
         return !(v && v[0] == '0');
+#endif
     }();
     if (!env_on || n <= 0) return false;
     std::lock_guard<std::mutex> lk(q4_hip_res16_mutex());
@@ -5546,7 +5550,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                     }
                 }
 #endif
-                if ((!any_cold && n_uniq <= 16) || !gather || total_heads < 2) {
+#if defined(_WIN32)
+                const int ple_inline_uniq = 64;
+#else
+                const int ple_inline_uniq = 16;
+#endif
+                if ((!any_cold && n_uniq <= ple_inline_uniq) || !gather || total_heads < 2) {
 #if defined(__GNUC__) || defined(__clang__)
                     for (int j = 0; j < n_uniq; ++j) {
                         const int64_t* idx = ple_idx_.data() + (size_t) uniq[j] * (size_t) ple_n_heads_;
@@ -7182,7 +7191,11 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
         static const bool gdn_ba_overlap_on = [] {
             const char* v = std::getenv("STRATA_POLY_HIP_GDN_Z_OVERLAP");
+#if defined(_WIN32)
+            return v && *v && v[0] != '0';
+#else
             return !(v && v[0] == '0');
+#endif
         }();
         if (gdn_ba_overlap_on && n >= kStageRows && !recording_ && mmq_ && !prompt_lent_ && !work_lent_ &&
             side_st_ && ev_side_fork_ && ev_side_done_ && mqx_ != nullptr &&
@@ -18822,7 +18835,11 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         L.sh_up.type == L.sh_gate.type) {
         static const int hip_shexp_overlap_env = [] {
             const char* v = std::getenv("STRATA_POLY_HIP_SHEXP_OVERLAP");
+#if defined(_WIN32)
+            if (!v || !*v) return 0;
+#else
             if (!v || !*v) return -1;
+#endif
             return v[0] == '0' ? 0 : 1;
         }();
         // Default on HIP: overlap shared expert on side_st_ only for n > 8 (large multi-user verify batches);
