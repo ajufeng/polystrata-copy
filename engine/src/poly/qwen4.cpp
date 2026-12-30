@@ -1030,6 +1030,7 @@ void Qwen4::load_geometry() {
             std::string ple_path;
             uint64_t ple_off = 0;
             bool have_loc = false;
+            int ple_shard_idx = -1;
             if (ple_gg_) {
                 ple_path = ple_gg_->path();
                 ple_off = ple_gg_->data_start() + pt->offset;
@@ -1037,6 +1038,7 @@ void Qwen4::load_geometry() {
             } else {
                 const auto [file, off] = gg_->place(table_bytes);
                 if (file >= 0) {
+                    ple_shard_idx = file;
                     ple_path = gg_->paths()[(size_t) file];
                     ple_off = off;
                     have_loc = true;
@@ -1055,6 +1057,18 @@ void Qwen4::load_geometry() {
                         cache_rows = (size_t) parsed;
                     }
                 }
+                bool unmapped_ple_shard = false;
+#ifdef _WIN32
+                // Unmap a PLE-only shard BEFORE CreateFileW(FILE_FLAG_NO_BUFFERING) so Windows NTFS
+                // sees zero active MapViewOfFile/DataSectionObject on the FCB and runs at full NVMe QD256.
+                if (ple_gg_) {
+                    ple_gg_->release_mapping();
+                    unmapped_ple_shard = true;
+                } else if (ple_shard_idx > 0 &&
+                           gg_->release_dedicated_shard_mapping(ple_shard_idx, "per_layer_token_embd.weight")) {
+                    unmapped_ple_shard = true;
+                }
+#endif
                 ple_reader_ = std::make_unique<strata::ngram::PleReader>();
                 std::string err;
                 if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, cache_rows, err, true,
@@ -1076,12 +1090,21 @@ void Qwen4::load_geometry() {
                         : "on";
 #endif
                     std::fprintf(stderr,
-                                 "strata-poly: qwen4: PLE table read through the direct row reader (read-ahead: %s)\n",
-                                 ahead_desc);
-                    (void) drop_ple_mmap_pages(table_bytes, payload);
+                                 "strata-poly: qwen4: PLE table read through the direct row reader (read-ahead: %s%s)\n",
+                                 ahead_desc, unmapped_ple_shard ? ", shard unmapped" : "");
+                    if (!unmapped_ple_shard) (void) drop_ple_mmap_pages(table_bytes, payload);
                     if (ple_ahead_mode_ >= 0)
                         ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
                 } else {
+                    if (unmapped_ple_shard) {
+                        if (ple_gg_) {
+                            ple_gg_->remap_mapping();
+                            table_bytes = ple_gg_->tensor_data(*pt);
+                        } else if (ple_shard_idx > 0) {
+                            gg_->remap_shard_mapping(ple_shard_idx);
+                            table_bytes = gg_->data(*pt);
+                        }
+                    }
                     std::fprintf(stderr, "strata-poly: qwen4: the direct PLE table reader would not open (%s); "
                                          "mapping the table instead\n",
                                  err.c_str());

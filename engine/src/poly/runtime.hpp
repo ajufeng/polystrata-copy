@@ -421,7 +421,7 @@ public:
     std::vector<std::pair<const uint8_t*, size_t>> views() const {
         std::vector<std::pair<const uint8_t*, size_t>> out;
         for (const auto& f : files_) {
-            if (f->tensors().empty()) {
+            if (f->tensors().empty() || !f->is_mapped()) {
                 out.emplace_back(nullptr, 0);
                 continue;
             }
@@ -460,6 +460,18 @@ public:
     }
     /// A tensor's byte count, after checking that its file holds that much.
     size_t payload(const TensorInfo& t) const { return tensor_payload(*where_.at(t.name).file, t); }
+    /// Unmap a non-zero shard that holds solely `tensor_name` so Windows direct I/O avoids NTFS Cc/Mm serialization.
+    bool release_dedicated_shard_mapping(int file_idx, const char* tensor_name) {
+        if (file_idx <= 0 || (size_t) file_idx >= files_.size()) return false;
+        GgufFile& f = *files_[(size_t) file_idx];
+        if (f.tensors().size() != 1 || f.tensors()[0].name != tensor_name) return false;
+        f.release_mapping();
+        return true;
+    }
+    void remap_shard_mapping(int file_idx) {
+        if (file_idx < 0 || (size_t) file_idx >= files_.size()) return;
+        files_[(size_t) file_idx]->remap_mapping();
+    }
 
 private:
     struct Where {
