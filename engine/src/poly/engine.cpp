@@ -22149,7 +22149,11 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     // Graph-capturable GPU-grouped FP16 WMMA MoE inside moe_card() for concurrent/wide decode (n <= 64):
     // multi-user step_batch (in_step_=true) shares routed experts across slots so WMMA wins from n >= 12;
     // single-user window() (in_step_=false) has 1-2 tok/expert at n=16 so DP4A wins below n=24 (rocprofv3 verified).
+#if defined(_WIN32)
+    const int hip_moe_card_wmma_min = in_step_ ? 6 : 24;
+#else
     const int hip_moe_card_wmma_min = in_step_ ? 12 : 24;
+#endif
     if (!fused_done && n >= hip_moe_card_wmma_min && n <= 64 &&
         all_cached() && !bell_ && !prompt_lent_ && !work_lent_ && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
         L.h_s_gate.empty() && L.h_s_up.empty() && d_grp_ != nullptr && mqx_ != nullptr && hx_ != nullptr &&

@@ -5158,7 +5158,7 @@ int serve(Session& ss) {
             std::vector<uint8_t> slot_nonfinite(which.size(), 0);
             std::exception_ptr pick_err;
             std::mutex pick_err_mu;
-            engine.on_threads((int) which.size(), [&](int i) {
+            const auto pick_slot = [&](int i) {
                 Slot& sl = slots[which[(size_t) i]];
                 const size_t held0 = sl.held.size();
                 try {
@@ -5235,7 +5235,12 @@ int serve(Session& ss) {
                     std::lock_guard<std::mutex> lk(pick_err_mu);
                     if (!pick_err) pick_err = std::current_exception();
                 }
-            });
+            };
+            if (on_card && !any_grammar) {
+                for (int i = 0; i < (int) which.size(); ++i) pick_slot(i);
+            } else {
+                engine.on_threads((int) which.size(), pick_slot);
+            }
             if (pick_err) {
                 engine.abandon_pending();
                 flush_batch_decode_window(true);
@@ -6607,7 +6612,7 @@ int serve(Session& ss) {
             if (use_trees) batch_paths.assign(which.size(), strata::poly::PolyCommitPath{});
             std::exception_ptr pick_err;
             std::mutex pick_err_mu;
-            engine.on_threads((int) which.size(), [&](int i) {
+            const auto pick_slot = [&](int i) {
                 const size_t si = (size_t) i;
                 Slot& sl = slots[which[si]];
                 const size_t held0 = sl.held.size();
@@ -6735,7 +6740,12 @@ int serve(Session& ss) {
                     std::lock_guard<std::mutex> lk(pick_err_mu);
                     if (!pick_err) pick_err = std::current_exception();
                 }
-            });
+            };
+            if (on_card && !any_grammar) {
+                for (int i = 0; i < (int) which.size(); ++i) pick_slot(i);
+            } else {
+                engine.on_threads((int) which.size(), pick_slot);
+            }
             if (pick_err) {
                 engine.abandon_pending();
                 flush_batch_decode_window(true);
@@ -6808,7 +6818,7 @@ int serve(Session& ss) {
         // with the first; the token an answer ends with is shown and never fed, as without guesses.
         std::exception_ptr pick_err;
         std::mutex pick_err_mu;
-        engine.on_threads((int) which.size(), [&](int i) {
+        const auto pick_slot = [&](int i) {
             Slot& sl = slots[which[(size_t) i]];
             const size_t held0 = sl.held.size();
             try {
@@ -6873,7 +6883,12 @@ int serve(Session& ss) {
                 std::lock_guard<std::mutex> lk(pick_err_mu);
                 if (!pick_err) pick_err = std::current_exception();
             }
-        });
+        };
+        if (on_card && !any_grammar) {
+            for (int i = 0; i < (int) which.size(); ++i) pick_slot(i);
+        } else {
+            engine.on_threads((int) which.size(), pick_slot);
+        }
         if (pick_err) {
             engine.abandon_pending();
             flush_batch_decode_window(true);
@@ -10222,6 +10237,26 @@ void no_power_throttling() {
 #endif
 }
 
+struct WinTimerResolution {
+#ifdef _WIN32
+    HMODULE winmm = nullptr;
+    using Fn = UINT(WINAPI*)(UINT);
+    Fn end_fn = nullptr;
+    bool active = false;
+    WinTimerResolution() {
+        winmm = LoadLibraryA("winmm.dll");
+        if (!winmm) return;
+        auto begin_fn = reinterpret_cast<Fn>(GetProcAddress(winmm, "timeBeginPeriod"));
+        end_fn = reinterpret_cast<Fn>(GetProcAddress(winmm, "timeEndPeriod"));
+        if (begin_fn && end_fn && begin_fn(1) == 0) active = true;
+    }
+    ~WinTimerResolution() {
+        if (active && end_fn) end_fn(1);
+        if (winmm) FreeLibrary(winmm);
+    }
+#endif
+};
+
 // An exception that nothing catches (on a thread other than main()'s, whose catch says what it was) ends the process
 // through std::terminate, which writes nothing: the log of such an engine just stops.  The default handler aborts too.
 void on_terminate() {
@@ -10335,6 +10370,7 @@ int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     install_poly_stop_signals();
     no_power_throttling();
+    WinTimerResolution win_timer_res;
 #if defined(__aarch64__) || defined(_M_ARM64)
     // Enable ARM64 NEON multi-row dot kernels by default unless the caller explicitly sets STRATA_NEON_DOT_ROWS (e.g. =0).
 #ifdef _WIN32
