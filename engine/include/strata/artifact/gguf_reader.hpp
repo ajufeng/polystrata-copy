@@ -446,6 +446,48 @@ public:
         return it == meta_.end() ? nullptr : &it->second;
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    bool is_mapped() const { return base_ != nullptr; }
+    /// Release OS file mapping and handle while keeping parsed metadata/tensor headers.
+    /// On Windows, unmapping a PLE-only shard prevents NTFS Cc/Mm from serializing
+    /// FILE_FLAG_NO_BUFFERING direct I/O down to QD=1.
+    void release_mapping() { close(); }
+    /// Re-establish OS file mapping after release_mapping() (fallback if direct reader fails).
+    void remap_mapping() {
+        if (base_) return;
+#ifdef _WIN32
+        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot reopen " + path_);
+        HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!m) {
+            CloseHandle(h);
+            throw std::runtime_error("CreateFileMapping failed");
+        }
+        base_ = (const uint8_t*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+        if (!base_) {
+            CloseHandle(m);
+            CloseHandle(h);
+            throw std::runtime_error("MapViewOfFile failed");
+        }
+        map_ = m;
+        file_ = h;
+#else
+        int fd = ::open(path_.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("cannot reopen " + path_);
+        fd_ = fd;
+#if defined(__APPLE__)
+        void* p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
+#else
+        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+#endif
+        if (p == MAP_FAILED) {
+            ::close(fd);
+            fd_ = -1;
+            throw std::runtime_error("mmap failed");
+        }
+        base_ = (const uint8_t*)p;
+#endif
+    }
 
 private:
     void open() {
@@ -488,12 +530,12 @@ private:
     }
     void close() {
 #ifdef _WIN32
-        if (base_) UnmapViewOfFile(base_);
-        if (map_) CloseHandle((HANDLE)map_);
-        if (file_) CloseHandle((HANDLE)file_);
+        if (base_) { UnmapViewOfFile(base_); base_ = nullptr; }
+        if (map_) { CloseHandle((HANDLE)map_); map_ = nullptr; }
+        if (file_) { CloseHandle((HANDLE)file_); file_ = nullptr; }
 #else
-        if (base_) munmap((void*)base_, size_);
-        if (fd_ >= 0) ::close(fd_);
+        if (base_) { munmap((void*)base_, size_); base_ = nullptr; }
+        if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
 #endif
     }
 
