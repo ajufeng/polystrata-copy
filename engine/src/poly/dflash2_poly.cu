@@ -3511,9 +3511,10 @@ __global__ void __launch_bounds__(256) select_kernel(const float* hp, const floa
                     }
                 }
             }
-            out_tok[i] = tok[i * kTopK + pick];
+            const int32_t tk = tok[i * kTopK + pick];
+            out_tok[i] = tk;
             out_prob[i] = z > 0.0f ? 1.0f / z : 0.0f;
-            prev = (out_tok[i] >= 0 && (int64_t) out_tok[i] < vocab_size) ? out_tok[i] : 0;
+            prev = (tk >= 0 && (int64_t) tk < vocab_size) ? tk : 0;
         }
         __syncthreads();
     }
@@ -3587,9 +3588,10 @@ __global__ void __launch_bounds__(256) select_batch_kernel(
             }
             float z = 0.0f;
             for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : __expf(sc[j] - bv);
-            out_tok[i] = tok[i * kTopK + bj];
+            const int32_t tk = tok[i * kTopK + bj];
+            out_tok[i] = tk;
             out_prob[i] = z > 0.0f ? 1.0f / z : 0.0f;
-            prev = (out_tok[i] >= 0 && (int64_t) out_tok[i] < vocab_size) ? out_tok[i] : 0;
+            prev = (tk >= 0 && (int64_t) tk < vocab_size) ? tk : 0;
         }
         __syncthreads();
     }

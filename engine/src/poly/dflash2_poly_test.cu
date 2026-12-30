@@ -792,7 +792,12 @@ bool run_synthetic_suite() {
             };
 
             uint64_t vram_native = 0;
-            if (!check_curated_arm(false, "curated_vocab_native", vram_native)) {
+            bool native_ok = false;
+            {
+                ScopedEnv env_screen_off("STRATA_POLY_DRAFT_SCREEN", "0");
+                native_ok = check_curated_arm(false, "curated_vocab_native", vram_native);
+            }
+            if (!native_ok) {
                 cudaFree(d_phead);
                 cudaFree(d_emb);
                 cudaFree(d_head);

@@ -5869,7 +5869,12 @@ void* Engine::kv_alloc(size_t bytes, int per) {
     }
 #endif
     void* p = nullptr;
-    if (!vmm_ || !opt_.kv_grow) {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    const bool win_hip_plain = vmm_ && all <= grain_;
+#else
+    const bool win_hip_plain = false;
+#endif
+    if (!vmm_ || !opt_.kv_grow || win_hip_plain) {
         p = dmalloc(all, "the attention cache");
         if (alloc_for_draft_ && all) zero_vram(p, all);
     } else {
@@ -5910,7 +5915,12 @@ void* Engine::kv_alloc_lazy(size_t bytes, int per) {
     if (again_ != SIZE_MAX) return bufs_.at(again_++).p;
     const size_t all = (size_t) ((opt_.max_context + per - 1) / per) * bytes;
     void* p = nullptr;
-    if (!vmm_ || !opt_.kv_grow) {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    const bool win_hip_plain = vmm_ && all <= grain_;
+#else
+    const bool win_hip_plain = false;
+#endif
+    if (!vmm_ || !opt_.kv_grow || win_hip_plain) {
         p = dmalloc(all, "the indexer pool");
     } else {
         Kv k;
@@ -15859,6 +15869,13 @@ void Engine::load(const Options& o) {
         prop.location.id = device_;
         vmm_ = cuMemGetAllocationGranularity(&grain_, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS &&
                grain_ > 0;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        // Windows ROCm 7 (amdhip64_7.dll / PAL) reports 64 KiB granularity, but hipMemCreate() with size < 4 MiB
+        // sub-allocates from a shared 4 MiB PAL slab and hipMemMap() ignores the sub-allocation offset, silently
+        // aliasing distinct VMM handles onto the same physical page. Enforce a 4 MiB minimum VMM grain so every
+        // VMM piece gets a dedicated PAL backing allocation.
+        if (vmm_) grain_ = std::max<size_t>(grain_, size_t(4) << 20);
+#endif
     }
     pool_on_ = opt_.vram_pool && vmm_ && opt_.kv_grow;
     if (opt_.vram_pool && !pool_on_)

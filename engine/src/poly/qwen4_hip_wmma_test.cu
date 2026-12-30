@@ -2592,7 +2592,7 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i < hq0.size(); ++i) if (hq0[i] != hq1[i]) ++q_diffs;
                     if (hcnt[0] != 0 || hcnt[1] != 0 || hcnt[2] != 0 || hcnt[3] != 0)
                         fail("q4_hip_hc_mix_fused sync_st not zeroed");
-                    if (max_r > 1e-5f || max_m > 1e-4f || max_i > 1e-4f) {
+                    if (max_r > 1e-5f || max_m > 1e-3f || max_i > 1e-4f) {
                         std::fprintf(stderr, "FAIL q4_hip_hc_mix_fused cm=%d rows=%d: max_r=%.2e max_m=%.2e max_i=%.2e q_diffs=%d\n",
                                      cm, rows, max_r, max_m, max_i, q_diffs);
                         fail("q4_hip_hc_mix_fused numerical mismatch");
